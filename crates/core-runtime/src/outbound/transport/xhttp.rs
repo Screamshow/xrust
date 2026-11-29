@@ -31,7 +31,9 @@ use super::h2io::{
     CounterGuard, H2_PING_TIMEOUT, H2Acquire, H2Connection, H2Counter, H2KeepAlive, H2Pool,
     ReadClock, TrackedStream, drive_h2_connection, h2_conn_idle, h2_handshake,
 };
-use super::{h1io, xhttp_gzip, xhttp_h3};
+#[cfg(not(feature = "forkop-client-lite"))]
+use super::xhttp_h3;
+use super::{h1io, xhttp_gzip};
 use crate::inbound::AnyStream;
 use crate::outbound::dial::{DialOptions, connect_tcp};
 use crate::tls_client::TlsOptions;
@@ -389,7 +391,9 @@ pub(crate) struct XhttpConfig {
     /// transport
     pool: std::sync::Arc<super::xmux::Pool>,
     h2_pool: std::sync::Arc<H2Pool>,
+    #[cfg(not(feature = "forkop-client-lite"))]
     h3_pool: std::sync::Arc<std::sync::OnceLock<xhttp_h3::Pool>>,
+    #[cfg(not(feature = "forkop-client-lite"))]
     quic_params: Option<std::sync::Arc<core_config::xhttp_quic::Params>>,
     /// see [`HALF_CLOSE_IDLE`]
     half_close_idle: std::time::Duration,
@@ -495,7 +499,9 @@ impl XhttpConfig {
             padding: Range::config(t, "x_padding_bytes", Range(100, 1000))?,
             no_grpc_header: t.get("no_grpc_header").and_then(Value::as_bool) == Some(true),
             meta,
+            #[cfg(not(feature = "forkop-client-lite"))]
             h3_pool: Default::default(),
+            #[cfg(not(feature = "forkop-client-lite"))]
             quic_params: t
                 .get("quic_params")
                 .map(|v| core_config::xhttp_quic::Params::parse(Some(v), "v2ray-xhttp.quic_params"))
@@ -514,6 +520,7 @@ impl XhttpConfig {
 enum Connection {
     H1(AnyStream),
     H2(h2::client::SendRequest<Bytes>, CounterGuard),
+    #[cfg(not(feature = "forkop-client-lite"))]
     H3(xhttp_h3::Lease),
 }
 
@@ -679,6 +686,7 @@ impl XhttpConfig {
                     }),
                     first_connection: None,
                     h1_client: None,
+                    #[cfg(not(feature = "forkop-client-lite"))]
                     h3_client: None,
                 };
                 this.spawn_packets_up(writer);
@@ -761,6 +769,7 @@ impl XhttpConfig {
         dial: &DialOptions,
         requests: i32,
     ) -> io::Result<Connection> {
+        #[cfg(not(feature = "forkop-client-lite"))]
         if let Some(tls) = tls.filter(|tls| xhttp_h3::selected(Some(tls))) {
             let lease = self.h3_pool().acquire(tls, server, port, dial).await?;
             lease.take_requests(requests);
@@ -823,6 +832,7 @@ impl XhttpConfig {
                 )?;
                 Some(guard)
             }
+            #[cfg(not(feature = "forkop-client-lite"))]
             Connection::H3(lease) => {
                 down.transport
                     .open_h3_download(&mut session, &lease, &down_authority)
@@ -845,6 +855,7 @@ impl XhttpConfig {
                     .await?;
                 Some(guard)
             }
+            #[cfg(not(feature = "forkop-client-lite"))]
             Connection::H3(lease) => {
                 let tls = tls.expect("H3 upload uses TLS");
                 let endpoint = || H3Endpoint::new(tls, server, port, dial);
@@ -862,6 +873,7 @@ impl XhttpConfig {
         Ok(tunnel)
     }
 
+    #[cfg(not(feature = "forkop-client-lite"))]
     fn h3_pool(&self) -> &xhttp_h3::Pool {
         self.h3_pool.get_or_init(|| {
             xhttp_h3::Pool::new(
@@ -871,6 +883,7 @@ impl XhttpConfig {
         })
     }
 
+    #[cfg(not(feature = "forkop-client-lite"))]
     pub(crate) async fn connect_h3(
         &self,
         tls: &TlsOptions,
@@ -905,6 +918,7 @@ impl XhttpConfig {
         }))
     }
 
+    #[cfg(not(feature = "forkop-client-lite"))]
     async fn open_h3_download(
         &self,
         session: &mut SplitConn,
@@ -941,6 +955,7 @@ impl XhttpConfig {
         Ok(())
     }
 
+    #[cfg(not(feature = "forkop-client-lite"))]
     async fn open_h3_upload(
         &self,
         session: &mut SplitConn,
@@ -1242,6 +1257,7 @@ impl XhttpConfig {
                 seq: 0,
                 dialer,
                 h2_client: None,
+                #[cfg(not(feature = "forkop-client-lite"))]
                 h3_client: None,
                 h1_client: Some(client),
                 first_connection,
@@ -1317,6 +1333,7 @@ fn no_h1_dialer() -> std::sync::Arc<Dialer> {
     })
 }
 
+#[cfg(not(feature = "forkop-client-lite"))]
 struct H3Endpoint {
     tls: TlsOptions,
     server: String,
@@ -1324,6 +1341,7 @@ struct H3Endpoint {
     dial: DialOptions,
 }
 
+#[cfg(not(feature = "forkop-client-lite"))]
 impl H3Endpoint {
     fn new(tls: &TlsOptions, server: &str, port: u16, dial: &DialOptions) -> Self {
         Self {
@@ -1335,11 +1353,13 @@ impl H3Endpoint {
     }
 }
 
+#[cfg(not(feature = "forkop-client-lite"))]
 struct H3PacketClient {
     lease: xhttp_h3::Lease,
     endpoint: H3Endpoint,
 }
 
+#[cfg(not(feature = "forkop-client-lite"))]
 impl H3PacketClient {
     async fn start(
         &mut self,
@@ -1370,6 +1390,7 @@ struct PostWriter {
     seq: u64,
     dialer: std::sync::Arc<Dialer>,
     h2_client: Option<H2PacketClient>,
+    #[cfg(not(feature = "forkop-client-lite"))]
     h3_client: Option<Box<H3PacketClient>>,
     first_connection: Option<AnyStream>,
     h1_client: Option<super::xmux::H1Session>,
@@ -1563,6 +1584,7 @@ impl PostWriter {
                 .await;
         }
 
+        #[cfg(not(feature = "forkop-client-lite"))]
         if let Some(h3_client) = &mut self.h3_client {
             return h3_client.start(&self.cfg, req, payload).await;
         }
@@ -1756,6 +1778,7 @@ struct PacketsUp {
 enum Up {
     Stream(Box<StreamUp>),
     H2Stream(Box<H2StreamUp>),
+    #[cfg(not(feature = "forkop-client-lite"))]
     H3(AnyStream),
     Packets(Box<PacketsUp>),
     None,
@@ -2086,6 +2109,7 @@ impl AsyncWrite for XhttpConn {
                 }
                 Pin::new(&mut state.io).poll_write(cx, buf)
             }
+            #[cfg(not(feature = "forkop-client-lite"))]
             Up::H3(io) => Pin::new(io).poll_write(cx, buf),
             Up::Packets(state) => {
                 if let Some(e) = state.failure.error() {
@@ -2118,6 +2142,7 @@ impl AsyncWrite for XhttpConn {
                 }
                 Pin::new(&mut state.io).poll_flush(cx)
             }
+            #[cfg(not(feature = "forkop-client-lite"))]
             Up::H3(io) => Pin::new(io).poll_flush(cx),
             Up::Packets(state) => {
                 if let Some(e) = state.failure.error() {
@@ -2189,6 +2214,7 @@ impl AsyncWrite for XhttpConn {
                 }
                 ready!(Pin::new(&mut state.io).poll_shutdown(cx))?;
             }
+            #[cfg(not(feature = "forkop-client-lite"))]
             Up::H3(io) => ready!(Pin::new(io).poll_shutdown(cx))?,
             Up::Packets(state) => {
                 ready!(Pin::new(&mut state.io).poll_shutdown(cx))?;
@@ -2877,6 +2903,7 @@ mod tests {
             seq: 0,
             dialer,
             h2_client: None,
+            #[cfg(not(feature = "forkop-client-lite"))]
             h3_client: None,
             h1_client: None,
             first_connection: None,
@@ -4000,6 +4027,7 @@ mod tests {
                     Box::pin(async { Err(io::Error::other("first connection was supplied")) })
                 }),
                 h2_client: None,
+                #[cfg(not(feature = "forkop-client-lite"))]
                 h3_client: None,
                 h1_client: None,
                 first_connection: Some(Box::new(client)),
@@ -4145,6 +4173,7 @@ mod tests {
             authority: "srv".into(),
             session_id: "test-session".into(),
             h2_client: None,
+            #[cfg(not(feature = "forkop-client-lite"))]
             h3_client: None,
             h1_client: None,
             first_connection: None,

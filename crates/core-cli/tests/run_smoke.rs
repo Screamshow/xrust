@@ -19,7 +19,7 @@ use serde_json::json;
 const STARTUP: Duration = Duration::from_secs(30);
 
 #[test]
-fn tailscale_capabilities_are_available() {
+fn tailscale_capabilities_match_the_edition() {
     for command in [
         "tailscale-native-capability",
         "tailscale-exit-capability",
@@ -29,8 +29,12 @@ fn tailscale_capabilities_are_available() {
             .arg(command)
             .output()
             .expect("query Tailscale capability");
-        assert!(output.status.success(), "{command}");
-        assert_eq!(output.stdout, b"1\n", "{command}");
+        if cfg!(feature = "forkop-client-lite") {
+            assert!(!output.status.success(), "{command}");
+        } else {
+            assert!(output.status.success(), "{command}");
+            assert_eq!(output.stdout, b"1\n", "{command}");
+        }
     }
 }
 
@@ -202,6 +206,13 @@ fn version_is_the_shape_forkop_parses() {
     let version = env!("CARGO_PKG_VERSION");
     let lines: Vec<&str> = said.lines().collect();
     assert_eq!(lines[0], format!("xrust version {version}"), "{said}");
+    if cfg!(feature = "forkop-client-lite") {
+        assert!(lines.contains(&"Edition: lite"), "{said}");
+        assert!(!said.contains("transport.xhttp.http3"), "{said}");
+        assert!(!said.contains("with_tailscale"), "{said}");
+        assert!(said.contains("transport.xhttp.http2"), "{said}");
+        return;
+    }
     // Forkop X turns features on by these tokens: the order is kept and new
     // ones go at the end
     assert!(
@@ -213,6 +224,92 @@ fn version_is_the_shape_forkop_parses() {
     assert!(
         lines.contains(&"Tags: with_utls,with_clash_api,with_tailscale"),
         "{said}"
+    );
+}
+
+#[cfg(feature = "forkop-client-lite")]
+#[test]
+fn lite_check_rejects_excluded_transports() {
+    let configs = [
+        json!({"endpoints": [{"type": "tailscale"}]}),
+        json!({"outbounds": [{"type": "masque"}]}),
+        json!({"dns": {"servers": [{"type": "quic"}]}}),
+        json!({"dns": {"servers": [{"type": "h3"}]}}),
+        json!({"dns": {"servers": [{"type": "tailscale"}]}}),
+        json!({"outbounds": [{
+            "type": "vless",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "uuid": "00000000-0000-0000-0000-000000000001",
+            "tls": {"enabled": true, "alpn": ["h3"]},
+            "transport": {"type": "xhttp"}
+        }]}),
+    ];
+    for (index, config) in configs.iter().enumerate() {
+        let path = write_config(
+            &format!("lite-check-{}-{index}", std::process::id()),
+            config,
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_xrust"))
+            .args(["check", "-c"])
+            .arg(&path)
+            .output()
+            .expect("run check");
+        let _ = std::fs::remove_file(path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{config}");
+        assert!(stderr.contains("excluded from Xrust Lite"), "{stderr}");
+    }
+}
+
+#[cfg(feature = "forkop-client-lite")]
+#[test]
+fn lite_check_keeps_hysteria2_amneziawg_and_xhttp2() {
+    let mut settings = config(free_port());
+    settings["endpoints"] = json!([{
+        "type": "wireguard",
+        "tag": "awg",
+        "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "address": ["192.0.2.2/32"],
+        "jc": 4, "jmin": 40, "jmax": 70, "s1": 0, "s2": 0,
+        "h1": 1, "h2": 2, "h3": 3, "h4": 4,
+        "peers": [{
+            "address": "192.0.2.3",
+            "port": 51820,
+            "public_key": "Q0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0M=",
+            "allowed_ips": ["192.0.2.3/32"]
+        }]
+    }]);
+    settings["outbounds"].as_array_mut().unwrap().extend([
+        json!({
+            "type": "hysteria2",
+            "tag": "hy2",
+            "server": "192.0.2.3",
+            "server_port": 443,
+            "password": "fixture",
+            "tls": {"enabled": true, "server_name": "fixture.invalid"}
+        }),
+        json!({
+            "type": "vless",
+            "tag": "xhttp2",
+            "server": "192.0.2.3",
+            "server_port": 443,
+            "uuid": "00000000-0000-0000-0000-000000000001",
+            "tls": {"enabled": true, "alpn": ["h2"], "server_name": "fixture.invalid"},
+            "transport": {"type": "xhttp"}
+        }),
+    ]);
+    let path = write_config(&format!("lite-keeps-{}", std::process::id()), &settings);
+    let output = Command::new(env!("CARGO_BIN_EXE_xrust"))
+        .args(["check", "-c"])
+        .arg(&path)
+        .output()
+        .expect("run check");
+    let _ = std::fs::remove_file(path);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

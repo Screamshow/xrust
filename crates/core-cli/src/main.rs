@@ -54,10 +54,15 @@ use std::process::ExitCode;
 
 fn version_line() -> String {
     let version = env!("CARGO_PKG_VERSION");
+    let (xhttp_h3, tailscale, edition) = if cfg!(feature = "forkop-client-lite") {
+        ("", "", "Edition: lite\n")
+    } else {
+        (",transport.xhttp.http3", ",with_tailscale", "")
+    };
     format!(
         "xrust version {version}\n\
-         Features: transport.xhttp,transport.xhttp.http1,transport.xhttp.http2,transport.xhttp.http3,outbound.trojan,outbound.vless.encryption,sniff.bittorrent-extended,outbound.transport-mark,transport.xhttp.split,transport.grpc.multi,tls.xray-pins,tls.verify-name\n\
-         Tags: with_utls,with_clash_api,with_tailscale\n"
+         Features: transport.xhttp,transport.xhttp.http1,transport.xhttp.http2{xhttp_h3},outbound.trojan,outbound.vless.encryption,sniff.bittorrent-extended,outbound.transport-mark,transport.xhttp.split,transport.grpc.multi,tls.xray-pins,tls.verify-name\n\
+         Tags: with_utls,with_clash_api{tailscale}\n{edition}"
     )
 }
 
@@ -690,12 +695,14 @@ fn main() -> ExitCode {
         "check" => cmd_check(&cmd_args),
         "reload-plan" => cmd_reload_plan(&cmd_args),
         "run" => cmd_run(&cmd_args),
+        #[cfg(not(feature = "forkop-client-lite"))]
         "tailscale-native-capability"
         | "tailscale-exit-capability"
         | "tailscale-ssh-capability" => {
             println!("1");
             Ok(())
         }
+        #[cfg(not(feature = "forkop-client-lite"))]
         "tailscale-luci" => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()

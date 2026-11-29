@@ -35,9 +35,11 @@ use crate::outbound::block::Block;
 use crate::outbound::chain::Chain;
 use crate::outbound::direct::Direct;
 use crate::outbound::hysteria2::Hysteria2;
+#[cfg(not(feature = "forkop-client-lite"))]
 use crate::outbound::masque::Masque;
 use crate::outbound::proxy::{HttpOut, Selector};
 use crate::outbound::secure::{Trojan, Vless};
+#[cfg(not(feature = "forkop-client-lite"))]
 use crate::outbound::tailscale::Tailscale;
 use crate::outbound::urltest::Urltest;
 use crate::outbound::wireguard::WireGuard;
@@ -244,11 +246,13 @@ pub enum Outbound {
     Vless(Vless),
     Trojan(Trojan),
     Hysteria2(Hysteria2),
+    #[cfg(not(feature = "forkop-client-lite"))]
     Masque(Masque),
     WireGuard(Arc<WireGuard>),
     Urltest(Urltest),
     Selector(Selector),
     Chain(Chain),
+    #[cfg(not(feature = "forkop-client-lite"))]
     Tailscale(Tailscale),
 }
 
@@ -267,11 +271,13 @@ impl Outbound {
             Outbound::Vless(vless) => vless.connect(target).await.map(Conn::Plain),
             Outbound::Trojan(trojan) => trojan.connect(target).await.map(Conn::Plain),
             Outbound::Hysteria2(hy2) => hy2.connect(target).await.map(Conn::Plain),
+            #[cfg(not(feature = "forkop-client-lite"))]
             Outbound::Masque(masque) => masque.connect(target).await.map(Conn::Plain),
             Outbound::WireGuard(wg) => wg.connect(target).await.map(Conn::Plain),
             Outbound::Urltest(urltest) => urltest.connect(router, target).await,
             Outbound::Selector(selector) => selector.connect(router, target).await,
             Outbound::Chain(chain) => chain.connect(router, target).await,
+            #[cfg(not(feature = "forkop-client-lite"))]
             Outbound::Tailscale(ts) => ts.connect(target).await.map(Conn::Plain),
         }
     }
@@ -285,6 +291,7 @@ impl Outbound {
         match self {
             Outbound::Direct(direct) => direct.connect_udp(target).await,
             Outbound::Hysteria2(hy2) => hy2.connect_udp(target).await,
+            #[cfg(not(feature = "forkop-client-lite"))]
             Outbound::Masque(masque) => masque.connect_udp(target).await,
             Outbound::Vless(vless) => vless.connect_udp(target).await,
             Outbound::Trojan(trojan) => trojan.connect_udp(target).await,
@@ -296,6 +303,7 @@ impl Outbound {
             Outbound::Selector(selector) => selector.connect_udp(router, target).await,
             Outbound::Urltest(urltest) => urltest.connect_udp(router, target).await,
             Outbound::Chain(chain) => chain.connect_udp(router, target).await,
+            #[cfg(not(feature = "forkop-client-lite"))]
             Outbound::Tailscale(ts) => ts.connect_udp(target).await,
             _ => Err(io::Error::other("udp not supported by this outbound")),
         }
@@ -339,6 +347,7 @@ impl Outbound {
             "vless" => Ok(Outbound::Vless(Vless::build(obj, at)?)),
             "trojan" => Ok(Outbound::Trojan(Trojan::build(obj, at)?)),
             "hysteria2" => Ok(Outbound::Hysteria2(Hysteria2::build(obj, at)?)),
+            #[cfg(not(feature = "forkop-client-lite"))]
             "masque" => Ok(Outbound::Masque(Masque::build(obj, at)?)),
             "urltest" => Ok(Outbound::Urltest(Urltest::build(obj, at)?)),
             "selector" => Ok(Outbound::Selector(Selector::build(obj, at)?)),
@@ -959,6 +968,7 @@ impl RouterInner {
                 "openconnect" => anyhow::bail!(
                     "{at}: openconnect client is not implemented yet (config check parity only)"
                 ),
+                #[cfg(not(feature = "forkop-client-lite"))]
                 "tailscale" => Outbound::Tailscale(Tailscale::build(map, &at)?),
                 _ => anyhow::bail!("{at}: unknown endpoint type: {ty}"),
             };

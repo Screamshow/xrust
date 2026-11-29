@@ -15,6 +15,10 @@ forkop-client = [
     "clash-api",
     "core-config/forkop-client",
 ]
+forkop-client-lite = [
+    "forkop-client",
+    "core-config/forkop-client-lite",
+]
 server-inbounds = ["core-config/server-inbounds"]
 clash-api = []
 allocstat = []

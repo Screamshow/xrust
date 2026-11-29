@@ -8,6 +8,7 @@ pub(crate) mod h2io;
 mod http;
 pub(crate) mod xhttp;
 mod xhttp_gzip;
+#[cfg(not(feature = "forkop-client-lite"))]
 mod xhttp_h3;
 pub(crate) mod xmux;
 
@@ -410,6 +411,7 @@ impl Transport {
                 let dialer = self.dialer(tls, server, port, dial);
                 return cfg.connect_split(tls, server, port, dial, dialer).await;
             }
+            #[cfg(not(feature = "forkop-client-lite"))]
             if let Some(tls) = tls.filter(|tls| xhttp_h3::selected(Some(tls))) {
                 return cfg.connect_h3(tls, server, port, dial).await;
             }
@@ -597,6 +599,7 @@ impl Transport {
         port: u16,
         dial: &crate::outbound::dial::DialOptions,
     ) -> io::Result<AnyStream> {
+        #[cfg(not(feature = "forkop-client-lite"))]
         if matches!(&self.kind, Kind::Xhttp(_)) && xhttp_h3::selected(tls) {
             return Err(io::Error::other(
                 "xhttp: HTTP/3 requires a UDP dial, not a connected TCP stream",

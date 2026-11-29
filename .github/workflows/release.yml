@@ -22,6 +22,9 @@ jobs:
   check-version:
     name: tag matches the workspace version
     runs-on: ubuntu-24.04
+    outputs:
+      lite: ${{ steps.version.outputs.lite }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,10 +34,13 @@ jobs:
         run: |
           in_cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           tag="${{ inputs.tag || github.ref_name }}"
-          echo "cargo=$in_cargo tag=$tag" >> "$GITHUB_OUTPUT"
           if [ "$in_cargo" != "${tag#rust-x-v}" ]; then
             echo "::error::Cargo.toml says $in_cargo, the release is tagged $tag"
             exit 1
+          fi
+          echo "version=$in_cargo" >> "$GITHUB_OUTPUT"
+          if [ -f scripts/build_openwrt_lite.sh ]; then
+            echo "lite=true" >> "$GITHUB_OUTPUT"
           fi
 
   build:
@@ -140,6 +146,79 @@ jobs:
             rust-x-${{ matrix.name }}-*.sha256
           if-no-files-found: warn
 
+  lite-aarch64:
+    name: Xrust Lite ARM64 (unsigned)
+    needs: check-version
+    if: ${{ needs.check-version.outputs.lite == 'true' }}
+    runs-on: ubuntu-24.04
+    # A failed Lite build skips its upload while standard release signing can proceed.
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-musl
+      - name: Install verified UPX 5.3.1
+        env:
+          UPX_ARCHIVE: upx-5.3.1-amd64_linux.tar.xz
+          UPX_SHA256: a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad
+        run: |
+          archive="$RUNNER_TEMP/$UPX_ARCHIVE"
+          curl -fL --retry 3 "https://github.com/upx/upx/releases/download/v5.3.1/$UPX_ARCHIVE" -o "$archive"
+          printf '%s  %s\n' "$UPX_SHA256" "$archive" | sha256sum --check -
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          echo "XRUST_UPX=$RUNNER_TEMP/upx-5.3.1-amd64_linux/upx" >> "$GITHUB_ENV"
+      - name: Build and verify UPX-packed Xrust Lite
+        run: bash scripts/build_openwrt_lite.sh lite-binaries
+      - name: Run the packed core on an emulated Cortex-A53
+        env:
+          XRUST_WORKERS: "1"
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          sudo bash scripts/install_ci_tools.sh qemu-user
+          binary="lite-binaries/rust-x-lite-aarch64-v$VERSION"
+          version=$(qemu-aarch64 -cpu cortex-a53 "$binary" version)
+          printf '%s\n' "$version" | grep -Fx "xrust version $VERSION"
+          printf '%s\n' "$version" | grep -Fx 'Edition: lite'
+          config="$RUNNER_TEMP/xrust-lite-smoke.json"
+          log="$RUNNER_TEMP/xrust-lite-smoke.log"
+          cat > "$config" <<'JSON'
+          {
+            "log": {"level": "error"},
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "experimental": {"clash_api": {"external_controller": "127.0.0.1:19090"}}
+          }
+          JSON
+          qemu-aarch64 -cpu cortex-a53 "$binary" check -c "$config"
+          qemu-aarch64 -cpu cortex-a53 "$binary" run -c "$config" > "$log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          if ! curl --fail --silent --show-error --noproxy '*' --max-time 5 \
+            --retry 5 --retry-delay 1 --retry-connrefused http://127.0.0.1:19090/connections; then
+            cat "$log"
+            exit 1
+          fi
+      - name: Install OpenWrt APK host tool
+        run: bash scripts/openwrt_apk_tool.sh
+      - name: Package Xrust Lite for OpenWrt
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          sudo env SOURCE_DATE_EPOCH=0 python3 scripts/package_openwrt.py --lite --cpus aarch64 \
+            --upx "$XRUST_UPX" --binaries lite-binaries --output openwrt-lite --apk-tool "$APK_TOOL" \
+            --version "$VERSION" --source-commit "$(git rev-parse HEAD)"
+          (cd openwrt-lite && sha256sum --check OPENWRT-SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xrust-lite-openwrt-${{ needs.check-version.outputs.version }}
+          path: openwrt-lite/
+          if-no-files-found: error
+
   release:
     name: attach to the release
     needs: [build]
@@ -152,6 +231,7 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: artifacts
           merge-multiple: true
       - name: Install OpenWrt APK host tool

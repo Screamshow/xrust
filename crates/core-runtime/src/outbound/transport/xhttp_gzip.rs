@@ -24,6 +24,7 @@ pub(crate) fn request_h1(req: &mut http::Request<()>) -> bool {
 }
 
 /// quic-go uses the same first-value checks as net/http's HTTP/1 client.
+#[cfg(not(feature = "forkop-client-lite"))]
 pub(crate) fn request_h3(req: &mut http::Request<()>) -> bool {
     request_h1(req)
 }
@@ -49,6 +50,7 @@ pub(crate) fn encoded(headers: &http::HeaderMap) -> bool {
         .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"))
 }
 
+#[cfg(not(feature = "forkop-client-lite"))]
 pub(crate) fn encoded_h3(headers: &http::HeaderMap) -> bool {
     headers
         .get(CONTENT_ENCODING)

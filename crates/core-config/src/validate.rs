@@ -3813,6 +3813,12 @@ pub fn validate(root: &Value) -> Result<(), String> {
         if let Some(entries) = root.get(section).and_then(Value::as_array) {
             for (i, entry) in entries.iter().enumerate() {
                 if let Some(ty) = entry.get("type").and_then(Value::as_str) {
+                    if cfg!(feature = "forkop-client-lite") && matches!(ty, "tailscale" | "masque")
+                    {
+                        return Err(format!(
+                            "{section}[{i}]: protocol {ty:?} is excluded from Xrust Lite"
+                        ));
+                    }
                     let removed = matches!(
                         ty,
                         "naive"
@@ -4745,6 +4751,11 @@ fn validate_dns(dns: &Value, tags: &mut HashSet<String>) -> Result<(), String> {
         let ty = ty
             .as_str()
             .ok_or_else(|| format!("dns.servers[{i}].type: must be a string"))?;
+        if cfg!(feature = "forkop-client-lite") && matches!(ty, "quic" | "h3" | "tailscale") {
+            return Err(format!(
+                "dns.servers[{i}]: transport {ty:?} is excluded from Xrust Lite"
+            ));
+        }
         if !DNS_SERVER_TYPES.contains(&ty) {
             return Err(format!("dns.servers[{i}]: unknown transport type: {ty}"));
         }
@@ -5189,7 +5200,16 @@ fn validate_xhttp_transport(t: &Map<String, Value>, at: &str) -> Result<(), Stri
             return Err(format!("{at}.{k}: json: unknown field \"{k}\""));
         }
     }
+    #[cfg(not(feature = "forkop-client-lite"))]
     crate::xhttp_quic::Params::parse(t.get("quic_params"), &format!("{at}.quic_params"))?;
+    #[cfg(feature = "forkop-client-lite")]
+    if t.get("quic_params")
+        .is_some_and(|value| !prunes_value(value))
+    {
+        return Err(format!(
+            "{at}.quic_params: XHTTP over HTTP/3 is excluded from Xrust Lite"
+        ));
+    }
     let mode = t.get("mode").and_then(Value::as_str).unwrap_or("");
     match mode {
         "" | "auto" | "packet-up" | "stream-up" | "stream-one" => {}
@@ -5500,10 +5520,17 @@ fn validate_xhttp_client_tls(tls: Option<&Value>, at: &str) -> Result<(), String
                 .as_array()
                 .is_some_and(|alpn| alpn.len() == 1 && alpn[0].as_str() == Some("h3"))
     });
-    if h3 && !reality && tls.get("max_version").and_then(Value::as_str) == Some("1.2") {
-        return Err(format!(
-            "{at}.tls.max_version: XHTTP over HTTP/3 requires TLS 1.3"
-        ));
+    if h3 && !reality {
+        if cfg!(feature = "forkop-client-lite") {
+            return Err(format!(
+                "{at}.tls.alpn: XHTTP over HTTP/3 is excluded from Xrust Lite"
+            ));
+        }
+        if tls.get("max_version").and_then(Value::as_str) == Some("1.2") {
+            return Err(format!(
+                "{at}.tls.max_version: XHTTP over HTTP/3 requires TLS 1.3"
+            ));
+        }
     }
     Ok(())
 }

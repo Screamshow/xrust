@@ -3,12 +3,14 @@ pub mod chain;
 pub mod dial;
 pub mod direct;
 pub mod hysteria2;
+#[cfg(not(feature = "forkop-client-lite"))]
 pub mod masque;
 pub mod mux;
 pub mod packet;
 pub mod proxy;
 pub mod quic;
 pub mod secure;
+#[cfg(not(feature = "forkop-client-lite"))]
 pub mod tailscale;
 pub mod transport;
 pub mod urltest;
