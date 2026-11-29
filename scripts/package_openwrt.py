@@ -42,7 +42,7 @@ printf 'sing-box version 1.14.2-rust-x.%s\\n' "$version"
 """
 
 
-def validate_elf(binary, cpu, elf_class, machine):
+def validate_elf(binary, cpu, elf_class, machine, *, packed=False):
     if (len(binary) < 52 or binary[:6] != b'\x7fELF' + bytes([elf_class, 1]) or
             int.from_bytes(binary[18:20], 'little') != machine):
         raise ValueError(f'Wrong ELF architecture: {cpu}')
@@ -52,6 +52,18 @@ def validate_elf(binary, cpu, elf_class, machine):
     flags = struct.unpack_from('<I', binary, 36)[0]
     if flags & 0xf0000000 != 0x70000000 or flags & 0xf000 != 0x1000:
         raise ValueError('MIPS package requires MIPS32r2 O32')
+    if packed:
+        # UPX removes section headers. The kernel reads the ABI flags from PT_MIPS_ABIFLAGS.
+        offset = struct.unpack_from('<I', binary, 28)[0]
+        entry_size, count = struct.unpack_from('<HH', binary, 42)
+        if entry_size != 32 or offset + count * entry_size > len(binary):
+            raise ValueError('Invalid packed MIPS program table')
+        for index in range(count):
+            kind, start, _, _, size = struct.unpack_from('<5I', binary, offset + index * entry_size)
+            if kind == 0x70000003 and size >= 24 and start + size <= len(binary):
+                if binary[start + 2:start + 4] == bytes([32, 2]) and binary[start + 7] == 3:
+                    return
+        raise ValueError('Packed MIPS package requires soft-float ABI')
     offset = struct.unpack_from('<I', binary, 32)[0]
     entry_size, count, names_index = struct.unpack_from('<HHH', binary, 46)
     if entry_size != 40 or names_index >= count or offset + count * entry_size > len(binary):
@@ -154,8 +166,8 @@ def main():
     requested = a.cpus.split(',')
     if not requested or len(requested) != len(set(requested)) or set(requested) - {'aarch64', 'x86_64', 'mipsel'}:
         p.error('Invalid --cpus selection')
-    if a.lite and (requested != ['aarch64'] or a.legacy_layout):
-        p.error('Lite requires --cpus aarch64 and the native layout')
+    if a.lite and a.legacy_layout:
+        p.error('Lite requires the native layout')
     package_name = 'rust-x-lite' if a.lite else 'rust-x'
     conflicts = CONFLICTS + (['rust-x'] if a.lite else ['rust-x-lite'])
     description = 'Xrust Lite router core for Forkop X Lite' if a.lite else 'Xrust router core for Forkop'
@@ -164,11 +176,13 @@ def main():
     native_start = NATIVE_START if not a.lite else NATIVE_START.split(
         b'if [ -f /etc/forkop-tailscale/enabled ]', 1)[0] + b'exit 0\n'
     if a.lite:
-        subprocess.run([a.upx, '-t', str(a.binaries / f'{package_name}-aarch64-v{a.version}')], check=True)
+        for cpu in requested:
+            executable = a.binaries / f'{package_name}-{cpu}-v{a.version}'
+            subprocess.run([a.upx, '-t', str(executable)], check=True)
     for cpu, arch, elf_class, machine in TARGETS:
         if cpu not in requested: continue
         binary = (a.binaries / f'{package_name}-{cpu}-v{a.version}').read_bytes()
-        validate_elf(binary, cpu, elf_class, machine)
+        validate_elf(binary, cpu, elf_class, machine, packed=a.lite)
         dependencies = DEPENDENCIES + (['libc', 'libgcc'] if cpu == 'mipsel' else [])
         metadata = dict(package=package_name, version=a.version, package_revision=a.revision,
                         architecture=arch, source_commit=a.source_commit,
