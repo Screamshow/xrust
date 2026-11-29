@@ -21,6 +21,7 @@ use crate::dns::QueryMeta;
 use crate::inbound::AnyWrite;
 use crate::inbound::Target;
 use crate::logging;
+use crate::route::sniff_bittorrent::observe::UdpObservation;
 use crate::route::{ConnContext, Decision, Router};
 
 /// Idle timeout for an outbound UDP flow (sing-box `C.UDPTimeout` family;
@@ -120,6 +121,7 @@ enum Opened {
 }
 
 struct Flow {
+    bittorrent: Option<Arc<UdpObservation>>,
     tracker: Option<Arc<crate::clash_state::ConnHandle>>,
     kind: FlowKind,
     last_ms: AtomicU64,
@@ -179,6 +181,12 @@ enum FlowKind {
 }
 
 impl Flow {
+    fn observe_request(&self, payload: &[u8]) {
+        if let Some(observation) = &self.bittorrent {
+            observation.request(payload);
+        }
+    }
+
     fn record_upload(&self, bytes: usize) {
         if let Some(tracker) = &self.tracker {
             tracker.add_upload(bytes as u64);
@@ -229,6 +237,7 @@ impl Flow {
                     break;
                 };
                 if let FlowKind::Outbound { sock } = &self.kind {
+                    self.observe_request(&pkt);
                     let result = tokio::select! {
                         result = tokio::time::timeout(self.timeout, sock.send(&pkt)) => result,
                         _ = async {
@@ -647,6 +656,7 @@ impl UdpHub {
             flow.touch();
             return true;
         }
+        flow.observe_request(payload);
         match sock.try_send(payload) {
             Ok(n) => {
                 flow.record_upload(n);
@@ -877,6 +887,7 @@ impl UdpHub {
         match &flow.kind {
             FlowKind::Dns => self.hijack_one(reply, source, dest, payload, tag).await,
             FlowKind::Outbound { sock } => {
+                flow.observe_request(payload);
                 let n = sock.send(payload).await?;
                 flow.record_upload(n);
                 Ok(())
@@ -958,6 +969,7 @@ impl UdpHub {
         ));
         let flow = match decision {
             Decision::HijackDns => Flow {
+                bittorrent: None,
                 tracker: None,
                 kind: FlowKind::Dns,
                 last_ms: AtomicU64::new(now_ms()),
@@ -994,6 +1006,7 @@ impl UdpHub {
                         .scope(policy, self.router.connect_udp_index(idx, target)) => result?,
                 };
                 let sock = Arc::new(sock);
+                let bittorrent = UdpObservation::new(&ctx, target, &self.router.bittorrent_peers);
                 let reverse = reverse_flow(
                     Arc::clone(&sock),
                     reply,
@@ -1003,11 +1016,13 @@ impl UdpHub {
                     Arc::clone(self),
                     key.clone(),
                     Some(Arc::clone(&tracker)),
+                    bittorrent.clone(),
                 );
                 let mut tasks = self.reverse_tasks.lock().expect("reverse tasks");
                 while tasks.try_join_next().is_some() {}
                 tasks.spawn(reverse);
                 Flow {
+                    bittorrent,
                     tracker: Some(tracker),
                     kind: FlowKind::Outbound { sock },
                     last_ms: AtomicU64::new(now_ms()),
@@ -1204,6 +1219,7 @@ async fn reverse_flow(
     hub: Arc<UdpHub>,
     key: FlowKey,
     tracker: Option<Arc<crate::clash_state::ConnHandle>>,
+    bittorrent: Option<Arc<UdpObservation>>,
 ) {
     let FlowKey { source, dest, .. } = key;
     // the datagram being replied, as large as the largest so far
@@ -1236,6 +1252,9 @@ async fn reverse_flow(
                 }
                 if let Some(tracker) = &tracker {
                     tracker.add_download(n as u64);
+                }
+                if let Some(observation) = &bittorrent {
+                    observation.response(&datagram);
                 }
                 let framed: &[u8] = if frame == DatagramFrame::Raw {
                     &datagram
@@ -1641,6 +1660,7 @@ mod tests {
         hub.flows.write().expect("flows").insert(
             key.clone(),
             Arc::new(Flow {
+                bittorrent: None,
                 tracker: None,
                 kind: FlowKind::Outbound { sock: replacement },
                 last_ms: AtomicU64::new(now_ms()),
@@ -1658,6 +1678,7 @@ mod tests {
             Duration::from_millis(20),
             Arc::clone(&hub),
             key.clone(),
+            None,
             None,
         );
         tokio::time::timeout(Duration::from_secs(1), reverse)

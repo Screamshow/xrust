@@ -1440,6 +1440,8 @@ pub(crate) async fn connect_tracked(
         _ = signal.wait() => return Err(closed_by_api()),
         result = router.connect_index(index, &ctx.destination) => result?,
     };
+    let conn =
+        crate::route::sniff_bittorrent::observe::observe_tcp(conn, ctx, &router.bittorrent_peers);
     Ok((conn, tracker))
 }
 

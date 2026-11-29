@@ -1,6 +1,8 @@
 //! Optional BitTorrent classifiers. No peer cache or payload copies.
 //! These signals identify a connection, never every service on a peer IP.
 
+pub(crate) mod observe;
+
 // Bounds apply only to optional DHT inspection, not datagram forwarding.
 const DHT_BYTES: usize = 4096;
 const DHT_ITEMS: usize = 256;

@@ -9,7 +9,7 @@ pub mod rule_set;
 pub mod rule_set_index;
 pub mod rule_set_remote;
 pub mod sniff;
-mod sniff_bittorrent;
+pub(crate) mod sniff_bittorrent;
 mod sniff_quic;
 
 use std::collections::HashMap;
@@ -804,6 +804,7 @@ pub struct RouterInner {
 }
 
 pub struct Router {
+    pub(crate) bittorrent_peers: sniff_bittorrent::observe::SharedPeers,
     connection_scope: Arc<()>,
     inner: std::sync::RwLock<Arc<RouterInner>>,
     applied_config: std::sync::Mutex<Value>,
@@ -1244,6 +1245,7 @@ impl Router {
         let inner = RouterInner::build_reusing(root, Some(&previous))?;
         Ok(Arc::new(Self {
             inner: std::sync::RwLock::new(Arc::new(inner)),
+            bittorrent_peers: Default::default(),
             connection_scope: Arc::new(()),
             applied_config: std::sync::Mutex::new(serde_json::json!({"generation": 0})),
             selection_cache: std::sync::RwLock::new(None),
@@ -1255,6 +1257,7 @@ impl Router {
         inner.publish();
         let router = Arc::new(Router {
             inner: std::sync::RwLock::new(Arc::new(inner)),
+            bittorrent_peers: Default::default(),
             connection_scope: Arc::new(()),
             applied_config: std::sync::Mutex::new(serde_json::json!({"generation": 0})),
             selection_cache: std::sync::RwLock::new(None),
@@ -1283,6 +1286,7 @@ impl Router {
     pub(crate) fn probe_snapshot(&self, inner: Arc<RouterInner>) -> Arc<Self> {
         Arc::new(Self {
             inner: std::sync::RwLock::new(inner),
+            bittorrent_peers: Default::default(),
             connection_scope: Arc::clone(&self.connection_scope),
             applied_config: std::sync::Mutex::new(Value::Null),
             selection_cache: std::sync::RwLock::new(None),
