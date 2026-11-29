@@ -14,4 +14,4 @@ fi
 # Enable only cargo's build-std with the exact rust-src belonging to rustc.
 export RUSTC_BOOTSTRAP=1
 cargo build --locked -Z build-std=std,panic_abort -p core-cli \
-    --no-default-features --features forkop-client --release --target mipsel-unknown-linux-musl "$@"
+    --no-default-features --features "${XRUST_CLIENT_FEATURE:-forkop-client}" --release --target mipsel-unknown-linux-musl "$@"

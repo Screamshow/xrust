@@ -146,8 +146,8 @@ jobs:
             rust-x-${{ matrix.name }}-*.sha256
           if-no-files-found: warn
 
-  lite-aarch64:
-    name: Xrust Lite ARM64 (unsigned)
+  lite-openwrt:
+    name: Xrust Lite OpenWrt (unsigned)
     needs: check-version
     if: ${{ needs.check-version.outputs.lite == 'true' }}
     runs-on: ubuntu-24.04
@@ -162,7 +162,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
-          targets: aarch64-unknown-linux-musl
+          targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl
+          components: rust-src
+      - name: Install Lite build and runtime tools
+        run: |
+          sudo bash scripts/install_ci_tools.sh musl-tools qemu-user
+          echo "MIPS_TOOLCHAIN=$(bash scripts/openwrt_mips_toolchain.sh)" >> "$GITHUB_ENV"
       - name: Install verified UPX 5.3.1
         env:
           UPX_ARCHIVE: upx-5.3.1-amd64_linux.tar.xz
@@ -174,17 +179,12 @@ jobs:
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           echo "XRUST_UPX=$RUNNER_TEMP/upx-5.3.1-amd64_linux/upx" >> "$GITHUB_ENV"
       - name: Build and verify UPX-packed Xrust Lite
-        run: bash scripts/build_openwrt_lite.sh lite-binaries
-      - name: Run the packed core on an emulated Cortex-A53
+        run: bash scripts/build_openwrt_lite.sh lite-binaries aarch64 x86_64 mipsel
+      - name: Run the packed cores and verify Clash API
         env:
           XRUST_WORKERS: "1"
           VERSION: ${{ needs.check-version.outputs.version }}
         run: |
-          sudo bash scripts/install_ci_tools.sh qemu-user
-          binary="lite-binaries/rust-x-lite-aarch64-v$VERSION"
-          version=$(qemu-aarch64 -cpu cortex-a53 "$binary" version)
-          printf '%s\n' "$version" | grep -Fx "xrust version $VERSION"
-          printf '%s\n' "$version" | grep -Fx 'Edition: lite'
           config="$RUNNER_TEMP/xrust-lite-smoke.json"
           log="$RUNNER_TEMP/xrust-lite-smoke.log"
           cat > "$config" <<'JSON'
@@ -194,22 +194,32 @@ jobs:
             "experimental": {"clash_api": {"external_controller": "127.0.0.1:19090"}}
           }
           JSON
-          qemu-aarch64 -cpu cortex-a53 "$binary" check -c "$config"
-          qemu-aarch64 -cpu cortex-a53 "$binary" run -c "$config" > "$log" 2>&1 &
-          pid=$!
-          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
-          if ! curl --fail --silent --show-error --noproxy '*' --max-time 5 \
-            --retry 5 --retry-delay 1 --retry-connrefused http://127.0.0.1:19090/connections; then
-            cat "$log"
-            exit 1
-          fi
+          smoke() (
+            version=$("$@" version)
+            printf '%s\n' "$version" | grep -Fx "xrust version $VERSION"
+            printf '%s\n' "$version" | grep -Fx 'Edition: lite'
+            "$@" check -c "$config"
+            "$@" run -c "$config" > "$log" 2>&1 &
+            pid=$!
+            trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+            if ! curl --fail --silent --show-error --noproxy '*' --max-time 5 \
+              --retry 5 --retry-delay 1 --retry-connrefused http://127.0.0.1:19090/connections; then
+              cat "$log"
+              exit 1
+            fi
+          )
+          smoke qemu-aarch64 -cpu cortex-a53 "lite-binaries/rust-x-lite-aarch64-v$VERSION"
+          smoke "lite-binaries/rust-x-lite-x86_64-v$VERSION"
+          smoke qemu-mipsel -cpu 24Kc -L "$MIPS_TOOLCHAIN" "lite-binaries/rust-x-lite-mipsel-v$VERSION"
+          python3 scripts/test_mips_runtime.py --qemu qemu-mipsel --sysroot "$MIPS_TOOLCHAIN" \
+            --binary "lite-binaries/rust-x-lite-mipsel-v$VERSION"
       - name: Install OpenWrt APK host tool
         run: bash scripts/openwrt_apk_tool.sh
       - name: Package Xrust Lite for OpenWrt
         env:
           VERSION: ${{ needs.check-version.outputs.version }}
         run: |
-          sudo env SOURCE_DATE_EPOCH=0 python3 scripts/package_openwrt.py --lite --cpus aarch64 \
+          sudo env SOURCE_DATE_EPOCH=0 python3 scripts/package_openwrt.py --lite --cpus aarch64,x86_64,mipsel \
             --upx "$XRUST_UPX" --binaries lite-binaries --output openwrt-lite --apk-tool "$APK_TOOL" \
             --version "$VERSION" --source-commit "$(git rev-parse HEAD)"
           (cd openwrt-lite && sha256sum --check OPENWRT-SHA256SUMS)
