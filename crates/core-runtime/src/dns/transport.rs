@@ -29,8 +29,10 @@ pub enum Kind {
     Tls,
     Https,
     /// DNS over QUIC (RFC 9250), ALPN `doq`
+    #[cfg(not(feature = "forkop-client-lite"))]
     Quic,
     /// DNS over HTTP/3 (DoH with `h3`), ALPN `h3`
+    #[cfg(not(feature = "forkop-client-lite"))]
     H3,
     Fakeip,
     /// the system resolver
@@ -46,6 +48,7 @@ pub enum Kind {
     /// systemd-resolved local stub resolver
     Resolved,
     /// MagicDNS answers from a configured Tailscale endpoint's live netmap.
+    #[cfg(not(feature = "forkop-client-lite"))]
     Tailscale,
 }
 
@@ -75,7 +78,9 @@ pub struct ServerConfig {
     pub neighbor_domain: Vec<String>,
     /// `type: mdns`: the interfaces to query, empty for all of them
     pub mdns_interfaces: Vec<String>,
+    #[cfg(not(feature = "forkop-client-lite"))]
     pub tailscale_endpoint: Option<String>,
+    #[cfg(not(feature = "forkop-client-lite"))]
     pub tailscale_search_domain: bool,
     doh_h2: Mutex<Option<DohH2Conn>>,
 }
@@ -801,7 +806,9 @@ impl ServerConfig {
             "tcp" => Kind::Tcp,
             "tls" => Kind::Tls,
             "https" => Kind::Https,
+            #[cfg(not(feature = "forkop-client-lite"))]
             "quic" => Kind::Quic,
+            #[cfg(not(feature = "forkop-client-lite"))]
             "h3" => Kind::H3,
             "fakeip" => Kind::Fakeip,
             "local" => Kind::Local,
@@ -810,9 +817,11 @@ impl ServerConfig {
             "group" => Kind::Group,
             "dhcp" => Kind::Dhcp,
             "resolved" => Kind::Resolved,
+            #[cfg(not(feature = "forkop-client-lite"))]
             "tailscale" => Kind::Tailscale,
             other => anyhow::bail!("{at}: dns server type {other:?} not implemented yet"),
         };
+        #[cfg(not(feature = "forkop-client-lite"))]
         let tailscale_endpoint = if kind == Kind::Tailscale {
             if map.get("accept_default_resolvers").and_then(Value::as_bool) == Some(true) {
                 anyhow::bail!("{at}: external Tailscale default resolvers are not supported");
@@ -826,6 +835,7 @@ impl ServerConfig {
         } else {
             None
         };
+        #[cfg(not(feature = "forkop-client-lite"))]
         let tailscale_search_domain = kind == Kind::Tailscale
             && map.get("accept_search_domain").and_then(Value::as_bool) == Some(true);
         let hosts = match kind {
@@ -878,37 +888,46 @@ impl ServerConfig {
             .map(|p| p as u16)
             .unwrap_or(match kind {
                 Kind::Udp | Kind::Tcp | Kind::Tls | Kind::Resolved => 53,
-                Kind::Https | Kind::H3 => 443,
+                Kind::Https => 443,
+                #[cfg(not(feature = "forkop-client-lite"))]
+                Kind::H3 => 443,
+                #[cfg(not(feature = "forkop-client-lite"))]
                 Kind::Quic => 853,
                 Kind::Fakeip
                 | Kind::Local
                 | Kind::Hosts
                 | Kind::Mdns
                 | Kind::Group
-                | Kind::Dhcp
-                | Kind::Tailscale => 0,
+                | Kind::Dhcp => 0,
+                #[cfg(not(feature = "forkop-client-lite"))]
+                Kind::Tailscale => 0,
             });
         // dns tls/https/quic/h3 servers implicitly use TLS: the reference
         // forces `enabled` on when the key is absent, and builds a client with
         // the system roots and the server name when there is no `tls` block at
         // all. Synthesising the block here gives us exactly that.
         let owned;
-        let map_ref: &serde_json::Map<String, Value> =
-            if matches!(kind, Kind::Tls | Kind::Https | Kind::Quic | Kind::H3) {
-                let mut m = map.clone();
-                let entry = m
-                    .entry("tls")
-                    .or_insert_with(|| Value::Object(Default::default()));
-                if let Value::Object(t) = entry
-                    && !t.contains_key("enabled")
-                {
-                    t.insert("enabled".to_string(), Value::Bool(true));
-                }
-                owned = m;
-                &owned
-            } else {
-                map
-            };
+        let uses_tls = match kind {
+            Kind::Tls | Kind::Https => true,
+            #[cfg(not(feature = "forkop-client-lite"))]
+            Kind::Quic | Kind::H3 => true,
+            _ => false,
+        };
+        let map_ref: &serde_json::Map<String, Value> = if uses_tls {
+            let mut m = map.clone();
+            let entry = m
+                .entry("tls")
+                .or_insert_with(|| Value::Object(Default::default()));
+            if let Value::Object(t) = entry
+                && !t.contains_key("enabled")
+            {
+                t.insert("enabled".to_string(), Value::Bool(true));
+            }
+            owned = m;
+            &owned
+        } else {
+            map
+        };
         let tls = TlsOptions::from_outbound(map_ref, &server, at)?;
         let path = map
             .get("path")
@@ -947,17 +966,18 @@ impl ServerConfig {
         };
         // fakeip, local, hosts, mdns and group never dial a server, so they need no
         // address
-        let needs_server = !matches!(
-            kind,
+        let needs_server = match kind {
             Kind::Fakeip
-                | Kind::Local
-                | Kind::Hosts
-                | Kind::Mdns
-                | Kind::Group
-                | Kind::Dhcp
-                | Kind::Resolved
-                | Kind::Tailscale
-        );
+            | Kind::Local
+            | Kind::Hosts
+            | Kind::Mdns
+            | Kind::Group
+            | Kind::Dhcp
+            | Kind::Resolved => false,
+            #[cfg(not(feature = "forkop-client-lite"))]
+            Kind::Tailscale => false,
+            _ => true,
+        };
         if needs_server && server.is_empty() {
             anyhow::bail!("{at}: missing server");
         }
@@ -1076,7 +1096,9 @@ impl ServerConfig {
             group,
             neighbor_domain,
             mdns_interfaces,
+            #[cfg(not(feature = "forkop-client-lite"))]
             tailscale_endpoint,
+            #[cfg(not(feature = "forkop-client-lite"))]
             tailscale_search_domain,
             doh_h2: Mutex::new(None),
         })
@@ -1225,15 +1247,20 @@ pub async fn exchange(
                 exchange_stream(stream, query).await
             }
             Kind::Https => exchange_doh(cfg, addr, query, dialer).await,
+            #[cfg(not(feature = "forkop-client-lite"))]
             Kind::Quic => exchange_doq(cfg, addr, query, dialer).await,
+            #[cfg(not(feature = "forkop-client-lite"))]
             Kind::H3 => exchange_h3(cfg, addr, query, dialer).await,
             Kind::Fakeip
             | Kind::Local
             | Kind::Hosts
             | Kind::Group
             | Kind::Dhcp
-            | Kind::Resolved
-            | Kind::Tailscale => Err(io::Error::other(
+            | Kind::Resolved => Err(io::Error::other(
+                "dns: this transport answers without reaching the wire",
+            )),
+            #[cfg(not(feature = "forkop-client-lite"))]
+            Kind::Tailscale => Err(io::Error::other(
                 "dns: this transport answers without reaching the wire",
             )),
         }
@@ -1688,6 +1715,7 @@ async fn exchange_doh_h1(
 
 /// DNS over QUIC (RFC 9250): one query per bidirectional stream, framed with
 /// the same two-octet length prefix TCP uses.
+#[cfg(not(feature = "forkop-client-lite"))]
 async fn exchange_doq(
     cfg: &ServerConfig,
     addr: SocketAddr,
@@ -1750,6 +1778,7 @@ fn wire_query(query: &[u8]) -> Vec<u8> {
 }
 
 /// DNS over HTTP/3: the same POST DoH sends, carried over QUIC.
+#[cfg(not(feature = "forkop-client-lite"))]
 async fn exchange_h3(
     cfg: &ServerConfig,
     addr: SocketAddr,
@@ -1825,6 +1854,7 @@ async fn exchange_h3(
 
 /// A QUIC endpoint over the socket the dialer picked: direct by default, and
 /// through `dns.server.detour` when the config named one.
+#[cfg(not(feature = "forkop-client-lite"))]
 async fn quic_endpoint(
     cfg: &ServerConfig,
     addr: SocketAddr,

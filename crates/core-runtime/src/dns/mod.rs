@@ -619,6 +619,7 @@ impl DnsService {
                     .map_err(std::io::Error::other)?;
                 return codec::set_id(&raw, info.id);
             }
+            #[cfg(not(feature = "forkop-client-lite"))]
             Kind::Tailscale => {
                 let endpoint = self.tailscale_dns_endpoint(&target).await?;
                 return endpoint.exchange_dns(
@@ -843,6 +844,7 @@ impl DnsService {
         cfg: &ServerConfig,
         query: &[u8],
     ) -> std::io::Result<Vec<u8>> {
+        #[cfg(not(feature = "forkop-client-lite"))]
         if cfg.kind == Kind::Tailscale {
             let (query, info) = codec::parse_query(query)?;
             return self.tailscale_dns_endpoint(cfg).await?.exchange_dns(
@@ -867,6 +869,7 @@ impl DnsService {
         Ok(raw)
     }
 
+    #[cfg(not(feature = "forkop-client-lite"))]
     async fn tailscale_dns_endpoint(
         &self,
         cfg: &ServerConfig,
@@ -1126,6 +1129,7 @@ impl DnsService {
                     None => system_lookup(host).await,
                 })
             }
+            #[cfg(not(feature = "forkop-client-lite"))]
             Kind::Tailscale => Some(
                 self.tailscale_dns_endpoint(resolver)
                     .await?
@@ -1462,6 +1466,7 @@ pub(crate) async fn system_lookup(host: &str) -> Vec<std::net::IpAddr> {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    #[cfg(not(feature = "forkop-client-lite"))]
     async fn tailscale_transport_requires_a_matching_runtime_endpoint() {
         let root = serde_json::json!({
             "dns": {"servers": [{"type":"tailscale","tag":"tail-dns","endpoint":"not-a-tailnet"}]},

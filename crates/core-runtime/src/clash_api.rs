@@ -1472,11 +1472,13 @@ fn clash_type_name(outbound: &Outbound) -> &'static str {
         Outbound::Vless(_) => "VLESS",
         Outbound::Trojan(_) => "Trojan",
         Outbound::Hysteria2(_) => "Hysteria2",
+        #[cfg(not(feature = "forkop-client-lite"))]
         Outbound::Masque(_) => "MASQUE",
         Outbound::WireGuard(_) => "WireGuard",
         Outbound::Urltest(_) => "URLTest",
         Outbound::Selector(_) => "Selector",
         Outbound::Chain(_) => "Chain",
+        #[cfg(not(feature = "forkop-client-lite"))]
         Outbound::Tailscale(_) => "Tailscale",
     }
 }

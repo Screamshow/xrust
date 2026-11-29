@@ -104,7 +104,7 @@ fi
 exit 0
 '''
 
-def package_payload(binary, metadata, legacy_layout):
+def package_payload(binary, metadata, legacy_layout, lite=False):
     if legacy_layout:
         metadata['configuration_baseline'] = '1.14.2'
         files = [('usr/lib/rust-x/sing-box', binary, 0o755),
@@ -114,9 +114,11 @@ def package_payload(binary, metadata, legacy_layout):
             files.append((path, (ROOT/'packaging/files'/path).read_bytes(), mode))
     else:
         metadata['minimum_forkop_major'] = MINIMUM_FORKOP_MAJOR
-        files = [(NATIVE_BINARY, binary, 0o755), ('usr/bin/sing-box', VERSION_HANDOFF, 0o755)]
-    metadata['packed'] = False
-    files.append(('usr/share/rust-x/build.json', (json.dumps(metadata, indent=2)+'\n').encode(), 0o644))
+        files = [(NATIVE_BINARY, binary, 0o755)]
+        if not lite:
+            files.append(('usr/bin/sing-box', VERSION_HANDOFF, 0o755))
+    metadata['packed'] = lite
+    files.append((f"usr/share/{metadata['package']}/build.json", (json.dumps(metadata, indent=2)+'\n').encode(), 0o644))
     return files
 
 
@@ -143,6 +145,8 @@ def main():
     p.add_argument('--source-commit', required=True)
     p.add_argument('--legacy-layout', action='store_true',
                    help='preserve the package layout for historical unsigned binary releases')
+    p.add_argument('--lite', action='store_true', help='package a UPX-packed Xrust Lite ARM64 binary')
+    p.add_argument('--upx', default='upx', help='UPX executable used to verify a Lite input')
     p.add_argument('--cpus', default='aarch64,x86_64,mipsel',
                    help='comma-separated subset of aarch64,x86_64,mipsel (default: all)')
     a = p.parse_args(); a.output.mkdir(parents=True, exist_ok=True)
@@ -150,45 +154,56 @@ def main():
     requested = a.cpus.split(',')
     if not requested or len(requested) != len(set(requested)) or set(requested) - {'aarch64', 'x86_64', 'mipsel'}:
         p.error('Invalid --cpus selection')
+    if a.lite and (requested != ['aarch64'] or a.legacy_layout):
+        p.error('Lite requires --cpus aarch64 and the native layout')
+    package_name = 'rust-x-lite' if a.lite else 'rust-x'
+    conflicts = CONFLICTS + (['rust-x'] if a.lite else ['rust-x-lite'])
+    description = 'Xrust Lite router core for Forkop X Lite' if a.lite else 'Xrust router core for Forkop'
+    stop = NATIVE_STOP if not a.lite else NATIVE_STOP.replace(
+        b'[ ! -x /etc/init.d/forkop-tailscale ] || /etc/init.d/forkop-tailscale stop\n', b'')
+    native_start = NATIVE_START if not a.lite else NATIVE_START.split(
+        b'if [ -f /etc/forkop-tailscale/enabled ]', 1)[0] + b'exit 0\n'
+    if a.lite:
+        subprocess.run([a.upx, '-t', str(a.binaries / f'{package_name}-aarch64-v{a.version}')], check=True)
     for cpu, arch, elf_class, machine in TARGETS:
         if cpu not in requested: continue
-        binary = (a.binaries / f'rust-x-{cpu}-v{a.version}').read_bytes()
+        binary = (a.binaries / f'{package_name}-{cpu}-v{a.version}').read_bytes()
         validate_elf(binary, cpu, elf_class, machine)
         dependencies = DEPENDENCIES + (['libc', 'libgcc'] if cpu == 'mipsel' else [])
-        metadata = dict(package='rust-x', version=a.version, package_revision=a.revision,
+        metadata = dict(package=package_name, version=a.version, package_revision=a.revision,
                         architecture=arch, source_commit=a.source_commit,
                         binary_bytes=len(binary), binary_sha256=hashlib.sha256(binary).hexdigest())
-        files = package_payload(binary, metadata, a.legacy_layout)
-        postinst = LEGACY_START if a.legacy_layout else NATIVE_START
+        files = package_payload(binary, metadata, a.legacy_layout, a.lite)
+        postinst = LEGACY_START if a.legacy_layout else native_start
         provides = 'Provides: sing-box\n' if a.legacy_layout else ''
         size = sum(len(data) for _, data, _ in files)
-        control = f'''Package: rust-x
+        control = f'''Package: {package_name}
 Version: {a.version}-{a.revision}
 Architecture: {arch}
 Installed-Size: {size}
 Depends: {', '.join(dependencies)}
-Conflicts: {', '.join(CONFLICTS)}
+Conflicts: {', '.join(conflicts)}
 {provides}Section: net
 License: GPL-3.0-only
 Maintainer: Screamshow
 Source: https://github.com/Screamshow/xrust
-Description: Xrust router core for Forkop
+Description: {description}
 '''
-        control_files = [('control', control.encode(), 0o644), ('prerm', NATIVE_STOP, 0o755),
+        control_files = [('control', control.encode(), 0o644), ('prerm', stop, 0o755),
                          ('postinst', postinst, 0o755)]
         if a.legacy_layout:
             control_files.append(('conffiles', b'/etc/config/sing-box\n', 0o644))
-        ipk = a.output/f'rust-x_{a.version}-{a.revision}_{arch}.ipk'
+        ipk = a.output/f'{package_name}_{a.version}-{a.revision}_{arch}.ipk'
         ipk.write_bytes(tar_bytes([('debian-binary', b'2.0\n', 0o644),
             ('control.tar.gz', tar_bytes(control_files), 0o644),
             ('data.tar.gz', tar_bytes(files), 0o644)]))
-        apk = a.output/f'rust-x_{a.version}-r{a.revision}_{arch}.apk'
+        apk = a.output/f'{package_name}_{a.version}-r{a.revision}_{arch}.apk'
         with tempfile.TemporaryDirectory(prefix='rust-x-package-') as temp:
             payload = Path(temp)/'payload'; payload.mkdir()
             for name, data, mode in files:
                 f = payload/name; f.parent.mkdir(parents=True, exist_ok=True); f.write_bytes(data); f.chmod(mode)
             meta = payload/'lib/apk/packages'; meta.mkdir(parents=True)
-            (meta/'rust-x.list').write_text(''.join('/'+n+'\n' for n, _, _ in files))
+            (meta/f'{package_name}.list').write_text(''.join('/'+n+'\n' for n, _, _ in files))
             if a.legacy_layout:
                 for suffix in ['conffiles', 'conffiles_static']:
                     (meta/f'rust-x.{suffix}').write_text('/etc/config/sing-box\n')
@@ -197,15 +212,15 @@ Description: Xrust router core for Forkop
                 elif f.parent == meta: f.chmod(0o644)
                 os.utime(f, (0, 0))
             cmd = [a.apk_tool, 'mkpkg', '--files', str(payload), '--output', str(apk.resolve())]
-            for hook, content in [('pre-upgrade', NATIVE_STOP), ('pre-deinstall', NATIVE_STOP), ('post-upgrade', postinst), ('post-install', postinst)]:
+            for hook, content in [('pre-upgrade', stop), ('pre-deinstall', stop), ('post-upgrade', postinst), ('post-install', postinst)]:
                 script = Path(temp)/hook
                 script.write_bytes(content)
                 script.chmod(0o755)
                 cmd += ['-s', f'{hook}:{script}']
-            fields = dict(name='rust-x', version=f'{a.version}-r{a.revision}', arch=arch,
-                          description='Xrust router core for Forkop', license='GPL-3.0-only',
-                          origin='rust-x', maintainer='Screamshow', url='https://github.com/Screamshow/xrust',
-                          depends=' '.join(dependencies + ['!'+c for c in CONFLICTS]))
+            fields = dict(name=package_name, version=f'{a.version}-r{a.revision}', arch=arch,
+                          description=description, license='GPL-3.0-only',
+                          origin=package_name, maintainer='Screamshow', url='https://github.com/Screamshow/xrust',
+                          depends=' '.join(dependencies + ['!'+c for c in conflicts]))
             if a.legacy_layout:
                 fields['provides'] = 'sing-box'
             for key, value in fields.items(): cmd += ['-I', f'{key}:{value}']
@@ -219,7 +234,7 @@ Description: Xrust router core for Forkop
             if package.suffix == '.apk':
                 dump = subprocess.check_output([a.apk_tool, 'adbdump', str(package)], text=True)
                 installed_size = int(re.search(r'^  installed-size: (\d+)$', dump, re.M).group(1))
-            assets.append(dict(package='rust-x', version=f'{a.version}-'+('r' if package.suffix=='.apk' else '')+str(a.revision),
+            assets.append(dict(package=package_name, version=f'{a.version}-'+('r' if package.suffix=='.apk' else '')+str(a.revision),
                 architecture=arch, format=package.suffix[1:], file=package.name,
                 size=package.stat().st_size, installed_size=installed_size, binary_bytes=len(binary),
                 sha256=hashlib.sha256(package.read_bytes()).hexdigest(), dependencies=dependencies))
@@ -228,6 +243,8 @@ Description: Xrust router core for Forkop
                     apk_signed=False, assets=assets)
     if not a.legacy_layout:
         manifest['minimum_forkop_major'] = MINIMUM_FORKOP_MAJOR
+    if a.lite:
+        manifest['edition'] = 'lite'
     (a.output/'openwrt-manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
     (a.output/'OPENWRT-SHA256SUMS').write_text(''.join(f'{x["sha256"]}  {x["file"]}\n' for x in assets))
 

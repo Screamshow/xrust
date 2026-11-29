@@ -12,6 +12,7 @@ default = ["full"]
 rust-x = ["full"]
 full = ["forkop-client", "server-inbounds"]
 forkop-client = ["regex"]
+forkop-client-lite = ["forkop-client"]
 server-inbounds = []
 
 [dependencies]
