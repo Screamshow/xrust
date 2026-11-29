@@ -245,7 +245,7 @@ impl Group {
         let (response, error, _rtt) = self
             .probe(Arc::clone(&members), tag, query, self.budget / 2)
             .await;
-        if !is_failure(response.as_deref(), error.as_ref()) {
+        if error.is_none() && usable_response(response_code(response.as_deref()), self.mode) {
             self.note_success(tag, _rtt);
             return unwrap_response(response, error, &self.tag);
         }
@@ -270,7 +270,7 @@ impl Group {
             self.tag
         ));
         let (response, error, rtt) = self.probe(members, tag, query, self.budget).await;
-        if !is_failure(response.as_deref(), error.as_ref()) {
+        if error.is_none() && usable_response(response_code(response.as_deref()), self.mode) {
             // back to clean, so stickiness keeps the healed server
             self.note_success(tag, rtt);
             return unwrap_response(response, error, &self.tag);
@@ -313,14 +313,16 @@ impl Group {
                     Ok(raw) => (Some(raw), None),
                     Err(error) => (None, Some(error)),
                 };
-                if is_failure(response.as_deref(), error.as_ref()) {
+                let code = response_code(response.as_deref());
+                if error.is_some() || !usable_response(code, group.mode) {
                     if !live.load(Ordering::SeqCst) {
                         continue;
                     }
                     group.note_error(&tag);
-                    errors.push(match error {
-                        Some(error) => format!("{tag}: {error}"),
-                        None => format!("{tag}: SERVFAIL"),
+                    errors.push(match (error, code) {
+                        (Some(error), _) => format!("{tag}: {error}"),
+                        (None, Some(code)) => format!("{tag}: {code}"),
+                        (None, None) => format!("{tag}: invalid DNS response"),
                     });
                     continue;
                 }
@@ -491,18 +493,16 @@ fn split(
     }
 }
 
-/// A transport error, a timeout and SERVFAIL are failures; NXDOMAIN and an
-/// empty answer are valid answers.
-fn is_failure(response: Option<&[u8]>, error: Option<&io::Error>) -> bool {
-    if error.is_some() {
-        return true;
-    }
-    match response {
-        Some(raw) => codec::parse_message(raw)
-            .map(|msg| msg.metadata.response_code == ResponseCode::ServFail)
-            // an undecodable answer is not an answer
-            .unwrap_or(true),
-        None => true,
+fn response_code(response: Option<&[u8]>) -> Option<ResponseCode> {
+    Some(codec::parse_message(response?).ok()?.metadata.response_code)
+}
+
+fn usable_response(code: Option<ResponseCode>, mode: Mode) -> bool {
+    match mode {
+        // NXDOMAIN and NOERROR without records are valid negative answers.
+        // Policy and protocol errors must not win a parallel exchange.
+        Mode::Parallel => matches!(code, Some(ResponseCode::NoError | ResponseCode::NXDomain)),
+        Mode::Stable | Mode::Fastest => code.is_some_and(|code| code != ResponseCode::ServFail),
     }
 }
 
@@ -524,7 +524,7 @@ fn failure(
     error: Option<io::Error>,
     group: &str,
 ) -> io::Result<Vec<u8>> {
-    // a SERVFAIL is still a response the client can look at
+    // Preserve the response when there is no other member to try.
     if let Some(raw) = response {
         return Ok(raw);
     }
@@ -702,15 +702,14 @@ mod tests {
         }
     }
 
-    /// A SERVFAIL response, which is the one rcode a member must not answer with.
-    fn servfail() -> Vec<u8> {
+    fn response_with_code(code: ResponseCode) -> Vec<u8> {
         let mut msg = codec::parse_message(
             &codec::build_query(1, "a.test", hickory_proto::rr::RecordType::A).expect("query"),
         )
         .expect("query message");
         msg.metadata.message_type = hickory_proto::op::MessageType::Response;
-        msg.metadata.response_code = ResponseCode::ServFail;
-        msg.to_vec().expect("servfail")
+        msg.metadata.response_code = code;
+        msg.to_vec().expect("response")
     }
 
     fn nxdomain() -> Vec<u8> {
@@ -777,6 +776,7 @@ mod tests {
         let members: Arc<dyn Members> = Arc::new(Flaky {
             failing: "a".to_string(),
             inner: Arc::clone(&mock),
+            code: None,
         });
         let group = group(Mode::Stable, &["a", "b"], Duration::from_secs(60));
         // pin the target so the rescue path is the one under test
@@ -796,6 +796,7 @@ mod tests {
     struct Flaky {
         failing: String,
         inner: Arc<Mock>,
+        code: Option<ResponseCode>,
     }
 
     impl Members for Flaky {
@@ -806,9 +807,12 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send>> {
             let failing = tag == self.failing;
             let inner = Arc::clone(&self.inner);
+            let code = self.code;
             Box::pin(async move {
                 if failing {
-                    return Err(io::Error::other("connection refused"));
+                    return code
+                        .map(response_with_code)
+                        .ok_or_else(|| io::Error::other("connection refused"));
                 }
                 Arc::clone(&inner).exchange(tag, query).await
             })
@@ -836,6 +840,7 @@ mod tests {
         let members: Arc<dyn Members> = Arc::new(Flaky {
             failing: "a".to_string(),
             inner: Arc::clone(&mock),
+            code: None,
         });
         let group = group(Mode::Parallel, &["a", "b"], Duration::from_secs(60));
         let answer = group.exchange(members, b"q").await.expect("answer");
@@ -845,6 +850,19 @@ mod tests {
             state.iter().all(|m| !m.current),
             "parallel mode has no sticky target"
         );
+    }
+
+    #[tokio::test]
+    async fn parallel_waits_for_an_answer_after_a_fast_refusal() {
+        let members: Arc<dyn Members> = Arc::new(Flaky {
+            failing: "a".to_string(),
+            inner: Mock::slow(),
+            code: Some(ResponseCode::Refused),
+        });
+        let group = group(Mode::Parallel, &["a", "b"], Duration::from_secs(60));
+        let answer = group.exchange(members, b"q").await.expect("answer");
+        assert_eq!(answer, answer_body());
+        assert_eq!(group.snapshot()[0].live_errors, 1);
     }
 
     #[tokio::test]
@@ -888,13 +906,25 @@ mod tests {
     }
 
     #[test]
-    fn servfail_is_a_failure_and_nxdomain_is_not() {
-        // a SERVFAIL response must not look like an answer
-        let (response, error) = (Some(servfail()), None);
-        assert!(is_failure(response.as_deref(), error.as_ref()));
-        // NXDOMAIN is a valid answer
-        let (response, error) = (Some(nxdomain()), None);
-        assert!(!is_failure(response.as_deref(), error.as_ref()));
+    fn parallel_preserves_negative_dns_answers_and_ignores_error_rcodes() {
+        for code in [
+            ResponseCode::ServFail,
+            ResponseCode::Refused,
+            ResponseCode::FormErr,
+        ] {
+            assert!(!usable_response(
+                response_code(Some(&response_with_code(code))),
+                Mode::Parallel
+            ));
+        }
+        assert!(usable_response(
+            response_code(Some(&nxdomain())),
+            Mode::Parallel
+        ));
+        assert!(usable_response(
+            response_code(Some(&response_with_code(ResponseCode::NoError))),
+            Mode::Parallel
+        ));
     }
 
     #[tokio::test]
