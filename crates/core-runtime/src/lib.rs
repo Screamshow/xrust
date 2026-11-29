@@ -22,6 +22,7 @@ mod tunnel_session_tests;
 pub mod util;
 pub mod ws;
 #[cfg(feature = "clash-api")]
+#[cfg(not(feature = "forkop-client-lite"))]
 mod zip;
 
 pub use core_crypto::env_var;
