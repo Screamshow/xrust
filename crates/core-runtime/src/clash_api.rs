@@ -35,7 +35,9 @@ use tokio::task::JoinHandle;
 use crate::clash_state;
 use crate::inbound::Target;
 use crate::route::{Outbound, Router, SelectError};
-use crate::{logging, tls_client, ws, zip};
+#[cfg(not(feature = "forkop-client-lite"))]
+use crate::zip;
+use crate::{logging, tls_client, ws};
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
@@ -60,6 +62,7 @@ pub struct ClashApi {
     /// from (the reference's default is the Yacd-meta bundle).
     external_ui_download_url: Option<String>,
     /// `external_ui_download_detour`: the outbound the fetch dials through.
+    #[cfg(not(feature = "forkop-client-lite"))]
     external_ui_download_detour: Option<String>,
 }
 
@@ -124,21 +127,28 @@ impl ClashApi {
             .get("access_control_allow_private_network")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        #[cfg(not(feature = "forkop-client-lite"))]
         let external_ui = obj
             .get("external_ui")
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty())
             .map(str::to_string);
+        #[cfg(not(feature = "forkop-client-lite"))]
         let external_ui_download_url = obj
             .get("external_ui_download_url")
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty())
             .map(str::to_string);
+        #[cfg(not(feature = "forkop-client-lite"))]
         let external_ui_download_detour = obj
             .get("external_ui_download_detour")
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty())
             .map(str::to_string);
+        // Older configs may still specify a dashboard. Lite keeps the API
+        // running and ignores these fields.
+        #[cfg(feature = "forkop-client-lite")]
+        let (external_ui, external_ui_download_url) = (None, None);
         // The directory may not exist yet: the reference creates it and
         // fills it on start (`checkAndDownloadExternalUI`).
         Ok(Some(Self {
@@ -148,6 +158,7 @@ impl ClashApi {
             allow_private_network,
             external_ui,
             external_ui_download_url,
+            #[cfg(not(feature = "forkop-client-lite"))]
             external_ui_download_detour,
         }))
     }
@@ -158,6 +169,7 @@ impl ClashApi {
         router: Arc<Router>,
     ) -> anyhow::Result<(SocketAddr, JoinHandle<()>)> {
         // reference order: the dashboard is in place before the listener opens
+        #[cfg(not(feature = "forkop-client-lite"))]
         self.ensure_external_ui(&router).await;
         let listener = TcpListener::bind(normalize_bind(&self.bind))
             .await
@@ -174,6 +186,7 @@ impl ClashApi {
 
     /// Reference `checkAndDownloadExternalUI`: create the directory, and when
     /// it is still empty unpack `external_ui_download_url` into it.
+    #[cfg(not(feature = "forkop-client-lite"))]
     async fn ensure_external_ui(&self, router: &Arc<Router>) {
         let Some(dir) = self.external_ui.as_deref() else {
             return;
@@ -342,6 +355,7 @@ fn normalize_bind(addr: &str) -> String {
 
 /// The fetch client for the dashboard bundle: `external_ui_download_detour`
 /// picks the outbound, everything else is the runtime's own HTTP client.
+#[cfg(not(feature = "forkop-client-lite"))]
 fn download_client(detour: Option<&str>) -> anyhow::Result<crate::http_client::HttpClient> {
     let Some(detour) = detour else {
         return Ok(crate::http_client::HttpClient::default());
@@ -448,7 +462,12 @@ async fn handle_request(
     let cors = cors_base(api, origin.as_deref(), host);
     let (route, methods) = classify_with_ui(raw_path, api.external_ui.is_some());
 
-    let static_route = matches!(route, Route::Root | Route::UiRoot | Route::Static(_));
+    let static_route = match route {
+        Route::Root => true,
+        #[cfg(not(feature = "forkop-client-lite"))]
+        Route::UiRoot | Route::Static(_) => true,
+        _ => false,
+    };
     if browser_forbidden(api, &headers, origin.as_deref(), static_route) {
         respond_json(
             stream,
@@ -544,14 +563,16 @@ async fn handle_request(
         Route::Root => {
             // `hello(redirect)`: with a dashboard configured, a navigation
             // that did not ask for JSON is sent to /ui/
-            let wants_json = header_get(&headers, "content-type")
-                .is_some_and(|value| value == "application/json");
-            if api.external_ui.is_some() && !wants_json {
+            #[cfg(not(feature = "forkop-client-lite"))]
+            if api.external_ui.is_some()
+                && header_get(&headers, "content-type") != Some("application/json")
+            {
                 respond_redirect(stream, 307, "/ui/", &cors).await?;
-            } else {
-                respond_json(stream, 200, "OK", &json!({"hello": "clash"}), &cors).await?;
+                return Ok(true);
             }
+            respond_json(stream, 200, "OK", &json!({"hello": "clash"}), &cors).await?;
         }
+        #[cfg(not(feature = "forkop-client-lite"))]
         Route::UiRoot => {
             respond_redirect(stream, 301, "/ui/", &cors).await?;
         }
@@ -631,6 +652,7 @@ async fn handle_request(
             };
             respond_json(stream, 200, "OK", &body, &cors).await?;
         }
+        #[cfg(not(feature = "forkop-client-lite"))]
         Route::Static(asset) => {
             return serve_static(stream, api, &asset, &cors).await;
         }
@@ -657,8 +679,10 @@ enum Route {
     RevalidateConnections,
     Providers,
     /// `/ui`: the permanent redirect to `/ui/`
+    #[cfg(not(feature = "forkop-client-lite"))]
     UiRoot,
     /// asset under `/ui/`
+    #[cfg(not(feature = "forkop-client-lite"))]
     Static(String),
     Unknown,
 }
@@ -698,6 +722,8 @@ fn classify_with_ui(path: &str, external_ui: bool) -> (Route, &'static [&'static
 }
 
 fn classify_proxies(path: &str, external_ui: bool) -> (Route, &'static [&'static str]) {
+    #[cfg(feature = "forkop-client-lite")]
+    let _ = external_ui;
     match path.strip_prefix("/proxies/") {
         Some(rest) => {
             let rest = rest.strip_suffix('/').unwrap_or(rest);
@@ -710,6 +736,7 @@ fn classify_proxies(path: &str, external_ui: bool) -> (Route, &'static [&'static
                 None => (Route::Unknown, GET_ONLY),
             }
         }
+        #[cfg(not(feature = "forkop-client-lite"))]
         None if external_ui => classify_ui(path),
         None => (Route::Unknown, GET_ONLY),
     }
@@ -729,6 +756,7 @@ fn classify_group(rest: &str) -> (Route, &'static [&'static str]) {
 
 /// `external_ui` is mounted where the reference mounts it: only under `/ui`,
 /// with `/ui` itself redirected to `/ui/`.
+#[cfg(not(feature = "forkop-client-lite"))]
 fn classify_ui(path: &str) -> (Route, &'static [&'static str]) {
     let decoded = percent_decode(path);
     if decoded.contains("..") {
@@ -1172,6 +1200,7 @@ async fn handle_configs(
 /// `external_ui` static files, mounted under `/ui/` the way the reference
 /// mounts `http.FileServer`: a missing asset is a 404, there is no
 /// single-page fallback to paper over it.
+#[cfg(not(feature = "forkop-client-lite"))]
 async fn serve_static(
     stream: &mut TcpStream,
     api: &ClashApi,
@@ -1239,6 +1268,7 @@ async fn serve_static(
     Ok(true)
 }
 
+#[cfg(not(feature = "forkop-client-lite"))]
 fn mime_for(path: &std::path::Path) -> &'static str {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("html") => "text/html; charset=utf-8",
@@ -2029,6 +2059,7 @@ async fn respond_json(
 }
 
 /// `http.Redirect` without its HTML body: CORS headers plus `Location`.
+#[cfg(not(feature = "forkop-client-lite"))]
 async fn respond_redirect(
     stream: &mut TcpStream,
     status: u16,
@@ -2156,6 +2187,7 @@ mod tests {
             allow_private_network: false,
             external_ui: None,
             external_ui_download_url: None,
+            #[cfg(not(feature = "forkop-client-lite"))]
             external_ui_download_detour: None,
         }
     }
@@ -2487,10 +2519,16 @@ mod tests {
         ));
         assert_eq!(classify_with_ui("/connections", false).1, GET_DELETE);
         assert_eq!(classify_with_ui("/configs", false).1, GET_PUT_PATCH);
-        // external_ui turns unknown paths into static lookups
+        // external_ui turns unknown paths into static lookups.
+        #[cfg(not(feature = "forkop-client-lite"))]
         assert!(matches!(
             classify_with_ui("/ui/app.js", true).0,
             Route::Static(_)
+        ));
+        #[cfg(feature = "forkop-client-lite")]
+        assert!(matches!(
+            classify_with_ui("/ui/app.js", true).0,
+            Route::Unknown
         ));
         assert!(matches!(
             classify_with_ui("/ui/app.js", false).0,
@@ -2568,6 +2606,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "forkop-client-lite"))]
     #[test]
     fn mime_guesses() {
         assert_eq!(
