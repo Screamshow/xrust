@@ -1120,6 +1120,7 @@ const VLESS_OUT_FIELDS: &[&str] = &[
     "packet_encoding",
     "multiplex",
     "transport",
+    "finalmask",
 ];
 const TROJAN_OUT_FIELDS: &[&str] = &["password", "network", "multiplex", "transport"];
 const HYSTERIA_OUT_FIELDS: &[&str] = &[
@@ -5540,7 +5541,10 @@ fn validate_xhttp_download_settings(value: &Value, at: &str) -> Result<(), Strin
         .as_object()
         .ok_or_else(|| format!("{at}: expected an object"))?;
     for key in settings.keys() {
-        if !matches!(key.as_str(), "server" | "server_port" | "tls" | "transport") {
+        if !matches!(
+            key.as_str(),
+            "server" | "server_port" | "tls" | "transport" | "finalmask"
+        ) {
             return Err(format!("{at}.{key}: json: unknown field \"{key}\""));
         }
     }
@@ -5575,6 +5579,7 @@ fn validate_xhttp_download_settings(value: &Value, at: &str) -> Result<(), Strin
         ));
     }
     validate_xhttp_client_tls(settings.get("tls"), at)?;
+    crate::finalmask::TlsHelloFragment::from_endpoint(settings, at)?;
     validate_xhttp_transport(transport, &format!("{at}.transport"))
 }
 
@@ -6305,6 +6310,7 @@ fn validate_outbound(
             validate_plain_out_decode(i, ty, tag, obj)?;
             if ty == "vless" {
                 validate_vless_encryption(i, obj)?;
+                crate::finalmask::TlsHelloFragment::from_endpoint(obj, &at)?;
             }
             if ty == "trojan" {
                 validate_trojan_client(i, obj)?;
