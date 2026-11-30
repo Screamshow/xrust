@@ -697,6 +697,7 @@ fn main() -> ExitCode {
         "run" => cmd_run(&cmd_args),
         #[cfg(not(feature = "forkop-client-lite"))]
         "tailscale-native-capability"
+        | "tailscale-routerich-capability"
         | "tailscale-exit-capability"
         | "tailscale-ssh-capability" => {
             println!("1");
