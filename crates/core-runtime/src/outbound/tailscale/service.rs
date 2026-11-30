@@ -4,6 +4,9 @@ use super::Tailscale;
 use std::{path::Path, sync::atomic::Ordering, time::Duration};
 const STATUS: &str = "/var/run/forkop/ui-state/tailscale-status.json";
 const AUTH: &str = "/var/run/forkop/ui-state/tailscale-auth";
+const CONTROL_SERVER: &str = "/etc/forkop-tailscale/control-server";
+const ROUTERICH_STATE: &str = "/etc/forkop-tailscale/routerich";
+const ROUTERICH_REGISTERED: &str = "/etc/forkop-tailscale/routerich/registered";
 const NATIVE_BINARY: &str = "/usr/bin/xrust";
 #[cfg(feature = "full")]
 const LEGACY_BINARY: &str = "/usr/lib/rust-x/sing-box";
@@ -240,10 +243,24 @@ async fn run_inner() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = serde_json::json!({"type":"tailscale", "tag":"luci",
         "hostname":"forkop-router", "state_directory":"/etc/forkop-tailscale",
         "listen_port":41642, "luci_access":true});
+    let routerich = match std::fs::read_to_string(CONTROL_SERVER) {
+        Ok(provider) if provider.trim() == "routerich" => true,
+        Ok(_) => return Err("invalid Tailscale control server".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if routerich {
+        config["control_url"] = "https://rc.routerich.ru".into();
+        config["state_directory"] = ROUTERICH_STATE.into();
+    }
     config["ssh_access"] = Path::new("/etc/forkop-tailscale/ssh-enabled")
         .exists()
         .into();
     if !auth.is_empty() {
+        let tailscale_key = auth.starts_with("tskey-auth-");
+        if (routerich && tailscale_key) || (!routerich && !tailscale_key) {
+            return Err("Tailscale auth key does not match the selected server".into());
+        }
         config["auth_key"] = auth.into();
     }
     let lan_config: Option<serde_json::Value> =
@@ -292,6 +309,9 @@ async fn run_inner() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
+    if routerich {
+        std::fs::write(ROUTERICH_REGISTERED, "1")?;
+    }
     let helper = |path: &str| {
         std::process::Command::new(path)
             .arg("setup")
