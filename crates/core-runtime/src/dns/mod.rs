@@ -633,10 +633,8 @@ impl DnsService {
         }
 
         // the group sits under the cache: only the answer it returns is cached
-        if let Some(group) = target.group.clone() {
-            let service: Arc<DnsService> = Arc::clone(self);
-            let members: Arc<dyn group::Members> = service;
-            let raw = group.exchange(members, query).await?;
+        if let Some(group) = &target.group {
+            let raw = self.exchange_group(group, query, 0).await?;
             return codec::set_id(&raw, info.id);
         }
 
@@ -729,7 +727,7 @@ impl DnsService {
         rewrite_ttl: Option<u32>,
         key: Option<&CacheKey>,
     ) -> std::io::Result<Arc<[u8]>> {
-        let response = self.exchange_remote(target, query).await?;
+        let response = self.exchange_remote(target, query, 0).await?;
         let rewritten: Arc<[u8]> = match rewrite_ttl {
             Some(ttl) => codec::rewrite_ttl(&response, ttl)?.into(),
             None => response.into(),
@@ -843,6 +841,7 @@ impl DnsService {
         self: &Arc<Self>,
         cfg: &ServerConfig,
         query: &[u8],
+        depth: u8,
     ) -> std::io::Result<Vec<u8>> {
         #[cfg(not(feature = "forkop-client-lite"))]
         if cfg.kind == Kind::Tailscale {
@@ -858,7 +857,7 @@ impl DnsService {
             // no address to resolve: the query goes to the multicast group
             return self.mdns_exchange(cfg, query).await;
         }
-        let addr = self.resolve_server_addr(cfg, 0).await?;
+        let addr = self.resolve_server_addr(cfg, depth).await?;
         // reference `prepareExchangeMessage`: `client_subnet` rides along on
         // every query we send upstream
         let query = match self.client_subnet {
@@ -1070,6 +1069,23 @@ impl DnsService {
         None
     }
 
+    async fn exchange_group(
+        self: &Arc<Self>,
+        group: &Arc<group::Group>,
+        query: &[u8],
+        depth: u8,
+    ) -> std::io::Result<Vec<u8>> {
+        let members: Arc<dyn group::Members> = if depth == 0 {
+            self.clone()
+        } else {
+            Arc::new(GroupMembers {
+                service: Arc::clone(self),
+                depth,
+            })
+        };
+        group.exchange(members, query).await
+    }
+
     /// One member exchange for a group: straight to the transport, with no
     /// rule walk and no cache of its own — the group owns both, and a nested
     /// group runs its own selection.
@@ -1077,15 +1093,14 @@ impl DnsService {
         self: &Arc<Self>,
         tag: &str,
         query: &[u8],
+        depth: u8,
     ) -> std::io::Result<Vec<u8>> {
         let cfg = self
             .servers
             .get(tag)
             .ok_or_else(|| std::io::Error::other(format!("DNS server not found: {tag}")))?;
-        if let Some(group) = cfg.group.clone() {
-            let service: Arc<DnsService> = Arc::clone(self);
-            let members: Arc<dyn group::Members> = service;
-            return group.exchange(members, query).await;
+        if let Some(group) = &cfg.group {
+            return self.exchange_group(group, query, depth).await;
         }
         if matches!(cfg.kind, Kind::Local | Kind::Dhcp | Kind::Resolved) {
             let (query_msg, info) = codec::parse_query(query)?;
@@ -1104,7 +1119,7 @@ impl DnsService {
             return codec::synth_addresses(&query_msg, &addrs, codec::DEFAULT_TTL)
                 .map_err(std::io::Error::other);
         }
-        self.exchange_remote(cfg, query).await
+        self.exchange_remote(cfg, query, depth).await
     }
 
     /// Address lookup strictly through `resolver` (bootstrap), bypassing the
@@ -1141,7 +1156,12 @@ impl DnsService {
             addresses.retain(is_usable_resolved_ip);
             return Ok(addresses);
         }
-        let addr = self.resolve_server_addr(resolver, depth).await?;
+        // A group has no transport address of its own.
+        let addr = if resolver.group.is_some() {
+            None
+        } else {
+            Some(self.resolve_server_addr(resolver, depth).await?)
+        };
         let mut tasks = tokio::task::JoinSet::new();
         for &qtype in self.strategy.query_types() {
             let service = Arc::clone(self);
@@ -1149,7 +1169,16 @@ impl DnsService {
             let host = host.to_string();
             tasks.spawn(async move {
                 let query = codec::build_query(rand_id(), &host, qtype)?;
-                let raw = transport::exchange(&resolver, addr, &query, &service.dialer()).await?;
+                let raw = match addr {
+                    Some(addr) => {
+                        transport::exchange(&resolver, addr, &query, &service.dialer()).await?
+                    }
+                    None => {
+                        service
+                            .exchange_member(&resolver.tag, &query, depth)
+                            .await?
+                    }
+                };
                 codec::answer_ips(&raw)
             });
         }
@@ -1350,7 +1379,23 @@ impl group::Members for DnsService {
         tag: String,
         query: Vec<u8>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<u8>>> + Send>> {
-        Box::pin(async move { self.exchange_member(&tag, &query).await })
+        Box::pin(async move { self.exchange_member(&tag, &query, 0).await })
+    }
+}
+
+struct GroupMembers {
+    service: Arc<DnsService>,
+    // Keep the address lookup depth when descending through a group.
+    depth: u8,
+}
+
+impl group::Members for GroupMembers {
+    fn exchange(
+        self: Arc<Self>,
+        tag: String,
+        query: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<u8>>> + Send>> {
+        Box::pin(async move { self.service.exchange_member(&tag, &query, self.depth).await })
     }
 }
 
@@ -1475,7 +1520,10 @@ mod tests {
         let dns = DnsService::build(&root).unwrap().unwrap();
         dns.set_router(crate::route::Router::new(&root).unwrap());
         let query = codec::build_query(17, "peer.tailnet.ts.net", RecordType::AAAA).unwrap();
-        let error = dns.exchange_member("tail-dns", &query).await.unwrap_err();
+        let error = dns
+            .exchange_member("tail-dns", &query, 0)
+            .await
+            .unwrap_err();
         assert!(
             error
                 .to_string()

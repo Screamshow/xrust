@@ -441,11 +441,7 @@ impl ObservedStream {
     #[cfg(target_os = "linux")]
     pub(crate) fn into_inner(stream: AnyStream) -> AnyStream {
         let erased: Box<dyn std::any::Any + Send> = stream;
-        erased
-            .downcast::<Self>()
-            .ok()
-            .expect("observed stream")
-            .inner
+        erased.downcast::<Self>().expect("observed stream").inner
     }
 }
 

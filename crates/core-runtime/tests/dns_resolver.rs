@@ -519,6 +519,62 @@ async fn a_group_answers_from_the_member_that_is_alive() {
 }
 
 #[tokio::test]
+async fn group_resolves_real_addresses_for_fakeip_and_bootstrap() {
+    let (bootstrap, _) = spawn_udp_dns(Ipv4Addr::LOCALHOST).await;
+    let (upstream, _) = spawn_udp_dns(Ipv4Addr::new(203, 0, 113, 7)).await;
+    let config = json!({
+        "dns": {
+            "strategy": "ipv4_only",
+            "servers": [
+                {"type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15"},
+                {"type": "group", "tag": "main", "servers": ["upstream"], "mode": "parallel"},
+                {"type": "udp", "tag": "upstream", "server": "resolver.test",
+                 "server_port": upstream.port(), "domain_resolver": "bootstrap"},
+                {"type": "group", "tag": "bootstrap", "servers": ["boot"], "mode": "parallel"},
+                {"type": "udp", "tag": "boot", "server": "127.0.0.1", "server_port": bootstrap.port()}
+            ],
+            "rules": [{"action": "route", "server": "fake", "domain": ["fake.test"]}],
+            "final": "main"
+        }
+    });
+    let svc = service(&config);
+    let answer = exchange_ok(&svc, &query("fake.test", "A")).await;
+    let addresses = core_runtime::dns::codec::answer_ips(&answer).expect("decode FakeIP");
+    let hostname = svc.fakeip_domain(addresses[0]).expect("reverse FakeIP");
+    assert_eq!(
+        svc.resolve_via("main", &hostname).await.unwrap(),
+        vec![ip(203, 0, 113, 7)]
+    );
+}
+
+#[tokio::test]
+async fn group_bootstrap_cycle_hits_the_address_lookup_depth_limit() {
+    let config = json!({
+        "dns": {
+            "strategy": "ipv4_only",
+            "servers": [
+                {"type": "group", "tag": "main", "servers": ["upstream"], "mode": "parallel",
+                 "timeout": "10s"},
+                {"type": "udp", "tag": "upstream", "server": "resolver.test", "domain_resolver": "main"}
+            ],
+            "final": "main"
+        }
+    });
+    let svc = service(&config);
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        svc.resolve_via("main", "example.test"),
+    )
+    .await
+    .expect("address lookup must stop before the group times out")
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("server address chain too deep"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn a_group_refuses_what_the_reference_refuses() {
     // a member that does not exist
     let config = json!({
