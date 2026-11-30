@@ -4,6 +4,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::pin::Pin;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -413,13 +415,38 @@ enum TcpMode {
     Mse(Mse),
 }
 
-struct ObservedStream {
+pub(crate) struct ObservedStream {
     inner: AnyStream,
     peers: SharedPeers,
     client: Client,
     mode: Option<TcpMode>,
     cached: bool,
     deadline: Instant,
+    #[cfg(target_os = "linux")]
+    finished: Arc<AtomicBool>,
+}
+
+impl ObservedStream {
+    fn finish(&mut self) {
+        self.mode = None;
+        #[cfg(target_os = "linux")]
+        self.finished.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn completion(&self) -> (Arc<AtomicBool>, tokio::time::Instant) {
+        (Arc::clone(&self.finished), self.deadline.into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn into_inner(stream: AnyStream) -> AnyStream {
+        let erased: Box<dyn std::any::Any + Send> = stream;
+        erased
+            .downcast::<Self>()
+            .ok()
+            .expect("observed stream")
+            .inner
+    }
 }
 
 pub(crate) fn observe_tcp(conn: Conn, ctx: &ConnContext, peers: &SharedPeers) -> Conn {
@@ -457,6 +484,8 @@ pub(crate) fn observe_tcp(conn: Conn, ctx: &ConnContext, peers: &SharedPeers) ->
         mode: Some(mode),
         cached,
         deadline: Instant::now() + QUERY_TTL,
+        #[cfg(target_os = "linux")]
+        finished: Arc::new(AtomicBool::new(false)),
     }))
 }
 
@@ -471,7 +500,7 @@ impl AsyncRead for ObservedStream {
         if matches!(result, Poll::Ready(Ok(()))) {
             let bytes = &buf.filled()[start..];
             if bytes.is_empty() || Instant::now() > self.deadline {
-                self.mode = None;
+                self.finish();
             } else if let Some(mode) = self.mode.take() {
                 self.mode = match mode {
                     TcpMode::Http(mut response) => match response.read(bytes) {
@@ -486,6 +515,9 @@ impl AsyncRead for ObservedStream {
                     },
                     TcpMode::Mse(mut mse) => mse.read(bytes).then_some(TcpMode::Mse(mse)),
                 };
+                if self.mode.is_none() {
+                    self.finish();
+                }
             }
         }
         result
@@ -501,7 +533,7 @@ impl AsyncWrite for ObservedStream {
         let result = Pin::new(&mut self.inner).poll_write(cx, bytes);
         if let Poll::Ready(Ok(n)) = result {
             if Instant::now() > self.deadline {
-                self.mode = None;
+                self.finish();
             } else if let Some(TcpMode::Http(http)) = &mut self.mode {
                 http.request_remaining = http.request_remaining.saturating_sub(n);
             } else if n != 0
@@ -514,7 +546,7 @@ impl AsyncWrite for ObservedStream {
                         self.cached
                     ));
                 }
-                self.mode = None;
+                self.finish();
             }
         }
         result
@@ -750,6 +782,54 @@ mod tests {
                 Decision::Outbound(1)
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bittorrent_observation_tcp_handoff_preserves_data_and_half_close() {
+        async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+            let (client, server) = tokio::join!(client, listener.accept());
+            (client.unwrap(), server.unwrap().0)
+        }
+
+        let (mut app, inbound) = tcp_pair().await;
+        let (outbound, mut server) = tcp_pair().await;
+        let peers = SharedPeers::default();
+        let mut tracker = context("192.0.2.2:5000", "192.0.2.1:80", "tcp");
+        tracker.sniff_prefix =
+            b"GET /announce?info_hash=abcdefghijklmnopqrst&peer_id=abcdefghijklmnopqrst&port=6881 HTTP/1.1\r\nHost: test\r\n\r\n"
+                .to_vec();
+        let conn = observe_tcp(Conn::Plain(Box::new(outbound)), &tracker, &peers);
+        let relay = crate::inbound::pump_conn_tracked(inbound, conn, &tracker.sniff_prefix, None);
+        let exchange = async {
+            let mut forwarded = vec![0; tracker.sniff_prefix.len()];
+            server.read_exact(&mut forwarded).await.unwrap();
+            assert_eq!(forwarded, tracker.sniff_prefix);
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nde";
+            server.write_all(reply).await.unwrap();
+            let mut received = vec![0; reply.len()];
+            app.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, reply);
+
+            app.write_all(b"after observation").await.unwrap();
+            app.shutdown().await.unwrap();
+            received.clear();
+            server.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, b"after observation");
+            server.write_all(b"reply after FIN").await.unwrap();
+            server.shutdown().await.unwrap();
+            received.clear();
+            app.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, b"reply after FIN");
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(relay, exchange)
+        })
+        .await
+        .expect("observed TCP relay stalled");
+        result.unwrap();
     }
 
     #[test]

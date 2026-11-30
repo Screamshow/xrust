@@ -227,19 +227,22 @@ async fn one_way_buffered(
     }
 }
 
+pub(super) enum RelayUpstream {
+    Direct,
+    VlessPending,
+    VlessReady,
+}
+
 /// Relay both directions of an established connection until both sides are
-/// done. `prefix` is what the sniffer already read off the client: it goes
-/// upstream first. `vless_head` says the upstream still owes a vless response
-/// head. A `tracker` feeds the Clash view and makes `DELETE
-/// /connections/{id}` end the relay; without one the loop just moves the bytes
-/// — the kernel path must not cost the connection its `splice(2)` because the
-/// connection registry happens to be off.
-pub(crate) async fn relay(
+/// done. The sniffed prefix goes upstream first. The upstream kind controls
+/// whether the relay consumes a VLESS response header and forwards upload EOF.
+/// A tracker counts traffic and lets the Clash API close the connection.
+pub(super) async fn relay(
     client: &TcpStream,
     upstream: &TcpStream,
     prefix: Vec<u8>,
     tracker: Option<&ConnHandle>,
-    vless_head: bool,
+    kind: RelayUpstream,
     half: &HalfOpen,
 ) -> io::Result<()> {
     if !prefix.is_empty() {
@@ -249,12 +252,14 @@ pub(crate) async fn relay(
         }
     }
     drop(prefix);
+    let upload_fin = matches!(kind, RelayUpstream::Direct);
+    let vless_head = matches!(kind, RelayUpstream::VlessPending);
     let both = async {
         tokio::try_join!(
             async {
                 // a VLESS upstream is not told the upload ended, as Xray's
                 // client does not tell it (see `VlessStream::poll_shutdown`)
-                one_way(client, upstream, false, !vless_head, |n| {
+                one_way(client, upstream, false, upload_fin, |n| {
                     if let Some(tracker) = tracker {
                         tracker.add_upload(n)
                     }

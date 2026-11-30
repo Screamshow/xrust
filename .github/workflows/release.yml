@@ -11,6 +11,10 @@ on:
       tag:
         description: "tag to build (must match Cargo.toml)"
         required: true
+      lite_only:
+        description: "Rebuild the Lite artifact without modifying the standard release"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -45,6 +49,7 @@ jobs:
 
   build:
     name: ${{ matrix.name }}
+    if: ${{ !inputs.lite_only }}
     needs: check-version
     runs-on: ubuntu-24.04
     strategy:
@@ -152,7 +157,7 @@ jobs:
     if: ${{ needs.check-version.outputs.lite == 'true' }}
     runs-on: ubuntu-24.04
     # A failed Lite build skips its upload while standard release signing can proceed.
-    continue-on-error: true
+    continue-on-error: ${{ !inputs.lite_only }}
     permissions:
       contents: read
     steps:
@@ -231,6 +236,7 @@ jobs:
 
   release:
     name: attach to the release
+    if: ${{ !inputs.lite_only }}
     needs: [build]
     runs-on: ubuntu-24.04
     permissions:

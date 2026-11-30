@@ -683,7 +683,36 @@ where
             #[cfg(target_os = "linux")]
             let mut prefix = prefix;
             #[cfg(target_os = "linux")]
+            if let Some((finished, deadline)) = (*upstream)
+                .as_any()
+                .downcast_ref::<crate::route::sniff_bittorrent::observe::ObservedStream>()
+                .map(crate::route::sniff_bittorrent::observe::ObservedStream::completion)
+            {
+                if !prefix.is_empty() {
+                    upstream.write_all(&prefix).await?;
+                    if let Some(tracker) = tracker {
+                        tracker.add_upload(prefix.len() as u64);
+                    }
+                    prefix = Vec::new();
+                }
+                if relay_observed(
+                    &mut client,
+                    &mut upstream,
+                    tracker,
+                    half,
+                    &finished,
+                    deadline,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+                upstream =
+                    crate::route::sniff_bittorrent::observe::ObservedStream::into_inner(upstream);
+            }
+            #[cfg(target_os = "linux")]
             if let Some(client_tcp) = client_raw_tcp(&client) {
+                use relay::RelayUpstream;
                 // a plain vless client over a bare socket: its request head
                 // waits for the first payload, which the kernel relay cannot
                 // pair with it, so that one write happens here
@@ -705,16 +734,29 @@ where
                 }
                 let up = &*upstream as &dyn std::any::Any;
                 if let Some(upstream_tcp) = up.downcast_ref::<TcpStream>() {
-                    return relay::relay(client_tcp, upstream_tcp, prefix, tracker, false, half)
-                        .await;
+                    return relay::relay(
+                        client_tcp,
+                        upstream_tcp,
+                        prefix,
+                        tracker,
+                        RelayUpstream::Direct,
+                        half,
+                    )
+                    .await;
                 }
                 // a plain vless client: the kernel moves the bytes once the
                 // relay has eaten the two-byte answer head
-                if let Some(upstream_tcp) = up
-                    .downcast_ref::<crate::outbound::secure::VlessStream>()
-                    .and_then(|v| v.raw_pending())
+                if let Some(vless) = up.downcast_ref::<crate::outbound::secure::VlessStream>()
+                    && let Some((upstream_tcp, kind)) = vless
+                        .raw_pending()
+                        .map(|socket| (socket, RelayUpstream::VlessPending))
+                        .or_else(|| {
+                            let inner = vless.read_inner()?;
+                            let socket = (**inner).as_any().downcast_ref::<TcpStream>()?;
+                            Some((socket, RelayUpstream::VlessReady))
+                        })
                 {
-                    return relay::relay(client_tcp, upstream_tcp, prefix, tracker, true, half)
+                    return relay::relay(client_tcp, upstream_tcp, prefix, tracker, kind, half)
                         .await;
                 }
             }
@@ -917,6 +959,7 @@ impl PooledBuffer {
         cx: &mut Context<'_>,
         mut reader: Pin<&mut R>,
         mut writer: Pin<&mut W>,
+        keep_reading: bool,
     ) -> Poll<io::Result<usize>>
     where
         R: AsyncRead + ?Sized,
@@ -926,7 +969,7 @@ impl PooledBuffer {
         let buf_len = self.buffer().len();
         match writer.as_mut().poll_write(cx, &self.buffer()[pos..cap]) {
             Poll::Pending => {
-                if !self.read_done && cap < buf_len {
+                if keep_reading && !self.read_done && cap < buf_len {
                     ready!(self.poll_fill_buf(cx, reader.as_mut()))?;
                 }
                 Poll::Pending
@@ -935,11 +978,26 @@ impl PooledBuffer {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn poll_copy<R, W>(
+        &mut self,
+        cx: &mut Context<'_>,
+        reader: Pin<&mut R>,
+        writer: Pin<&mut W>,
+    ) -> Poll<io::Result<u64>>
+    where
+        R: AsyncRead + ?Sized,
+        W: AsyncWrite + ?Sized,
+    {
+        self.poll_copy_until(cx, reader, writer, &|| false)
+    }
+
+    fn poll_copy_until<R, W>(
         &mut self,
         cx: &mut Context<'_>,
         mut reader: Pin<&mut R>,
         mut writer: Pin<&mut W>,
+        pause: &impl Fn() -> bool,
     ) -> Poll<io::Result<u64>>
     where
         R: AsyncRead + ?Sized,
@@ -947,7 +1005,7 @@ impl PooledBuffer {
     {
         loop {
             let buf_len = self.buffer().len();
-            if self.cap < buf_len && !self.read_done {
+            if self.cap < buf_len && !self.read_done && !pause() {
                 match self.poll_fill_buf(cx, reader.as_mut()) {
                     Poll::Ready(Ok(())) => {}
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
@@ -968,7 +1026,8 @@ impl PooledBuffer {
             }
 
             while self.pos < self.cap {
-                let i = ready!(self.poll_write_buf(cx, reader.as_mut(), writer.as_mut()))?;
+                let i =
+                    ready!(self.poll_write_buf(cx, reader.as_mut(), writer.as_mut(), !pause()))?;
                 if i == 0 {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -984,7 +1043,7 @@ impl PooledBuffer {
             self.pos = 0;
             self.cap = 0;
 
-            if self.read_done {
+            if self.read_done || pause() {
                 self.release_buffer();
                 ready!(writer.as_mut().poll_flush(cx))?;
                 return Poll::Ready(Ok(self.amt));
@@ -1003,6 +1062,59 @@ impl Drop for PooledBuffer {
 mod relay_buffer_tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn observed_relay_drains_buffer_and_can_resume_both_directions() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::io::duplex;
+
+        let (mut app, mut client) = duplex(8);
+        let (upstream, mut peer) = duplex(32);
+        let mut upstream: AnyStream = Box::new(upstream);
+        let finished = Arc::new(AtomicBool::new(false));
+        let (paused, resumed) = tokio::sync::oneshot::channel();
+        peer.write_all(b"observed payload").await.unwrap();
+        let task = tokio::spawn({
+            let finished = Arc::clone(&finished);
+            async move {
+                let half = HalfOpen::default();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                assert!(
+                    !relay_observed(&mut client, &mut upstream, None, &half, &finished, deadline)
+                        .await
+                        .unwrap()
+                );
+                paused.send(()).unwrap();
+                copy_bidirectional_pooled(&mut client, &mut upstream, &half)
+                    .await
+                    .unwrap()
+            }
+        });
+        let mut first = [0; 8];
+        app.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"observed");
+        finished.store(true, Ordering::Relaxed);
+        let mut tail = [0; 8];
+        app.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b" payload");
+        tokio::time::timeout(Duration::from_secs(2), resumed)
+            .await
+            .unwrap()
+            .unwrap();
+        app.write_all(b"request").await.unwrap();
+        peer.write_all(b"answer").await.unwrap();
+        let mut request = [0; 7];
+        let mut answer = [0; 6];
+        peer.read_exact(&mut request).await.unwrap();
+        app.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&request, b"request");
+        assert_eq!(&answer, b"answer");
+        app.shutdown().await.unwrap();
+        peer.shutdown().await.unwrap();
+        assert_eq!(task.await.unwrap(), (7, 6));
+    }
 
     #[tokio::test]
     async fn drained_buffer_is_released_and_reused_without_losing_data() {
@@ -1282,13 +1394,30 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
+    transfer_one_direction_until(cx, state, r, w, &|| false)
+}
+
+fn transfer_one_direction_until<A, B>(
+    cx: &mut Context<'_>,
+    state: &mut TransferState,
+    r: &mut A,
+    w: &mut B,
+    pause: &impl Fn() -> bool,
+) -> Poll<io::Result<u64>>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
     let mut r = Pin::new(r);
     let mut w = Pin::new(w);
 
     loop {
         match state {
             TransferState::Running(buf) => {
-                let count = ready!(buf.poll_copy(cx, r.as_mut(), w.as_mut()))?;
+                let count = ready!(buf.poll_copy_until(cx, r.as_mut(), w.as_mut(), pause))?;
+                if !buf.read_done {
+                    return Poll::Ready(Ok(count));
+                }
                 *state = TransferState::ShuttingDown(count);
             }
             TransferState::ShuttingDown(count) => {
@@ -1298,6 +1427,63 @@ where
             TransferState::Done(count) => return Poll::Ready(Ok(*count)),
         }
     }
+}
+
+/// Forward the bounded observation window, then return to the original stream
+/// types once both directions have drained. A genuine EOF keeps the existing
+/// half-close and idle behavior through the end of the connection.
+#[cfg(target_os = "linux")]
+async fn relay_observed<S>(
+    client: &mut S,
+    upstream: &mut AnyStream,
+    tracker: Option<&clash_state::ConnHandle>,
+    half: &HalfOpen,
+    finished: &std::sync::atomic::AtomicBool,
+    deadline: tokio::time::Instant,
+) -> io::Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use std::sync::atomic::Ordering;
+
+    let mut client = Counted {
+        inner: client,
+        tracker,
+    };
+    let mut up = TransferState::Running(PooledBuffer::new(take_buf()));
+    let mut down = TransferState::Running(PooledBuffer::new(take_buf()));
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(deadline));
+    let closing = |state: &TransferState| match state {
+        TransferState::Running(buf) => buf.read_done,
+        _ => true,
+    };
+    std::future::poll_fn(|cx| {
+        if !finished.load(Ordering::Relaxed) && timer.as_mut().poll(cx).is_ready() {
+            finished.store(true, Ordering::Relaxed);
+        }
+        let was_finished = finished.load(Ordering::Relaxed);
+        let was_closing = closing(&up) || closing(&down);
+        let pause_up = || !was_closing && finished.load(Ordering::Relaxed);
+        let res_up = transfer_one_direction_until(cx, &mut up, &mut client, upstream, &pause_up)?;
+        let up_closing = closing(&up);
+        let pause_down = || !was_closing && !up_closing && finished.load(Ordering::Relaxed);
+        let res_down =
+            transfer_one_direction_until(cx, &mut down, upstream, &mut client, &pause_down)?;
+        if matches!(up, TransferState::Done(_)) || matches!(down, TransferState::Done(_)) {
+            half.finish();
+        }
+        let is_closing = up_closing || closing(&down);
+        if res_up.is_ready() && res_down.is_ready() && (was_closing || !is_closing) {
+            return Poll::Ready(Ok(is_closing));
+        }
+        if (!was_finished && finished.load(Ordering::Relaxed)) || (!was_closing && is_closing) {
+            // The second direction may have changed whether the first can
+            // finish at its buffer boundary without another socket wake.
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 async fn copy_bidirectional_pooled<A, B>(
