@@ -270,12 +270,15 @@ impl Group {
             self.tag
         ));
         let (response, error, rtt) = self.probe(members, tag, query, self.budget).await;
-        if error.is_none() && usable_response(response_code(response.as_deref()), self.mode) {
+        let code = response_code(response.as_deref());
+        if error.is_none() && usable_response(code, self.mode) {
             // back to clean, so stickiness keeps the healed server
             self.note_success(tag, rtt);
             return unwrap_response(response, error, &self.tag);
         }
-        self.note_error(tag);
+        if member_failed(error.as_ref(), code) {
+            self.note_error(tag);
+        }
         failure(tag, response, error, &self.tag)
     }
 
@@ -318,7 +321,9 @@ impl Group {
                     if !live.load(Ordering::SeqCst) {
                         continue;
                     }
-                    group.note_error(&tag);
+                    if member_failed(error.as_ref(), code) {
+                        group.note_error(&tag);
+                    }
                     errors.push(match (error, code) {
                         (Some(error), _) => format!("{tag}: {error}"),
                         (None, Some(code)) => format!("{tag}: {code}"),
@@ -504,6 +509,12 @@ fn usable_response(code: Option<ResponseCode>, mode: Mode) -> bool {
         Mode::Parallel => matches!(code, Some(ResponseCode::NoError | ResponseCode::NXDomain)),
         Mode::Stable | Mode::Fastest => code.is_some_and(|code| code != ResponseCode::ServFail),
     }
+}
+
+fn member_failed(error: Option<&io::Error>, code: Option<ResponseCode>) -> bool {
+    // An unsuitable reply such as REFUSED may be specific to this question.
+    // Keep that member eligible for the next question.
+    error.is_some() || matches!(code, None | Some(ResponseCode::ServFail))
 }
 
 fn unwrap_response(
@@ -862,7 +873,46 @@ mod tests {
         let group = group(Mode::Parallel, &["a", "b"], Duration::from_secs(60));
         let answer = group.exchange(members, b"q").await.expect("answer");
         assert_eq!(answer, answer_body());
-        assert_eq!(group.snapshot()[0].live_errors, 1);
+        assert_eq!(group.snapshot()[0].live_errors, 0);
+    }
+
+    #[tokio::test]
+    async fn parallel_refusal_does_not_exclude_server_for_another_question() {
+        struct SplitDns;
+
+        impl Members for SplitDns {
+            fn exchange(
+                self: Arc<Self>,
+                tag: String,
+                query: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send>> {
+                Box::pin(async move {
+                    if tag == "private" {
+                        if query == b"blocked" {
+                            return Ok(response_with_code(ResponseCode::Refused));
+                        }
+                        return Ok(answer_body());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok(nxdomain())
+                })
+            }
+        }
+
+        let group = group(
+            Mode::Parallel,
+            &["private", "public"],
+            Duration::from_secs(120),
+        );
+        let members: Arc<dyn Members> = Arc::new(SplitDns);
+        assert_eq!(
+            group.exchange(members.clone(), b"blocked").await.unwrap(),
+            nxdomain()
+        );
+        assert_eq!(
+            group.exchange(members, b"private").await.unwrap(),
+            answer_body()
+        );
     }
 
     #[tokio::test]
