@@ -999,14 +999,18 @@ impl UdpHub {
                     timeout,
                     flow_close: Some(signal.clone()),
                 };
-                let sock = tokio::select! {
+                let connection = tokio::select! {
                     biased;
                     _ = signal.wait() => return Err(super::closed_by_api()),
                     result = crate::outbound::packet::UDP_BRIDGE_POLICY
-                        .scope(policy, self.router.connect_udp_index(idx, target)) => result?,
+                        .scope(policy, self.router.connect_udp_with_destination(idx, target)) => result?,
                 };
-                let sock = Arc::new(sock);
-                let bittorrent = UdpObservation::new(&ctx, target, &self.router.bittorrent_peers);
+                let sock = Arc::new(connection.socket);
+                let bittorrent = UdpObservation::new(
+                    &ctx,
+                    connection.destination,
+                    &self.router.bittorrent_peers,
+                );
                 let reverse = reverse_flow(
                     Arc::clone(&sock),
                     reply,

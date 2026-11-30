@@ -682,6 +682,13 @@ impl WireGuard {
     }
 
     pub async fn connect_udp(&self, target: &Target) -> io::Result<UdpSocket> {
+        Ok(self.connect_udp_with_destination(target).await?.0)
+    }
+
+    pub(crate) async fn connect_udp_with_destination(
+        &self,
+        target: &Target,
+    ) -> io::Result<(UdpSocket, SocketAddr)> {
         let dst = resolve_target(target).await?;
         let shared = self.shared().await?;
         let (local, peer) = udp_loopback_pair().await?;
@@ -728,7 +735,7 @@ impl WireGuard {
             let _ = cmd_tx.send(Cmd::UdpClose { port }).await;
         });
 
-        Ok(local)
+        Ok((local, dst))
     }
 }
 

@@ -171,20 +171,16 @@ pub(crate) struct UdpObservation {
 impl UdpObservation {
     pub(crate) fn new(
         ctx: &ConnContext,
-        target: &Target,
+        destination: Option<SocketAddr>,
         peers: &SharedPeers,
     ) -> Option<Arc<Self>> {
         if ctx.protocol.as_deref() != Some("bittorrent") {
             return None;
         }
-        let tracker_ipv6 = match target {
-            Target::Ip(remote) => Some(remote.ip().to_canonical().is_ipv6()),
-            Target::Domain(..) => None,
-        };
         Some(Arc::new(Self {
             client: Client::from_context(ctx)?,
             peers: peers.clone(),
-            tracker_ipv6,
+            tracker_ipv6: destination.map(|remote| remote.ip().to_canonical().is_ipv6()),
             pending: Mutex::default(),
         }))
     }
@@ -192,8 +188,7 @@ impl UdpObservation {
     pub(crate) fn request(&self, packet: &[u8]) {
         let transaction = if packet.first() == Some(&b'd') {
             dht_transaction(packet, b"q")
-        } else if self.tracker_ipv6.is_some() && packet.len() >= 98 && packet[8..12] == [0, 0, 0, 1]
-        {
+        } else if packet.len() >= 98 && packet[8..12] == [0, 0, 0, 1] {
             Some(Transaction::Tracker(packet[12..16].try_into().unwrap()))
         } else {
             None
@@ -236,12 +231,19 @@ impl UdpObservation {
         drop(pending);
         let (peers, origin) = match transaction {
             Transaction::Dht { .. } => (dht_peers(packet), "DHT"),
-            Transaction::Tracker(_) => (
-                self.tracker_ipv6
-                    .and_then(|ipv6| compact(&packet[20..], ipv6))
-                    .map(Iterator::collect),
-                "UDP tracker",
-            ),
+            Transaction::Tracker(_) => {
+                let entries = &packet[20..];
+                // A remote proxy may hide the destination family. Six-byte
+                // entries are certain only when 18-byte entries cannot fit.
+                let ipv6 = self
+                    .tracker_ipv6
+                    .or_else(|| (!entries.len().is_multiple_of(18)).then_some(false));
+                (
+                    ipv6.and_then(|ipv6| compact(entries, ipv6))
+                        .map(Iterator::collect),
+                    "UDP tracker",
+                )
+            }
         };
         if let Some(peers) = peers {
             self.peers.remember(&self.client, peers, origin);
@@ -582,7 +584,7 @@ mod tests {
     fn bittorrent_observation_pairs_dht_request_and_response() {
         let cache = SharedPeers::default();
         let ctx = context("192.0.2.2:5000", "192.0.2.1:6881", "udp");
-        let observer = UdpObservation::new(&ctx, &ctx.destination, &cache).unwrap();
+        let observer = UdpObservation::new(&ctx, None, &cache).unwrap();
         let client = Client::from_context(&ctx).unwrap();
         let peer: SocketAddr = "198.51.100.1:6881".parse().unwrap();
         let query = b"d1:ad2:id20:abcdefghijklmnopqrst9:info_hash20:abcdefghijklmnopqrste1:q9:get_peers1:t2:aa1:y1:qe";
@@ -607,7 +609,7 @@ mod tests {
         assert!(!cache.contains(&other_client, peer));
 
         let ipv6_ctx = context("[2001:db8::2]:5001", "[2001:db8::1]:6881", "udp");
-        let ipv6 = UdpObservation::new(&ipv6_ctx, &ipv6_ctx.destination, &cache).unwrap();
+        let ipv6 = UdpObservation::new(&ipv6_ctx, None, &cache).unwrap();
         ipv6.request(query);
         let mut response6 = b"d1:rd2:id20:abcdefghijklmnopqrst6:valuesl18:".to_vec();
         response6.extend("2001:db8::42".parse::<Ipv6Addr>().unwrap().octets());
@@ -622,33 +624,43 @@ mod tests {
 
     #[test]
     fn bittorrent_observation_udp_announce_uses_the_address_family() {
-        for (remote, peer) in [
-            ("192.0.2.1:6969", "198.51.100.5:6881"),
-            ("[2001:db8::1]:6969", "[2001:db8::5]:6881"),
+        for (remote, peer, recognized) in [
+            (Some("192.0.2.1:6969"), "198.51.100.5:6881", true),
+            (Some("[2001:db8::1]:6969"), "[2001:db8::5]:6881", true),
+            (None, "198.51.100.5:6881", true),
+            (None, "[2001:db8::5]:6881", false),
         ] {
             let cache = SharedPeers::default();
-            // With UDP domain unmapping disabled, the socket can use an
-            // original IP destination while the routing context is a name.
-            let mut ctx = context("192.0.2.2:5000", remote, "udp");
-            let target = ctx.destination.clone();
+            let mut ctx = context("192.0.2.2:5000", "198.18.0.1:6969", "udp");
             ctx.destination = Target::Domain("tracker.test".into(), 6969);
-            let observer = UdpObservation::new(&ctx, &target, &cache).unwrap();
-            let peer: SocketAddr = peer.parse().unwrap();
-            let mut request = [0; 98];
-            request[11] = 1;
-            request[12..16].copy_from_slice(b"test");
-            let mut response = vec![0; 20];
-            response[3] = 1;
-            response[4..8].copy_from_slice(b"test");
-            match peer.ip() {
-                IpAddr::V4(address) => response.extend(address.octets()),
-                IpAddr::V6(address) => response.extend(address.octets()),
-            }
-            response.extend(peer.port().to_be_bytes());
+            let destination = remote.map(|address| address.parse().unwrap());
+            let observer = UdpObservation::new(&ctx, destination, &cache).unwrap();
+            let peer = peer.parse().unwrap();
+            let (request, response) = tracker_announce(peer);
+            observer.response(&response);
+            assert!(!cache.contains(&Client::from_context(&ctx).unwrap(), peer));
             observer.request(&request);
             observer.response(&response);
-            assert!(cache.contains(&Client::from_context(&ctx).unwrap(), peer));
+            assert_eq!(
+                cache.contains(&Client::from_context(&ctx).unwrap(), peer),
+                recognized
+            );
         }
+    }
+
+    fn tracker_announce(peer: SocketAddr) -> ([u8; 98], Vec<u8>) {
+        let mut request = [0; 98];
+        request[11] = 1;
+        request[12..16].copy_from_slice(b"test");
+        let mut response = vec![0; 20];
+        response[3] = 1;
+        response[4..8].copy_from_slice(b"test");
+        match peer.ip() {
+            IpAddr::V4(address) => response.extend(address.octets()),
+            IpAddr::V6(address) => response.extend(address.octets()),
+        }
+        response.extend(peer.port().to_be_bytes());
+        (request, response)
     }
 
     #[test]
@@ -686,13 +698,8 @@ mod tests {
         let remote = tracker.local_addr().unwrap();
         let hub = UdpHub::new(router.clone(), Duration::from_secs(60), DatagramFrame::Raw);
         let first = [0, 0, 4, 23, 39, 16, 25, 128, 0, 0, 0, 0, 0, 0, 0, 1];
-        let mut announce = [0; 98];
-        announce[11] = 1;
-        announce[12..16].copy_from_slice(b"test");
-        let response = [
-            0, 0, 0, 1, b't', b'e', b's', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 198, 51, 100,
-            5, 26, 225,
-        ];
+        let peer = "198.51.100.5:6881".parse().unwrap();
+        let (announce, response) = tracker_announce(peer);
         tokio::time::timeout(Duration::from_secs(2), async {
             let mut bytes = [0; 128];
             hub.handle(
@@ -718,10 +725,11 @@ mod tests {
         .unwrap();
         hub.stop();
         let ctx = context(&source.to_string(), &remote.to_string(), "udp");
-        assert!(router.bittorrent_peers.contains(
-            &Client::from_context(&ctx).unwrap(),
-            "198.51.100.5:6881".parse().unwrap(),
-        ));
+        assert!(
+            router
+                .bittorrent_peers
+                .contains(&Client::from_context(&ctx).unwrap(), peer,)
+        );
     }
 
     #[tokio::test]

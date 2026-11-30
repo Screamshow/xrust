@@ -22,7 +22,7 @@ mod session_tests;
 pub mod web;
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -561,6 +561,13 @@ impl Tailscale {
     }
 
     pub async fn connect_udp(&self, target: &Target) -> io::Result<UdpSocket> {
+        Ok(self.connect_udp_with_destination(target).await?.0)
+    }
+
+    pub(crate) async fn connect_udp_with_destination(
+        &self,
+        target: &Target,
+    ) -> io::Result<(UdpSocket, SocketAddr)> {
         let shared = self.shared().await?;
         let dst = shared.resolve_target(target).await?;
         let (local, peer) = udp_loopback_pair().await?;
@@ -608,7 +615,7 @@ impl Tailscale {
             let _ = cmd_tx.send(Cmd::UdpClose { port }).await;
         });
 
-        Ok(local)
+        Ok((local, dst))
     }
 }
 

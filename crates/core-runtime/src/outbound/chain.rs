@@ -9,7 +9,7 @@ use std::io;
 use serde_json::Value;
 
 use crate::inbound::{Conn, Target};
-use crate::route::Router;
+use crate::route::{Router, UdpConnection};
 
 pub struct Chain {
     tag: String,
@@ -120,6 +120,17 @@ impl Chain {
         router: &Router,
         target: &Target,
     ) -> io::Result<tokio::net::UdpSocket> {
+        Ok(self
+            .connect_udp_with_destination(router, target)
+            .await?
+            .socket)
+    }
+
+    pub(crate) async fn connect_udp_with_destination(
+        &self,
+        router: &Router,
+        target: &Target,
+    ) -> io::Result<UdpConnection> {
         if self.resolved.is_empty() {
             return Err(io::Error::other("chain has no members"));
         }
@@ -129,7 +140,7 @@ impl Chain {
             .last()
             .ok_or_else(|| io::Error::other("chain has no members"))?;
 
-        router.connect_udp_index(exit_idx, target).await
+        router.connect_udp_with_destination(exit_idx, target).await
     }
 }
 

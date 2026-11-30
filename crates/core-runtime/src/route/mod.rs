@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UdpSocket;
 
 pub use crate::inbound::Target;
 pub use rule::{
@@ -43,6 +44,12 @@ use crate::outbound::secure::{Trojan, Vless};
 use crate::outbound::tailscale::Tailscale;
 use crate::outbound::urltest::Urltest;
 use crate::outbound::wireguard::WireGuard;
+
+pub(crate) struct UdpConnection {
+    pub(crate) socket: UdpSocket,
+    /// Address used by the outbound when known. A proxy can resolve a name remotely.
+    pub(crate) destination: Option<SocketAddr>,
+}
 
 /// Result of a completed rule walk for one connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,30 +290,66 @@ impl Outbound {
     }
 
     /// UDP dial; only outbounds that can carry datagrams implement it.
-    pub async fn connect_udp(
+    pub async fn connect_udp(&self, router: &Router, target: &Target) -> io::Result<UdpSocket> {
+        Ok(self
+            .connect_udp_with_destination(router, target)
+            .await?
+            .socket)
+    }
+
+    async fn connect_udp_with_destination(
         &self,
         router: &Router,
         target: &Target,
-    ) -> io::Result<tokio::net::UdpSocket> {
-        match self {
-            Outbound::Direct(direct) => direct.connect_udp(target).await,
-            Outbound::Hysteria2(hy2) => hy2.connect_udp(target).await,
+    ) -> io::Result<UdpConnection> {
+        let address = match target {
+            Target::Ip(address) => Some(*address),
+            Target::Domain(..) => None,
+        };
+        let (socket, destination) = match self {
+            Outbound::Direct(direct) => {
+                let socket = direct.connect_udp(target).await?;
+                let destination = address.or_else(|| socket.peer_addr().ok());
+                (socket, destination)
+            }
+            Outbound::Hysteria2(hy2) => (hy2.connect_udp(target).await?, address),
             #[cfg(not(feature = "forkop-client-lite"))]
-            Outbound::Masque(masque) => masque.connect_udp(target).await,
-            Outbound::Vless(vless) => vless.connect_udp(target).await,
-            Outbound::Trojan(trojan) => trojan.connect_udp(target).await,
-            Outbound::WireGuard(wg) => wg.connect_udp(target).await,
-            Outbound::Block(_) => Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "blocked by outbound",
-            )),
-            Outbound::Selector(selector) => selector.connect_udp(router, target).await,
-            Outbound::Urltest(urltest) => urltest.connect_udp(router, target).await,
-            Outbound::Chain(chain) => chain.connect_udp(router, target).await,
+            Outbound::Masque(masque) => {
+                let (socket, destination) = masque.connect_udp_with_destination(target).await?;
+                (socket, Some(destination))
+            }
+            Outbound::Vless(vless) => (vless.connect_udp(target).await?, address),
+            Outbound::Trojan(trojan) => (trojan.connect_udp(target).await?, address),
+            Outbound::WireGuard(wg) => {
+                let (socket, destination) = wg.connect_udp_with_destination(target).await?;
+                (socket, Some(destination))
+            }
+            Outbound::Block(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "blocked by outbound",
+                ));
+            }
+            Outbound::Selector(selector) => {
+                return selector.connect_udp_with_destination(router, target).await;
+            }
+            Outbound::Urltest(urltest) => {
+                return urltest.connect_udp_with_destination(router, target).await;
+            }
+            Outbound::Chain(chain) => {
+                return chain.connect_udp_with_destination(router, target).await;
+            }
             #[cfg(not(feature = "forkop-client-lite"))]
-            Outbound::Tailscale(ts) => ts.connect_udp(target).await,
-            _ => Err(io::Error::other("udp not supported by this outbound")),
-        }
+            Outbound::Tailscale(ts) => {
+                let (socket, destination) = ts.connect_udp_with_destination(target).await?;
+                (socket, Some(destination))
+            }
+            _ => return Err(io::Error::other("udp not supported by this outbound")),
+        };
+        Ok(UdpConnection {
+            socket,
+            destination,
+        })
     }
 
     pub fn apply_dial_defaults(
@@ -1509,7 +1552,16 @@ impl Router {
         &'a self,
         index: usize,
         target: &'a Target,
-    ) -> Pin<Box<dyn Future<Output = io::Result<tokio::net::UdpSocket>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = io::Result<UdpSocket>> + Send + 'a>> {
+        let connection = self.connect_udp_with_destination(index, target);
+        Box::pin(async move { Ok(connection.await?.socket) })
+    }
+
+    pub(crate) fn connect_udp_with_destination<'a>(
+        &'a self,
+        index: usize,
+        target: &'a Target,
+    ) -> Pin<Box<dyn Future<Output = io::Result<UdpConnection>> + Send + 'a>> {
         let inner = self.inner();
         Box::pin(async move {
             let Some(outbound) = inner.outbounds.get(index) else {
@@ -1517,7 +1569,7 @@ impl Router {
             };
             tokio::time::timeout(
                 inner.setup_timeouts[index],
-                outbound.connect_udp(self, target),
+                outbound.connect_udp_with_destination(self, target),
             )
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "outbound setup timeout"))?
