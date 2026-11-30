@@ -44,6 +44,7 @@ impl Path {
 
 struct Peer {
     name: Option<String>,
+    online: Option<bool>,
     disco: Option<[u8; 32]>,
     control_disco: Option<[u8; 32]>,
     tsmp_disco: Option<[u8; 32]>,
@@ -336,10 +337,31 @@ impl DirectMesh {
         }
     }
     pub fn diagnostics(&self) -> serde_json::Value {
-        let peers:Vec<_>=self.peers.values().filter(|p|p.active.is_some()).map(|p| {
-            let (path,region)=match p.active {Some(Path::Udp(_))=>("direct",None),Some(Path::Derp(id))=>("derp",Some(id)),None=>("pending",None)};
-            serde_json::json!({"name":p.name,"addresses":p.addresses,"path":path,"derp_region":region,"direct_rtt_ms":p.direct_rtt.map(|r|r.as_millis() as u64)})
-        }).collect();
+        let peers: Vec<_> = self
+            .peers
+            .values()
+            .filter_map(|peer| {
+                let (path, region, rtt_ms) = if peer.online == Some(false) {
+                    ("offline", None, None)
+                } else {
+                    match peer.active? {
+                        Path::Udp(_) => (
+                            "direct",
+                            None,
+                            peer.direct_rtt.map(|rtt| rtt.as_millis() as u64),
+                        ),
+                        Path::Derp(id) => ("derp", Some(id), None),
+                    }
+                };
+                Some(serde_json::json!({
+                    "name": peer.name,
+                    "addresses": peer.addresses,
+                    "path": path,
+                    "derp_region": region,
+                    "direct_rtt_ms": rtt_ms,
+                }))
+            })
+            .collect();
         serde_json::json!({"network":self.connectivity.as_ref().map(|c|c.info.borrow().clone()),"peers":peers})
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -427,6 +449,7 @@ impl DirectMesh {
                 .collect();
             let mut peer = self.peers.remove(&key).unwrap_or(Peer {
                 name: None,
+                online: None,
                 disco: None,
                 control_disco: None,
                 tsmp_disco: None,
@@ -460,6 +483,7 @@ impl DirectMesh {
             }
             peer.addresses = addresses;
             peer.name = node.name.clone();
+            peer.online = node.online;
             peer.wireguard_only = node.is_wireguard_only;
             if peer.wireguard_only {
                 peer.tsmp_disco = None;
@@ -1178,6 +1202,35 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn peer_diagnostics_report_offline_over_a_cached_path() {
+        let (mut a, b) = pair().await;
+        let mut node = peer(b.public, "100.64.0.2", b.local_addr().unwrap().port());
+        node.online = Some(false);
+        a.update_peers(std::slice::from_ref(&node));
+        assert_eq!(a.diagnostics()["peers"][0]["path"], "offline");
+
+        let peer = a.peers.get_mut(&b.public).unwrap();
+        peer.active = Some(Path::Derp(4));
+        peer.direct_rtt = Some(Duration::from_millis(15));
+        let diagnostics = a.diagnostics();
+        let reported = &diagnostics["peers"][0];
+        assert_eq!(reported["path"], "offline");
+        assert!(reported["derp_region"].is_null());
+        assert!(reported["direct_rtt_ms"].is_null());
+
+        node.online = Some(true);
+        node.home_derp = Some(4);
+        a.update_peers(std::slice::from_ref(&node));
+        let diagnostics = a.diagnostics();
+        assert_eq!(diagnostics["peers"][0]["path"], "derp");
+        assert_eq!(diagnostics["peers"][0]["derp_region"], 4);
+
+        node.online = None;
+        a.update_peers(&[node]);
+        assert_eq!(a.diagnostics()["peers"][0]["path"], "derp");
     }
 
     #[tokio::test]
