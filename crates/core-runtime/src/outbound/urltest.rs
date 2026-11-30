@@ -16,7 +16,7 @@ use tokio::sync::watch;
 
 use crate::inbound::{AnyStream, Conn, Target};
 use crate::logging;
-use crate::route::Router;
+use crate::route::{Router, UdpConnection};
 use crate::tls_client;
 
 pub struct Urltest {
@@ -178,8 +178,19 @@ impl Urltest {
         router: &Router,
         target: &Target,
     ) -> io::Result<tokio::net::UdpSocket> {
+        Ok(self
+            .connect_udp_with_destination(router, target)
+            .await?
+            .socket)
+    }
+
+    pub(crate) async fn connect_udp_with_destination(
+        &self,
+        router: &Router,
+        target: &Target,
+    ) -> io::Result<UdpConnection> {
         router
-            .connect_udp_index(self.selected_member().await?, target)
+            .connect_udp_with_destination(self.selected_member().await?, target)
             .await
     }
 

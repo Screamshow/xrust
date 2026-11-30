@@ -727,6 +727,13 @@ impl Masque {
     }
 
     pub async fn connect_udp(&self, target: &Target) -> io::Result<UdpSocket> {
+        Ok(self.connect_udp_with_destination(target).await?.0)
+    }
+
+    pub(crate) async fn connect_udp_with_destination(
+        &self,
+        target: &Target,
+    ) -> io::Result<(UdpSocket, SocketAddr)> {
         if !self.cfg.allow_udp {
             return Err(io::Error::other(
                 "masque: udp network is not allowed by network_list",
@@ -811,7 +818,7 @@ impl Masque {
             let _ = cmd_tx.send(Cmd::UdpClose { port }).await;
         });
 
-        Ok(local)
+        Ok((local, dst))
     }
 }
 

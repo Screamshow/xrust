@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::inbound::{AnyStream, Conn, Target};
-use crate::route::Router;
+use crate::route::{Router, UdpConnection};
 
 pub(crate) fn server_host(
     obj: &serde_json::Map<String, Value>,
@@ -263,10 +263,21 @@ impl Selector {
         router: &Router,
         target: &Target,
     ) -> io::Result<tokio::net::UdpSocket> {
+        Ok(self
+            .connect_udp_with_destination(router, target)
+            .await?
+            .socket)
+    }
+
+    pub(crate) async fn connect_udp_with_destination(
+        &self,
+        router: &Router,
+        target: &Target,
+    ) -> io::Result<UdpConnection> {
         let index = self.current.load(Ordering::Relaxed);
         let Some(member) = self.resolved.get(index) else {
             return Err(io::Error::other("selector has no members"));
         };
-        router.connect_udp_index(*member, target).await
+        router.connect_udp_with_destination(*member, target).await
     }
 }
