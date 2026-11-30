@@ -3,6 +3,8 @@
 //! uTLS fingerprints and REALITY land in F2 (ADR-0004); uTLS degrades with a
 //! warning, REALITY is rejected because silent fallback would be misleading.
 
+mod fragment;
+
 use std::io;
 use std::sync::Arc;
 
@@ -260,6 +262,7 @@ pub struct TlsOptions {
     /// busy websocket. `None` means "decide", see [`TlsOptions::own_stack`].
     stack: Option<bool>,
     fragment: bool,
+    finalmask: Option<Arc<core_config::finalmask::TlsHelloFragment>>,
     cipher_suites: Vec<String>,
 }
 
@@ -280,6 +283,9 @@ impl TlsOptions {
         server: &str,
         at: &str,
     ) -> anyhow::Result<Option<Self>> {
+        let finalmask = core_config::finalmask::TlsHelloFragment::from_endpoint(obj, at)
+            .map_err(anyhow::Error::msg)?
+            .map(Arc::new);
         let Some(tls) = obj.get("tls").and_then(Value::as_object) else {
             return Ok(None);
         };
@@ -480,6 +486,7 @@ impl TlsOptions {
             certificate_sha256,
             certificate_public_key_sha256,
             fragment,
+            finalmask,
             cipher_suites,
         }))
     }
@@ -934,6 +941,13 @@ impl TlsOptions {
     {
         let alpn = self.offered_alpn(default_alpn);
         if !self.own_stack() {
+            if let Some(mask) = &self.finalmask {
+                let stream = fragment::FragmentedHello::new(stream, Arc::clone(mask));
+                return Ok(Box::new(ClosingTls {
+                    inner: self.connect_stream(stream, default_alpn).await?,
+                    shut: false,
+                }));
+            }
             return Ok(Box::new(ClosingTls {
                 inner: self.connect_stream(stream, default_alpn).await?,
                 shut: false,
@@ -979,10 +993,18 @@ impl TlsOptions {
         };
         let mut handshake = core_tls::client::Handshake::new(config)?;
         let mut stream = stream;
-        let result = handshake
-            .run(&mut stream)
-            .await
-            .map_err(|e| io::Error::other(format!("{name} handshake: {e}")));
+        let result = match &self.finalmask {
+            Some(mask) => {
+                handshake
+                    .run(&mut fragment::FragmentedHello::new(
+                        &mut stream,
+                        Arc::clone(mask),
+                    ))
+                    .await
+            }
+            None => handshake.run(&mut stream).await,
+        }
+        .map_err(|e| io::Error::other(format!("{name} handshake: {e}")));
         if let Some(v) = reality_verifier.as_ref() {
             if !v.is_verified() {
                 // A server that does not recognise us answers as the site it
@@ -1827,6 +1849,78 @@ tKRtIBbVNqzAuojxmi55s2+rAP2MkmRaA4dJ5cDEEsVBbwnQkkEKHOPK
                 "tls": {"enabled": true, "reality": {"enabled": true, "public_key": bad}}
             });
             assert!(options(value).is_err(), "public_key {bad:?} was accepted");
+        }
+    }
+
+    #[tokio::test]
+    async fn finalmask_fragments_the_first_tls_record_and_transfers_data() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        core_tls::install_default_provider();
+        let cert = include_bytes!("../../../tests/golden/certs/localhost.crt");
+        let key = include_bytes!("../../../tests/golden/certs/localhost.key");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    certs(&mut cert.as_slice())
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap(),
+                    private_key(&mut key.as_slice()).unwrap().unwrap(),
+                )
+                .unwrap(),
+        ));
+        for (stack, delay) in [("core", "0"), ("rustls", "1")] {
+            let tls = options(json!({
+                "tls": {"enabled": true, "server_name": "localhost",
+                        "certificate": std::str::from_utf8(cert).unwrap(), "stack": stack},
+                "finalmask": {"tcp": [{"type": "fragment", "settings": {
+                    "packets": "tlshello", "length": "10-20", "delay": delay, "maxSplit": "2"
+                }}]}
+            }))
+            .unwrap()
+            .unwrap();
+            let (client, mut wire) = tokio::io::duplex(65536);
+            let (mut relay, server) = tokio::io::duplex(65536);
+            let acceptor = acceptor.clone();
+            let peer = async {
+                let mut server = acceptor.accept(server).await.unwrap();
+                let mut data = [0; 4];
+                server.read_exact(&mut data).await.unwrap();
+                server.write_all(&data).await.unwrap();
+                server.flush().await.unwrap();
+            };
+            let forward = async {
+                for i in 0..2 {
+                    let mut header = [0; 5];
+                    wire.read_exact(&mut header).await.unwrap();
+                    assert_eq!(header[0], 22);
+                    let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                    if i == 0 {
+                        assert!((10..20).contains(&len), "first TLS fragment: {len}");
+                    } else {
+                        assert!(len > 20, "the second TLS fragment holds the remainder");
+                    }
+                    let mut body = vec![0; len];
+                    wire.read_exact(&mut body).await.unwrap();
+                    relay.write_all(&header).await.unwrap();
+                    relay.write_all(&body).await.unwrap();
+                }
+                let _ = tokio::io::copy_bidirectional(&mut wire, &mut relay).await;
+            };
+            let request = async {
+                let mut stream = tls.establish(client, &[]).await.unwrap();
+                stream.write_all(b"ping").await.unwrap();
+                stream.flush().await.unwrap();
+                let mut reply = [0; 4];
+                stream.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"ping");
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(request, forward, peer);
+            })
+            .await
+            .unwrap();
         }
     }
 
