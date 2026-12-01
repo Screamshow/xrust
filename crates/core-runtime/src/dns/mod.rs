@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use hickory_proto::rr::{RData, RecordType};
 use serde_json::Value;
 
+pub(crate) use rules::configuration_identity;
 pub use rules::{Action, QueryMeta, RejectMethod, Rule, WalkOptions};
 pub use transport::{FakeIpStore, Kind, ServerConfig};
 
@@ -74,7 +75,7 @@ type Flight = tokio::sync::OnceCell<Result<Arc<[u8]>, (std::io::ErrorKind, Strin
 pub struct DnsService {
     // Resolver tags are not identities: a reload can change the server behind
     // the same tag. Keep answer/bootstrap caches only for unchanged DNS policy.
-    cache_identity: [u8; 32],
+    cache_identity: Option<[u8; 32]>,
     servers: HashMap<String, Arc<ServerConfig>>,
     rules: Vec<Rule>,
     final_tag: String,
@@ -268,7 +269,7 @@ impl DnsService {
         let client_subnet = parse_client_subnet(map.get("client_subnet"))?;
 
         Ok(Some(Arc::new(Self {
-            cache_identity: crate::json_digest(dns).into(),
+            cache_identity: configuration_identity(root, rule_sets),
             servers,
             rules,
             final_tag,
@@ -291,12 +292,14 @@ impl DnsService {
     /// Migrate active cache, server addresses, reverse mappings, and fakeip pools from an earlier DNS service.
     pub fn migrate_from(&self, old: &DnsService) {
         let now = Instant::now();
-        if self.cache_identity == old.cache_identity
+        let same_policy =
+            self.cache_identity.is_some() && self.cache_identity == old.cache_identity;
+        if same_policy
             && let (Ok(old_cache), Ok(mut new_cache)) = (old.cache.read(), self.cache.write())
         {
             old_cache.copy_valid_into(&mut new_cache, now);
         }
-        if self.cache_identity == old.cache_identity
+        if same_policy
             && let (Ok(old_addrs), Ok(mut new_addrs)) =
                 (old.server_addrs.lock(), self.server_addrs.lock())
         {
