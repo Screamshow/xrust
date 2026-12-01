@@ -158,7 +158,8 @@ async fn pump(
 }
 
 struct Stand {
-    _client: core_runtime::BoxInstance,
+    client: core_runtime::BoxInstance,
+    client_config: Value,
     _server: core_runtime::BoxInstance,
     socks: SocketAddr,
     relay: Relay,
@@ -211,7 +212,7 @@ async fn stand(mode: &str, xmux: Value) -> Stand {
             "alpn": ["h2"]
         }
     });
-    let client = core_runtime::start(&json!({
+    let client_config = json!({
         "log": {"level": "error"},
         "inbounds": [{
             "type": "mixed",
@@ -219,14 +220,16 @@ async fn stand(mode: &str, xmux: Value) -> Stand {
             "listen": "127.0.0.1",
             "listen_port": free_port()
         }],
-        "outbounds": [client_out],
+        "outbounds": [client_out, {"type": "direct", "tag": "direct"}],
         "route": {"final": "out"}
-    }))
-    .await
-    .expect("start client");
+    });
+    let client = core_runtime::start(&client_config)
+        .await
+        .expect("start client");
     let socks = inbound_addr(&client, "mixed-in");
     Stand {
-        _client: client,
+        client,
+        client_config,
         _server: server,
         socks,
         relay,
@@ -280,28 +283,102 @@ async fn spawn_echo() -> SocketAddr {
     addr
 }
 
+async fn echo_on(stream: &mut TcpStream, data: &[u8]) -> Result<(), String> {
+    stream
+        .write_all(data)
+        .await
+        .map_err(|e| format!("write: {e}"))?;
+    let mut got = vec![0; data.len()];
+    stream
+        .read_exact(&mut got)
+        .await
+        .map_err(|e| format!("read: {e}"))?;
+    if got.as_slice() != data {
+        return Err("echo mismatch".to_string());
+    }
+    Ok(())
+}
+
 /// One echo round trip through the client box within `within`.
 async fn echo_once(socks: SocketAddr, echo: SocketAddr, within: Duration) -> Result<(), String> {
     let run = async {
         let mut s = socks_connect(socks, echo)
             .await
             .map_err(|e| format!("connect: {e}"))?;
-        s.write_all(b"ping-through")
-            .await
-            .map_err(|e| format!("write: {e}"))?;
-        let mut got = [0u8; 12];
-        s.read_exact(&mut got)
-            .await
-            .map_err(|e| format!("read: {e}"))?;
-        if &got != b"ping-through" {
-            return Err("echo mismatch".to_string());
-        }
-        Ok(())
+        echo_on(&mut s, b"ping-through").await
     };
     match tokio::time::timeout(within, run).await {
         Ok(result) => result,
         Err(_) => Err(format!("timed out after {within:?}")),
     }
+}
+
+#[tokio::test]
+async fn hot_reload_reuses_only_an_unchanged_xhttp_pool() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let echo = spawn_echo().await;
+        let mut stand = stand("stream-one", keepalive_xmux()).await;
+        let mut original = socks_connect(stand.socks, echo)
+            .await
+            .expect("first session");
+        echo_on(&mut original, b"before reload")
+            .await
+            .expect("initial data on the old stream");
+        assert_eq!(stand.relay.accepted(), 1);
+
+        stand.client_config["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .swap(0, 1);
+        stand
+            .client
+            .reload_in_place(&stand.client_config)
+            .await
+            .expect("reload with outbounds reordered");
+        echo_on(&mut original, b"after reorder")
+            .await
+            .expect("the original stream survives reordering");
+        echo_once(stand.socks, echo, Duration::from_secs(4))
+            .await
+            .expect("new stream after reordering");
+        assert_eq!(stand.relay.accepted(), 1, "reuse the original H2 socket");
+
+        stand.client_config["outbounds"][1]["transport"]["xmux"]["h_keep_alive_period"] =
+            json!(PERIOD_SECS + 1);
+        stand
+            .client
+            .reload_in_place(&stand.client_config)
+            .await
+            .expect("reload with a different XMUX configuration");
+        echo_once(stand.socks, echo, Duration::from_secs(4))
+            .await
+            .expect("new stream with changed XMUX settings");
+        assert_eq!(
+            stand.relay.accepted(),
+            2,
+            "changed settings use a new H2 socket"
+        );
+        echo_on(&mut original, b"after replacing the pool")
+            .await
+            .expect("changing the pool does not interrupt the original stream");
+        assert_eq!(stand.relay.accepted(), 2);
+
+        stand.client_config["dns"] = json!({
+            "servers": [{"type": "local", "tag": "resolver"}],
+            "final": "resolver"
+        });
+        stand
+            .client
+            .reload_in_place(&stand.client_config)
+            .await
+            .expect("reload with a different resolver policy");
+        echo_once(stand.socks, echo, Duration::from_secs(4))
+            .await
+            .expect("new stream after resolver policy change");
+        assert_eq!(stand.relay.accepted(), 3, "resolver changes use a new pool");
+    })
+    .await
+    .expect("XHTTP hot reload round trips timed out");
 }
 
 /// Sessions after the link went silent: the first one is expected to wait

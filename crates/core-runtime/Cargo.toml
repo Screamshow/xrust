@@ -91,5 +91,8 @@ lru.workspace = true
 # changes for aarch64/x86_64/armv6.
 portable-atomic = "1"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

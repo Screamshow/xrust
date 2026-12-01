@@ -1361,36 +1361,33 @@ async fn exchange_udp(
     };
     send_query().await?;
 
-    let mut buf = vec![0u8; 65535];
     let retransmit_interval = Duration::from_millis(1500);
     const MAX_UDP_RETRIES: usize = 2; // 1 initial + 2 retries = 3 attempts total (~4.5s)
     let mut retries = 0;
     // a dropped datagram must not push the next retransmit back
     let mut retransmit_at = tokio::time::Instant::now() + retransmit_interval;
     loop {
-        let recv_fut = async {
-            match socket.recv(&mut buf).await {
-                Ok(n) => Ok(n),
+        let recv_fut = crate::inbound::udp::recv_in_scratch(&socket, |buf| {
+            let n = match socket.try_recv(buf) {
                 Err(e) if e.raw_os_error() == Some(107) || e.raw_os_error() == Some(10057) => {
-                    let (n, _from) = socket.recv_from(&mut buf).await?;
-                    Ok(n)
+                    socket.try_recv_from(buf).map(|(n, _)| n)
                 }
-                Err(e) => Err(e),
-            }
-        };
+                result => result,
+            }?;
+            let response = &buf[..n];
+            // Validate before allocating. The scratch is shared per worker, so
+            // concurrent exchanges only keep their accepted response bytes.
+            Ok(response_matches(query, response, true).then(|| response.to_vec()))
+        });
         match tokio::time::timeout_at(retransmit_at, recv_fut).await {
-            Ok(Ok(n)) => {
+            Ok(Ok(Some(response))) => return Ok(response),
+            Ok(Ok(None)) => {
                 // anyone who knows the port can send here: keep waiting for
                 // the reply to this ID and question
-                if !response_matches(query, &buf[..n], true) {
-                    crate::logging::debug(format_args!(
-                        "dns: dropped a udp datagram that does not answer the query to {:?}",
-                        cfg.tag
-                    ));
-                    continue;
-                }
-                buf.truncate(n);
-                return Ok(buf);
+                crate::logging::debug(format_args!(
+                    "dns: dropped a udp datagram that does not answer the query to {:?}",
+                    cfg.tag
+                ));
             }
             Ok(Err(e)) => return Err(e),
             Err(_) => {
@@ -1928,6 +1925,43 @@ pub fn is_ip_literal(host: &str) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn udp_reply_does_not_retain_receive_scratch() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let cfg = ServerConfig::build(
+            &serde_json::json!({"type": "udp", "server": "127.0.0.1"}),
+            "dns.servers[0]",
+        )
+        .unwrap();
+        let query =
+            crate::dns::codec::build_query(1, "scratch.test", hickory_proto::rr::RecordType::A)
+                .unwrap();
+        let mut reply = query.clone();
+        reply[2] |= 0x80;
+        // Verify transport-level framing for a large opaque UDP payload.
+        let mut large_reply = reply.clone();
+        large_reply.resize(60 * 1024, 0xa5);
+
+        for expected in [reply, large_reply] {
+            let reply_to_query = async {
+                let mut wire = [0; 512];
+                let (n, from) = upstream.recv_from(&mut wire).await.unwrap();
+                assert_eq!(&wire[..n], query.as_slice());
+                upstream.send_to(&expected, from).await.unwrap();
+            };
+            let dialer = Dialer::default();
+            let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(exchange_udp(&dialer, &cfg, addr, &query), reply_to_query)
+            })
+            .await
+            .unwrap();
+            let response = response.unwrap();
+            assert_eq!(response, expected);
+            assert_eq!(response.capacity(), response.len());
+        }
+    }
 
     // Keep a real HTTP/2 connection alive while deliberately withholding its
     // response. Unlike an explicit transport error, deadline cancellation must
