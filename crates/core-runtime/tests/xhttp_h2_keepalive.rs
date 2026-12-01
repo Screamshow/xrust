@@ -519,6 +519,106 @@ async fn hot_reload_reopens_xhttp_when_the_hosts_file_changes() {
     .expect("XHTTP hosts-file reload timed out");
 }
 
+#[tokio::test]
+async fn hot_reload_revalidates_dns_tls_before_opening_a_new_xhttp_stream() {
+    struct CaFile(std::path::PathBuf);
+    impl Drop for CaFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        use core_runtime::dns::codec::{parse_query, synth_address};
+
+        let echo = spawn_echo().await;
+        let mut stand = stand("stream-one", keepalive_xmux()).await;
+        let dns_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dns_port = dns_listener.local_addr().unwrap().port();
+        let cert = std::fs::read(cert_file("urltest-valid.crt")).unwrap();
+        let key = std::fs::read(cert_file("localhost.key")).unwrap();
+        let certs = rustls_pemfile::certs(&mut cert.as_slice())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = rustls_pemfile::private_key(&mut key.as_slice())
+            .unwrap()
+            .unwrap();
+        let config = core_tls::rustls::ServerConfig::builder_with_provider(Arc::new(
+            core_crypto::provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let dns_connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&dns_connections);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = dns_listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let length = tls.read_u16().await.unwrap();
+                    let mut wire = vec![0; usize::from(length)];
+                    tls.read_exact(&mut wire).await.unwrap();
+                    let (query, _) = parse_query(&wire).unwrap();
+                    let answer = synth_address(&query, "127.0.0.1".parse().unwrap(), 60).unwrap();
+                    tls.write_u16(answer.len().try_into().unwrap())
+                        .await
+                        .unwrap();
+                    tls.write_all(&answer).await.unwrap();
+                });
+            }
+        });
+
+        let ca = CaFile(std::env::temp_dir().join(format!(
+            "xrust-reload-dns-ca-{}-{dns_port}.pem",
+            std::process::id()
+        )));
+        std::fs::copy(cert_file("urltest-ca.crt"), &ca.0).unwrap();
+        stand.client_config["outbounds"][0]["server"] = json!("proxy.test");
+        stand.client_config["dns"] = json!({
+            "servers": [{
+                "type": "tls", "tag": "dot", "server": "127.0.0.1", "server_port": dns_port,
+                "tls": {"server_name": "localhost", "certificate_path": &ca.0},
+            }],
+            "strategy": "ipv4_only", "final": "dot", "disable_cache": true,
+        });
+        stand
+            .client
+            .reload_in_place(&stand.client_config)
+            .await
+            .unwrap();
+        let mut original = socks_connect(stand.socks, echo).await.unwrap();
+        echo_on(&mut original, b"before CA rotation").await.unwrap();
+        assert_eq!(stand.relay.accepted(), 1);
+        let before = dns_connections.load(Ordering::SeqCst);
+        assert!(before > 0);
+
+        std::fs::copy(cert_file("localhost.crt"), &ca.0).unwrap();
+        stand
+            .client
+            .reload_in_place(&stand.client_config)
+            .await
+            .unwrap();
+        assert!(
+            echo_once(stand.socks, echo, Duration::from_secs(4))
+                .await
+                .is_err(),
+            "opening a new stream must validate the DNS server against the new CA"
+        );
+        assert!(dns_connections.load(Ordering::SeqCst) > before);
+        assert_eq!(stand.relay.accepted(), 1);
+        echo_on(&mut original, b"after CA rotation").await.unwrap();
+    })
+    .await
+    .expect("XHTTP DNS CA reload timed out");
+}
+
 /// Sessions after the link went silent: the first one is expected to wait
 /// out at most one detection window, the rest must be prompt.
 async fn recovers_after_silent_loss(mode: &str) {

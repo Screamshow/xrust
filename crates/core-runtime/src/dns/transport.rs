@@ -2220,6 +2220,78 @@ mod tests {
     }
 
     #[test]
+    fn fakeip_reload_preserves_updates_during_handoff() {
+        use crate::cache_file::{CacheFile, CacheFileOptions};
+        use crate::dns::DnsService;
+
+        let root = serde_json::json!({
+            "dns": {"servers": [{
+                "type": "fakeip", "tag": "fakeip",
+                "inet4_range": "198.18.0.0/15", "inet6_range": "fd00::/64"
+            }]}
+        });
+        let path =
+            std::env::temp_dir().join(format!("xrust-fakeip-handoff-{}.db", std::process::id()));
+        let cache = Arc::new(Mutex::new(
+            CacheFile::open(CacheFileOptions {
+                enabled: true,
+                store_fakeip: true,
+                path: path.to_string_lossy().into_owned(),
+                flush_interval: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap(),
+        ));
+        let old = DnsService::build(&root).unwrap().unwrap();
+        let old_store = old.server("fakeip").unwrap().store.clone().unwrap();
+        {
+            let mut state = old_store.state.lock().unwrap();
+            state.domain_to_v4.resize(2.try_into().unwrap());
+            state.domain_to_v6.resize(2.try_into().unwrap());
+        }
+        old.attach_cache(Some(cache.clone()));
+        let active = [false, true].map(|v6| {
+            let address = old_store.create("a-active.test", v6).unwrap();
+            old_store.create("b-idle.test", v6).unwrap();
+            address
+        });
+
+        let reloaded = DnsService::build_with_rule_sets(&root, None, Some(&old))
+            .unwrap()
+            .unwrap();
+        reloaded.migrate_from(&old);
+        // Requests can still use the old DNS service while the new router
+        // is being applied and before cache attachment and DNS publication.
+        let new_addresses = active.map(|ip| {
+            assert!(old_store.touch(ip, "a-active.test"));
+            old_store.create("c-new.test", ip.is_ipv6()).unwrap()
+        });
+        reloaded.attach_cache(Some(cache.clone()));
+        let new_store = reloaded.server("fakeip").unwrap().store.clone().unwrap();
+        for (ip, newer) in active.into_iter().zip(new_addresses) {
+            assert_eq!(new_store.lookup_address("b-idle.test", ip.is_ipv6()), None);
+            assert_eq!(
+                new_store.lookup_domain(ip).as_deref(),
+                Some("a-active.test")
+            );
+            assert_eq!(
+                new_store.lookup_domain(newer).as_deref(),
+                Some("c-new.test")
+            );
+            assert_eq!(
+                cache.lock().unwrap().get("fakeip_address", &ip_bytes(ip)),
+                Some(b"a-active.test".to_vec())
+            );
+        }
+
+        // A request already holding the previous store can also complete
+        // after publication, so it must update the current LRU.
+        let late = old_store.create("d-late.test", false).unwrap();
+        assert!(new_store.touch(late, "d-late.test"));
+    }
+
+    #[test]
     fn an_mdns_server_needs_no_address_and_takes_an_interface_list() {
         let cfg = ServerConfig::build(
             &serde_json::json!({"type": "mdns", "tag": "m", "interface": "eth0"}),

@@ -15,8 +15,8 @@ use crate::route::rule_set::RuleSetRegistry;
 /// Identity used only to compare policies within one running process. Hot
 /// reload keeps the old registry alive while building the next one and shares
 /// unchanged inline/local sets. A changed file or a reloaded remote gives a
-/// new Arc even when the DNS rule still names the same tag. Hosts files and
-/// direct DNS detours may also change behind an unchanged DNS section.
+/// new Arc even when the DNS rule still names the same tag. Hosts files,
+/// CA files, and direct DNS detours may change behind an unchanged DNS section.
 pub(crate) fn configuration_identity(root: &Value, registry: &RuleSetRegistry) -> Option<[u8; 32]> {
     fn collect(rules: &[Value], registry: &RuleSetRegistry, sets: &mut Vec<usize>) -> Option<()> {
         for rule in rules {
@@ -86,6 +86,21 @@ pub(crate) fn configuration_identity(root: &Value, registry: &RuleSetRegistry) -
             for path in super::transport::hosts_paths(server.get("path")).ok()? {
                 files.push(file_digest(&path)?);
             }
+        }
+        // The DNS service opens its CA file independently of this check.
+        // A separate read could fingerprint a different version of the file
+        // from the trust roots actually loaded by the service.
+        if matches!(kind, Some("tls" | "https" | "quic" | "h3"))
+            && let Some(tls) = server.get("tls").and_then(Value::as_object)
+            && tls
+                .get("enabled")
+                .is_none_or(|value| value.as_bool() == Some(true))
+            && tls
+                .get("certificate_path")
+                .and_then(Value::as_str)
+                .is_some()
+        {
+            return None;
         }
         system_lookup |= matches!(kind, Some("local" | "dhcp" | "resolved"))
             || (matches!(kind, Some("udp" | "tcp" | "tls" | "https" | "quic" | "h3"))
@@ -709,6 +724,30 @@ fn string_list(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reload_identity_rejects_file_backed_dns_tls_roots() {
+        let registry = RuleSetRegistry::default();
+        for kind in ["tls", "https", "quic", "h3"] {
+            let mut root = json!({
+                "dns": {"servers": [{
+                    "type": kind, "tag": "dns", "server": "192.0.2.1",
+                    "tls": {"certificate_path": "ca.pem"},
+                }]}
+            });
+            let identity = |root: &Value| configuration_identity(root, &registry);
+            assert_eq!(identity(&root), None, "{kind}: implicitly enabled TLS");
+
+            root["dns"]["servers"][0]["tls"]["enabled"] = json!(true);
+            assert_eq!(identity(&root), None, "{kind}: explicitly enabled TLS");
+
+            root["dns"]["servers"][0]["tls"]["enabled"] = json!(false);
+            assert!(identity(&root).is_some(), "{kind}: disabled TLS");
+
+            root["dns"]["servers"][0]["tls"] = json!({"certificate": "inline roots"});
+            assert!(identity(&root).is_some(), "{kind}: inline roots");
+        }
+    }
+
     #[test]
     fn reload_identity_tracks_the_dns_detour_by_tag() {
         let mut root = json!({
