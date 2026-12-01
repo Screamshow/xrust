@@ -280,12 +280,18 @@ impl Drop for H1IdleSockets {
 }
 
 async fn reap_h1_idle_sockets(client: Weak<H1Client>) {
+    let task_id = tokio::task::id();
     loop {
         let next = {
             let Some(client) = client.upgrade() else {
                 return;
             };
             let mut idle = client.idle.lock().expect("xhttp H1 sockets");
+            // An abort cannot interrupt a task already waiting on this lock.
+            // Only the installed reaper may update its handle or the queue.
+            if idle.reaper.as_ref().is_none_or(|task| task.id() != task_id) {
+                return;
+            }
             idle.expire(Instant::now());
             let Some((expiry, _)) = idle.sockets.front() else {
                 idle.sockets = VecDeque::new();
