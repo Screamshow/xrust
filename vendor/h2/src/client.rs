@@ -342,6 +342,8 @@ pub struct Builder {
 
     /// xrust: see `recycle_received_data`
     recycle_received_data: bool,
+    /// xrust: see `trim_quiet_open_streams`
+    trim_quiet_open_streams: bool,
 
     /// xrust: see `pseudo_header_order`
     pseudo_order: crate::frame::PseudoOrder,
@@ -681,6 +683,7 @@ impl Builder {
             go_client_writes: false,
             recv_min_refresh: None,
             recycle_received_data: false,
+            trim_quiet_open_streams: false,
             pseudo_order: crate::frame::PseudoOrder::default(),
             stream_id: 1.into(),
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
@@ -1152,6 +1155,13 @@ impl Builder {
         self
     }
 
+    /// Release grown, drained codec buffers after a pause in DATA or headers,
+    /// even while a long-lived stream remains open.
+    pub fn trim_quiet_open_streams(&mut self, enabled: bool) -> &mut Self {
+        self.trim_quiet_open_streams = enabled;
+        self
+    }
+
     /// xrust: send a WINDOW_UPDATE as soon as `bytes` of received data are
     /// released (or the peer's window drops below that), for the connection
     /// and every stream, like Go's x/net http2 (`inflowMinRefresh`, 4 KiB),
@@ -1397,6 +1407,7 @@ where
         // Create the codec
         let mut codec = Codec::new(io);
         codec.set_recycle_data(builder.recycle_received_data);
+        codec.set_trim_quiet_open_streams(builder.trim_quiet_open_streams);
         if builder.go_client_writes {
             // the preface goes out in one write with SETTINGS, below
             codec.buffer_raw(PREFACE);

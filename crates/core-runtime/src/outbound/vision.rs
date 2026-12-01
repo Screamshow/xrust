@@ -70,6 +70,7 @@ const BLIND_SPLIT: usize = MAX_FRAME / 2;
 /// How much is asked of the inner stream per read. It lands straight in the
 /// framing buffer, so there is nothing to copy it out of.
 const READ_CHUNK: usize = 32 * 1024;
+static READ_POOL: crate::bufpool::Pool = crate::bufpool::Pool::new();
 
 /// TLS 1.3 application data, `TlsApplicationDataStart` in the reference. Its
 /// arrival is what takes the padding phase out.
@@ -266,7 +267,7 @@ pub struct VisionStream {
     remaining_padding: i64,
     current_command: u8,
     /// bytes read from `inner` but not framed yet
-    raw: BytesMut,
+    raw: Vec<u8>,
     /// framed payload waiting for the caller
     payload: BytesMut,
     eof: bool,
@@ -291,7 +292,7 @@ impl VisionStream {
             remaining_content: -1,
             remaining_padding: -1,
             current_command: 0,
-            raw: BytesMut::new(),
+            raw: Vec::new(),
             payload: BytesMut::new(),
             eof: false,
             direct_read: false,
@@ -489,10 +490,20 @@ impl VisionStream {
                 index += end;
             }
         }
-        // split_to moves the consumption point instead of memmoving the
-        // remainder to the front of the buffer on every unpad
-        if index > 0 {
-            let _ = self.raw.split_to(index);
+        if index == self.raw.len() {
+            self.raw.clear();
+        } else if index > 0 {
+            // Only a partial five-byte header can follow consumed data.
+            self.raw.drain(..index);
+        }
+    }
+
+    fn park_empty_read_buffer(&mut self) {
+        if self.raw.is_empty() {
+            let raw = std::mem::take(&mut self.raw);
+            if raw.capacity() <= READ_CHUNK {
+                READ_POOL.give(raw);
+            }
         }
     }
 }
@@ -529,7 +540,7 @@ impl AsyncRead for VisionStream {
                     && this.remaining_content == 0
                     && this.remaining_padding == 0
                 {
-                    this.raw = BytesMut::new();
+                    this.park_empty_read_buffer();
                     this.payload = BytesMut::new();
                 }
                 return std::task::Poll::Ready(Ok(()));
@@ -542,6 +553,7 @@ impl AsyncRead for VisionStream {
                         "incomplete Vision frame",
                     )));
                 }
+                this.park_empty_read_buffer();
                 return std::task::Poll::Ready(Ok(()));
             }
             if this.current_command != PADDING_CONTINUE
@@ -551,7 +563,7 @@ impl AsyncRead for VisionStream {
             {
                 // Framing ended and its last payload was delivered. Subsequent
                 // bytes belong to the inner stream; retain neither staging buffer.
-                this.raw = BytesMut::new();
+                this.park_empty_read_buffer();
                 this.payload = BytesMut::new();
                 let start = out.filled().len();
                 let result = std::pin::Pin::new(&mut this.inner).poll_read(cx, out);
@@ -559,6 +571,9 @@ impl AsyncRead for VisionStream {
                     this.server_hello.feed(&out.filled()[start..]);
                 }
                 return result;
+            }
+            if this.raw.is_empty() && this.raw.capacity() == 0 {
+                this.raw = READ_POOL.take();
             }
             if this.raw.capacity() - this.raw.len() < READ_CHUNK {
                 this.raw.reserve(READ_CHUNK);
@@ -575,7 +590,9 @@ impl AsyncRead for VisionStream {
                         return std::task::Poll::Ready(Err(error));
                     }
                     std::task::Poll::Pending => {
-                        // a partial frame stays in `raw` for the next poll
+                        // Keep partial framing bytes with their stream. Share an
+                        // empty read buffer across streams waiting for the peer.
+                        this.park_empty_read_buffer();
                         return std::task::Poll::Pending;
                     }
                 }
@@ -885,7 +902,7 @@ mod tests {
 
         // the peer sees every payload byte and no framing past the phase
         let (mut sink, _) = pair();
-        sink.raw = wire;
+        sink.raw = wire.into();
         sink.unpad();
         assert_eq!(sink.payload.len(), writes * 32);
         assert!(sink.raw.is_empty(), "the framing is fully consumed");
@@ -900,7 +917,7 @@ mod tests {
             wire.extend_from_slice(&wire_frame(false, command, b"last", 2));
             wire.extend_from_slice(b"raw tail");
             let (mut sink, _) = pair();
-            sink.raw = wire;
+            sink.raw = wire.into();
             sink.unpad();
             assert_eq!(
                 &sink.payload[..],
@@ -1062,10 +1079,51 @@ mod tests {
         bytes.extend_from_slice(&wire_frame(false, PADDING_CONTINUE, b"second", 5));
 
         let (mut sink, _) = pair();
-        sink.raw = bytes;
+        sink.raw = bytes.into();
         sink.unpad();
         assert_eq!(&sink.payload[..], &b"firstsecond"[..]);
         assert!(sink.raw.is_empty(), "the framing is fully consumed");
+    }
+
+    #[tokio::test]
+    async fn waiting_for_vision_data_releases_empty_buffer_but_keeps_partial_header() {
+        use std::{future::poll_fn, pin::Pin, task::Poll};
+
+        let (mut stream, mut peer) = pair();
+        let mut bytes = [0; 7];
+        let probe_pending = |stream: &mut VisionStream, bytes: &mut [u8]| {
+            let mut out = ReadBuf::new(bytes);
+            assert!(
+                Pin::new(stream)
+                    .poll_read(
+                        &mut std::task::Context::from_waker(std::task::Waker::noop()),
+                        &mut out
+                    )
+                    .is_pending()
+            );
+            assert!(out.filled().is_empty());
+        };
+        probe_pending(&mut stream, &mut bytes);
+        assert_eq!(stream.raw.capacity(), 0);
+
+        let wire = wire_frame(true, PADDING_CONTINUE, b"payload", 0);
+        peer.write_all(&wire[..8]).await.unwrap();
+        probe_pending(&mut stream, &mut bytes);
+        assert_eq!(&stream.raw[..], &wire[..8]);
+
+        peer.write_all(&wire[8..]).await.unwrap();
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"payload");
+        poll_fn(|cx| {
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_read(cx, &mut ReadBuf::new(&mut bytes))
+                    .is_pending()
+            );
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(stream.raw.capacity(), 0);
     }
 
     #[tokio::test]
@@ -1093,7 +1151,7 @@ mod tests {
     fn uuid_is_stripped_from_the_first_inbound_frame() {
         let framed = wire_frame(true, PADDING_CONTINUE, b"payload", 1);
         let (mut sink, _) = pair();
-        sink.raw = framed;
+        sink.raw = framed.into();
         sink.unpad();
         assert_eq!(&sink.payload[..], &b"payload"[..]);
     }

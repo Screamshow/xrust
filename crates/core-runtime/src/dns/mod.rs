@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use hickory_proto::rr::{RData, RecordType};
 use serde_json::Value;
 
+pub(crate) use rules::configuration_identity;
 pub use rules::{Action, QueryMeta, RejectMethod, Rule, WalkOptions};
 pub use transport::{FakeIpStore, Kind, ServerConfig};
 
@@ -74,7 +75,7 @@ type Flight = tokio::sync::OnceCell<Result<Arc<[u8]>, (std::io::ErrorKind, Strin
 pub struct DnsService {
     // Resolver tags are not identities: a reload can change the server behind
     // the same tag. Keep answer/bootstrap caches only for unchanged DNS policy.
-    cache_identity: [u8; 32],
+    cache_identity: Option<[u8; 32]>,
     servers: HashMap<String, Arc<ServerConfig>>,
     rules: Vec<Rule>,
     final_tag: String,
@@ -128,12 +129,13 @@ impl DnsService {
 
     /// Build from the root document; `Ok(None)` when there is no `dns` section.
     pub fn build(root: &Value) -> anyhow::Result<Option<Arc<Self>>> {
-        Self::build_with_rule_sets(root, None)
+        Self::build_with_rule_sets(root, None, None)
     }
 
     pub(crate) fn build_with_rule_sets(
         root: &Value,
         shared: Option<&crate::route::rule_set::RuleSetRegistry>,
+        previous: Option<&Self>,
     ) -> anyhow::Result<Option<Arc<Self>>> {
         let Some(dns) = root.get("dns") else {
             return Ok(None);
@@ -152,12 +154,25 @@ impl DnsService {
             .iter()
             .enumerate()
         {
-            let cfg = ServerConfig::build(obj, &format!("dns.servers[{i}"))?;
+            let mut cfg = ServerConfig::build(obj, &format!("dns.servers[{i}"))?;
             if cfg.tag.is_empty() {
                 anyhow::bail!("dns.servers[{i}]: missing tag");
             }
             if servers.contains_key(&cfg.tag) {
                 anyhow::bail!("dns.servers[{i}]: duplicate tag {:?}", cfg.tag);
+            }
+            // Both generations may serve requests across the router's async
+            // handoff. Keep one live set of mappings, cursors and LRU state
+            // for a pool with the same tag and address ranges.
+            if let Some(old_store) = previous
+                .and_then(|dns| dns.servers.get(&cfg.tag))
+                .and_then(|server| server.store.as_ref())
+                && cfg
+                    .store
+                    .as_ref()
+                    .is_some_and(|store| store.prefixes() == old_store.prefixes())
+            {
+                cfg.store = Some(Arc::clone(old_store));
             }
             order.push(cfg.tag.clone());
             servers.insert(cfg.tag.clone(), Arc::new(cfg));
@@ -268,7 +283,7 @@ impl DnsService {
         let client_subnet = parse_client_subnet(map.get("client_subnet"))?;
 
         Ok(Some(Arc::new(Self {
-            cache_identity: crate::json_digest(dns).into(),
+            cache_identity: configuration_identity(root, rule_sets),
             servers,
             rules,
             final_tag,
@@ -291,12 +306,14 @@ impl DnsService {
     /// Migrate active cache, server addresses, reverse mappings, and fakeip pools from an earlier DNS service.
     pub fn migrate_from(&self, old: &DnsService) {
         let now = Instant::now();
-        if self.cache_identity == old.cache_identity
+        let same_policy =
+            self.cache_identity.is_some() && self.cache_identity == old.cache_identity;
+        if same_policy
             && let (Ok(old_cache), Ok(mut new_cache)) = (old.cache.read(), self.cache.write())
         {
             old_cache.copy_valid_into(&mut new_cache, now);
         }
-        if self.cache_identity == old.cache_identity
+        if same_policy
             && let (Ok(old_addrs), Ok(mut new_addrs)) =
                 (old.server_addrs.lock(), self.server_addrs.lock())
         {
@@ -318,6 +335,7 @@ impl DnsService {
         for (tag, new_server) in &self.servers {
             if let Some(old_server) = old.servers.get(tag)
                 && let (Some(new_store), Some(old_store)) = (&new_server.store, &old_server.store)
+                && !Arc::ptr_eq(new_store, old_store)
             {
                 new_store.migrate_from(old_store);
             }

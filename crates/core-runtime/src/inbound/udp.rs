@@ -55,13 +55,18 @@ pub(crate) async fn recv_with<R>(
     sock: &UdpSocket,
     mut take: impl FnMut(&[u8]) -> R,
 ) -> io::Result<R> {
+    recv_in_scratch(sock, |buf| sock.try_recv(buf).map(|n| take(&buf[..n]))).await
+}
+
+/// Poll the socket using the worker's receive buffer. The callback runs
+/// synchronously and returns an owned result before the next await.
+pub(crate) async fn recv_in_scratch<R>(
+    sock: &UdpSocket,
+    mut receive: impl FnMut(&mut [u8]) -> io::Result<R>,
+) -> io::Result<R> {
     loop {
         sock.readable().await?;
-        let got = RECV_SCRATCH.with(|scratch| {
-            let mut scratch = scratch.borrow_mut();
-            let buf = scratch.as_mut_slice();
-            sock.try_recv(buf).map(|n| take(&buf[..n]))
-        });
+        let got = RECV_SCRATCH.with(|scratch| receive(&mut scratch.borrow_mut()));
         match got {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
             other => return other,

@@ -129,11 +129,24 @@ impl Hosts {
 }
 
 /// The platform's hosts file.
-fn default_hosts_path() -> String {
+pub(super) fn default_hosts_path() -> String {
     if cfg!(windows) {
         "C:\\Windows\\System32\\drivers\\etc\\hosts".to_string()
     } else {
         "/etc/hosts".to_string()
+    }
+}
+
+pub(super) fn hosts_paths(path: Option<&Value>) -> anyhow::Result<Vec<String>> {
+    match path {
+        Some(Value::String(path)) => Ok(vec![path.clone()]),
+        Some(Value::Array(paths)) => Ok(paths
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()),
+        None => Ok(vec![default_hosts_path()]),
+        Some(_) => anyhow::bail!("must be a string or a list"),
     }
 }
 
@@ -319,8 +332,9 @@ impl FakeIpStore {
     pub fn attach_cache(&self, cache: Option<crate::cache_file::SharedCacheFile>) {
         let cache = cache.filter(|cache| cache.lock().expect("cache").options().store_fakeip);
         if let Some(cache) = &cache {
-            let mut cache = cache.lock().expect("cache");
+            // Match persist's lock order.
             let mut state = self.state.lock().expect("fakeip state");
+            let mut cache = cache.lock().expect("cache");
             let mut changes = Vec::new();
 
             for (bucket, v6) in [("fakeip_domain4", false), ("fakeip_domain6", true)] {
@@ -353,6 +367,21 @@ impl FakeIpStore {
                         ));
                     }
 
+                    match ip {
+                        IpAddr::V4(ip) if !v6 => {
+                            state.cur4 = Some(state.cur4.map_or(ip, |cur| cur.max(ip)))
+                        }
+                        IpAddr::V6(ip) if v6 => {
+                            state.cur6 = Some(state.cur6.map_or(ip, |cur| cur.max(ip)))
+                        }
+                        _ => {}
+                    }
+                    // A warm reload already migrated these pairs in LRU order.
+                    // Replaying them in cache-key order would mark old entries
+                    // as recently used and evict active mappings.
+                    if state.addr_to_domain.get(&ip) == Some(&domain) {
+                        continue;
+                    }
                     let (evicted, superseded) = Self::remember(&mut state, ip, &domain);
                     if let Some((ev_d, ev_ip)) = evicted {
                         let ev_bucket = if ev_ip.is_ipv4() {
@@ -365,15 +394,6 @@ impl FakeIpStore {
                     }
                     if let Some(prev) = superseded {
                         changes.push((bucket, prev.into_bytes(), None));
-                    }
-                    match ip {
-                        IpAddr::V4(ip) if !v6 => {
-                            state.cur4 = Some(state.cur4.map_or(ip, |cur| cur.max(ip)))
-                        }
-                        IpAddr::V6(ip) if v6 => {
-                            state.cur6 = Some(state.cur6.map_or(ip, |cur| cur.max(ip)))
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -840,17 +860,11 @@ impl ServerConfig {
             && map.get("accept_search_domain").and_then(Value::as_bool) == Some(true);
         let hosts = match kind {
             Kind::Hosts => {
-                let mut sources = Hosts::default();
-                match map.get("path") {
-                    Some(Value::String(path)) => sources.paths.push(path.clone()),
-                    Some(Value::Array(list)) => {
-                        sources
-                            .paths
-                            .extend(list.iter().filter_map(Value::as_str).map(str::to_string));
-                    }
-                    None => sources.paths.push(default_hosts_path()),
-                    Some(_) => anyhow::bail!("{at}.path: must be a string or a list"),
-                }
+                let mut sources = Hosts {
+                    paths: hosts_paths(map.get("path"))
+                        .map_err(|error| anyhow::anyhow!("{at}.path: {error}"))?,
+                    predefined: Vec::new(),
+                };
                 if let Some(Value::Object(entries)) = map.get("predefined") {
                     for (name, value) in entries {
                         let addrs = match value {
@@ -1361,36 +1375,33 @@ async fn exchange_udp(
     };
     send_query().await?;
 
-    let mut buf = vec![0u8; 65535];
     let retransmit_interval = Duration::from_millis(1500);
     const MAX_UDP_RETRIES: usize = 2; // 1 initial + 2 retries = 3 attempts total (~4.5s)
     let mut retries = 0;
     // a dropped datagram must not push the next retransmit back
     let mut retransmit_at = tokio::time::Instant::now() + retransmit_interval;
     loop {
-        let recv_fut = async {
-            match socket.recv(&mut buf).await {
-                Ok(n) => Ok(n),
+        let recv_fut = crate::inbound::udp::recv_in_scratch(&socket, |buf| {
+            let n = match socket.try_recv(buf) {
                 Err(e) if e.raw_os_error() == Some(107) || e.raw_os_error() == Some(10057) => {
-                    let (n, _from) = socket.recv_from(&mut buf).await?;
-                    Ok(n)
+                    socket.try_recv_from(buf).map(|(n, _)| n)
                 }
-                Err(e) => Err(e),
-            }
-        };
+                result => result,
+            }?;
+            let response = &buf[..n];
+            // Validate before allocating. The scratch is shared per worker, so
+            // concurrent exchanges only keep their accepted response bytes.
+            Ok(response_matches(query, response, true).then(|| response.to_vec()))
+        });
         match tokio::time::timeout_at(retransmit_at, recv_fut).await {
-            Ok(Ok(n)) => {
+            Ok(Ok(Some(response))) => return Ok(response),
+            Ok(Ok(None)) => {
                 // anyone who knows the port can send here: keep waiting for
                 // the reply to this ID and question
-                if !response_matches(query, &buf[..n], true) {
-                    crate::logging::debug(format_args!(
-                        "dns: dropped a udp datagram that does not answer the query to {:?}",
-                        cfg.tag
-                    ));
-                    continue;
-                }
-                buf.truncate(n);
-                return Ok(buf);
+                crate::logging::debug(format_args!(
+                    "dns: dropped a udp datagram that does not answer the query to {:?}",
+                    cfg.tag
+                ));
             }
             Ok(Err(e)) => return Err(e),
             Err(_) => {
@@ -1929,6 +1940,43 @@ pub fn is_ip_literal(host: &str) -> Option<IpAddr> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn udp_reply_does_not_retain_receive_scratch() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let cfg = ServerConfig::build(
+            &serde_json::json!({"type": "udp", "server": "127.0.0.1"}),
+            "dns.servers[0]",
+        )
+        .unwrap();
+        let query =
+            crate::dns::codec::build_query(1, "scratch.test", hickory_proto::rr::RecordType::A)
+                .unwrap();
+        let mut reply = query.clone();
+        reply[2] |= 0x80;
+        // Verify transport-level framing for a large opaque UDP payload.
+        let mut large_reply = reply.clone();
+        large_reply.resize(60 * 1024, 0xa5);
+
+        for expected in [reply, large_reply] {
+            let reply_to_query = async {
+                let mut wire = [0; 512];
+                let (n, from) = upstream.recv_from(&mut wire).await.unwrap();
+                assert_eq!(&wire[..n], query.as_slice());
+                upstream.send_to(&expected, from).await.unwrap();
+            };
+            let dialer = Dialer::default();
+            let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(exchange_udp(&dialer, &cfg, addr, &query), reply_to_query)
+            })
+            .await
+            .unwrap();
+            let response = response.unwrap();
+            assert_eq!(response, expected);
+            assert_eq!(response.capacity(), response.len());
+        }
+    }
+
     // Keep a real HTTP/2 connection alive while deliberately withholding its
     // response. Unlike an explicit transport error, deadline cancellation must
     // evict the pool through Drop.
@@ -2121,6 +2169,126 @@ mod tests {
             wrapped.create(&format!("wrap-{i}.example"), false).unwrap();
         }
         assert!(!wrapped.touch(first, "old.example"));
+    }
+
+    #[test]
+    fn fakeip_preserves_recency_when_persistent_cache_is_reattached() {
+        use crate::cache_file::{CacheFile, CacheFileOptions};
+
+        let make_store = || {
+            let store = FakeIpStore::new(
+                Some(IpPrefix::parse("198.18.0.0/15").unwrap()),
+                Some(IpPrefix::parse("fd00::/64").unwrap()),
+            );
+            {
+                let mut state = store.state.lock().unwrap();
+                state.domain_to_v4.resize(2.try_into().unwrap());
+                state.domain_to_v6.resize(2.try_into().unwrap());
+            }
+            store
+        };
+        let file = format!("xrust-fakeip-recency-{}.db", std::process::id());
+        let path = std::env::temp_dir().join(file);
+        let cache = Arc::new(Mutex::new(
+            CacheFile::open(CacheFileOptions {
+                enabled: true,
+                store_fakeip: true,
+                path: path.to_string_lossy().into_owned(),
+                flush_interval: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap(),
+        ));
+        let old = make_store();
+        old.attach_cache(Some(cache.clone()));
+        let active = [false, true].map(|v6| {
+            let ip = old.create("a-active.test", v6).unwrap();
+            old.create("z-idle.test", v6).unwrap();
+            assert!(old.touch(ip, "a-active.test"));
+            ip
+        });
+
+        let reloaded = make_store();
+        reloaded.migrate_from(&old);
+        reloaded.attach_cache(Some(cache));
+        for ip in active {
+            reloaded.create("new.test", ip.is_ipv6()).unwrap();
+            assert_eq!(reloaded.lookup_domain(ip).as_deref(), Some("a-active.test"));
+            assert_eq!(reloaded.lookup_address("z-idle.test", ip.is_ipv6()), None);
+        }
+    }
+
+    #[test]
+    fn fakeip_reload_preserves_updates_during_handoff() {
+        use crate::cache_file::{CacheFile, CacheFileOptions};
+        use crate::dns::DnsService;
+
+        let root = serde_json::json!({
+            "dns": {"servers": [{
+                "type": "fakeip", "tag": "fakeip",
+                "inet4_range": "198.18.0.0/15", "inet6_range": "fd00::/64"
+            }]}
+        });
+        let path =
+            std::env::temp_dir().join(format!("xrust-fakeip-handoff-{}.db", std::process::id()));
+        let cache = Arc::new(Mutex::new(
+            CacheFile::open(CacheFileOptions {
+                enabled: true,
+                store_fakeip: true,
+                path: path.to_string_lossy().into_owned(),
+                flush_interval: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap(),
+        ));
+        let old = DnsService::build(&root).unwrap().unwrap();
+        let old_store = old.server("fakeip").unwrap().store.clone().unwrap();
+        {
+            let mut state = old_store.state.lock().unwrap();
+            state.domain_to_v4.resize(2.try_into().unwrap());
+            state.domain_to_v6.resize(2.try_into().unwrap());
+        }
+        old.attach_cache(Some(cache.clone()));
+        let active = [false, true].map(|v6| {
+            let address = old_store.create("a-active.test", v6).unwrap();
+            old_store.create("b-idle.test", v6).unwrap();
+            address
+        });
+
+        let reloaded = DnsService::build_with_rule_sets(&root, None, Some(&old))
+            .unwrap()
+            .unwrap();
+        reloaded.migrate_from(&old);
+        // Requests can still use the old DNS service while the new router
+        // is being applied and before cache attachment and DNS publication.
+        let new_addresses = active.map(|ip| {
+            assert!(old_store.touch(ip, "a-active.test"));
+            old_store.create("c-new.test", ip.is_ipv6()).unwrap()
+        });
+        reloaded.attach_cache(Some(cache.clone()));
+        let new_store = reloaded.server("fakeip").unwrap().store.clone().unwrap();
+        for (ip, newer) in active.into_iter().zip(new_addresses) {
+            assert_eq!(new_store.lookup_address("b-idle.test", ip.is_ipv6()), None);
+            assert_eq!(
+                new_store.lookup_domain(ip).as_deref(),
+                Some("a-active.test")
+            );
+            assert_eq!(
+                new_store.lookup_domain(newer).as_deref(),
+                Some("c-new.test")
+            );
+            assert_eq!(
+                cache.lock().unwrap().get("fakeip_address", &ip_bytes(ip)),
+                Some(b"a-active.test".to_vec())
+            );
+        }
+
+        // A request already holding the previous store can also complete
+        // after publication, so it must update the current LRU.
+        let late = old_store.create("d-late.test", false).unwrap();
+        assert!(new_store.touch(late, "d-late.test"));
     }
 
     #[test]

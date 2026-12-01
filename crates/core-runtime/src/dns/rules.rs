@@ -2,6 +2,7 @@
 //! real configs, evaluated sequentially like sing-box.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use hickory_proto::rr::RecordType;
@@ -9,6 +10,165 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::codec::QueryInfo;
+use crate::route::rule_set::RuleSetRegistry;
+
+/// Identity used only to compare policies within one running process. Hot
+/// reload keeps the old registry alive while building the next one and shares
+/// unchanged inline/local sets. A changed file or a reloaded remote gives a
+/// new Arc even when the DNS rule still names the same tag. Hosts files,
+/// CA files, and direct DNS detours may change behind an unchanged DNS section.
+pub(crate) fn configuration_identity(root: &Value, registry: &RuleSetRegistry) -> Option<[u8; 32]> {
+    fn collect(rules: &[Value], registry: &RuleSetRegistry, sets: &mut Vec<usize>) -> Option<()> {
+        for rule in rules {
+            let map = rule.as_object()?;
+            // Hostnames and MAC addresses depend on the live neighbor table.
+            if !string_list(map, "source_hostname", "dns.rules")
+                .ok()?
+                .is_empty()
+                || !string_list(map, "source_mac_address", "dns.rules")
+                    .ok()?
+                    .is_empty()
+            {
+                return None;
+            }
+            for tag in string_list(map, "rule_set", "dns.rules").ok()? {
+                sets.push(Arc::as_ptr(registry.get(&tag)?).addr());
+            }
+            if rule.get("type").and_then(Value::as_str) == Some("logical")
+                && let Some(nested) = rule.get("rules").and_then(Value::as_array)
+            {
+                collect(nested, registry, sets)?;
+            }
+        }
+        Some(())
+    }
+
+    fn file_digest(path: &str) -> Option<[u8; 32]> {
+        if !std::fs::metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(std::fs::File::open(path).ok()?).ok()?;
+        Some(*hash.finalize().as_bytes())
+    }
+
+    let dns = root.get("dns");
+    let mut sets = Vec::new();
+    if let Some(rules) = dns
+        .and_then(|value| value.get("rules"))
+        .and_then(Value::as_array)
+    {
+        collect(rules, registry, &mut sets)?;
+    }
+    let mut files = Vec::new();
+    let mut detours = Vec::new();
+    let mut system_lookup = dns.is_none();
+    for server in dns
+        .and_then(|value| value.get("servers"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let kind = server.get("type").and_then(Value::as_str);
+        // MagicDNS reads the endpoint's live netmap. Its answers can change
+        // even when the endpoint tag and configuration stay the same.
+        if kind == Some("tailscale") {
+            return None;
+        }
+        if kind == Some("local")
+            && server
+                .get("neighbor_domain")
+                .is_some_and(|value| !value.is_null())
+        {
+            return None;
+        }
+        if kind == Some("hosts") {
+            for path in super::transport::hosts_paths(server.get("path")).ok()? {
+                files.push(file_digest(&path)?);
+            }
+        }
+        // The DNS service opens its CA file independently of this check.
+        // A separate read could fingerprint a different version of the file
+        // from the trust roots actually loaded by the service.
+        if matches!(kind, Some("tls" | "https" | "quic" | "h3"))
+            && let Some(tls) = server.get("tls").and_then(Value::as_object)
+            && tls
+                .get("enabled")
+                .is_none_or(|value| value.as_bool() == Some(true))
+            && tls
+                .get("certificate_path")
+                .and_then(Value::as_str)
+                .is_some()
+        {
+            return None;
+        }
+        system_lookup |= matches!(kind, Some("local" | "dhcp" | "resolved"))
+            || (matches!(kind, Some("udp" | "tcp" | "tls" | "https" | "quic" | "h3"))
+                && server
+                    .get("domain_resolver")
+                    .and_then(Value::as_str)
+                    .is_none()
+                && server
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| super::transport::is_ip_literal(name).is_none()));
+        if let Some(tag) = server
+            .get("detour")
+            .and_then(Value::as_str)
+            .filter(|tag| !tag.is_empty())
+        {
+            let outbound = root
+                .get("outbounds")?
+                .as_array()?
+                .iter()
+                .find(|outbound| outbound.get("tag").and_then(Value::as_str) == Some(tag))?;
+            // A direct detour has no selector state or nested proxy session.
+            if outbound.get("type").and_then(Value::as_str) != Some("direct")
+                || outbound
+                    .get("detour")
+                    .and_then(Value::as_str)
+                    .is_some_and(|tag| !tag.is_empty())
+            {
+                return None;
+            }
+            if root
+                .pointer("/route/auto_detect_interface")
+                .and_then(Value::as_bool)
+                == Some(true)
+                && root
+                    .pointer("/route/default_interface")
+                    .and_then(Value::as_str)
+                    .is_none()
+                && outbound
+                    .get("bind_interface")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            {
+                // The effective interface can change without a config edit.
+                return None;
+            }
+            detours.push(outbound);
+        }
+    }
+    if system_lookup {
+        files.push(file_digest(&super::transport::default_hosts_path())?);
+        #[cfg(target_os = "linux")]
+        files.push(file_digest("/etc/resolv.conf")?);
+    }
+    Some(
+        crate::json_digest(&(
+            dns,
+            root.pointer("/route/default_domain_resolver"),
+            sets,
+            files,
+            detours,
+            root.pointer("/route/default_mark"),
+            root.pointer("/route/default_interface"),
+            root.pointer("/route/auto_detect_interface"),
+        ))
+        .into(),
+    )
+}
 
 /// Per-query metadata visible to rule matchers.
 #[derive(Debug, Default, Clone)]
@@ -564,6 +724,67 @@ fn string_list(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reload_identity_rejects_file_backed_dns_tls_roots() {
+        let registry = RuleSetRegistry::default();
+        for kind in ["tls", "https", "quic", "h3"] {
+            let mut root = json!({
+                "dns": {"servers": [{
+                    "type": kind, "tag": "dns", "server": "192.0.2.1",
+                    "tls": {"certificate_path": "ca.pem"},
+                }]}
+            });
+            let identity = |root: &Value| configuration_identity(root, &registry);
+            assert_eq!(identity(&root), None, "{kind}: implicitly enabled TLS");
+
+            root["dns"]["servers"][0]["tls"]["enabled"] = json!(true);
+            assert_eq!(identity(&root), None, "{kind}: explicitly enabled TLS");
+
+            root["dns"]["servers"][0]["tls"]["enabled"] = json!(false);
+            assert!(identity(&root).is_some(), "{kind}: disabled TLS");
+
+            root["dns"]["servers"][0]["tls"] = json!({"certificate": "inline roots"});
+            assert!(identity(&root).is_some(), "{kind}: inline roots");
+        }
+    }
+
+    #[test]
+    fn reload_identity_tracks_the_dns_detour_by_tag() {
+        let mut root = json!({
+            "dns": {"servers": [{"type": "tcp", "tag": "dns", "server": "192.0.2.1", "detour": "wan"}]},
+            "outbounds": [
+                {"type": "direct", "tag": "wan", "routing_mark": 10},
+                {"type": "direct", "tag": "other"}
+            ]
+        });
+        let registry = RuleSetRegistry::default();
+        let original = configuration_identity(&root, &registry).unwrap();
+        root["outbounds"].as_array_mut().unwrap().swap(0, 1);
+        assert_eq!(configuration_identity(&root, &registry), Some(original));
+
+        root["outbounds"][1]["routing_mark"] = json!(20);
+        let changed = configuration_identity(&root, &registry).unwrap();
+        assert_ne!(changed, original);
+
+        root["outbounds"][1] = json!({"type": "selector", "tag": "wan", "outbounds": ["other"]});
+        assert_eq!(configuration_identity(&root, &registry), None);
+    }
+
+    #[test]
+    fn reload_identity_rejects_live_tailscale_dns() {
+        let mut root = json!({
+            "dns": {"servers": [{"type": "tailscale", "tag": "dns", "endpoint": "mesh"}]},
+            "endpoints": [
+                {"type": "tailscale", "tag": "mesh", "control_url": "https://first.example"}
+            ]
+        });
+        let registry = RuleSetRegistry::default();
+        assert_eq!(configuration_identity(&root, &registry), None);
+
+        root["endpoints"][0]["control_url"] = json!("https://second.example");
+        assert_eq!(configuration_identity(&root, &registry), None);
+    }
+
     #[test]
     fn bare_rule_addresses_match_only_the_host() {
         for (address, other, bits) in [

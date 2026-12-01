@@ -24,6 +24,7 @@ pub struct Urltest {
 }
 
 const WAKE_PROBE_BUDGET: Duration = Duration::from_secs(3);
+const PROBE_CONCURRENCY: usize = 8;
 
 #[derive(Clone, Copy, Default)]
 struct WakeProbe {
@@ -271,23 +272,19 @@ async fn probe_all(shared: &Arc<Shared>, router: &Arc<Router>, waking: bool) {
     let Some(members) = shared.resolved.get() else {
         return;
     };
-    // Reference probes every member concurrently and records each result as
-    // it lands, so the clash history fills while the round is still running.
-    // The pool is capped at 8: a 42-member subscription round all at once
-    // saturates a router CPU and blows the per-probe budget, and the
-    // statuses the UI shows would never fill — the same nodes answer in
-    // ~1s when tested one at a time.
-    let sem = Arc::new(tokio::sync::Semaphore::new(8));
+    // Keep eight probes in flight and record each result as it lands. Launch
+    // another member when a slot finishes so large subscriptions do not park
+    // one Tokio task per waiting member. Dropping the set cancels active probes.
     let mut set = tokio::task::JoinSet::new();
-    for (pos, member) in members.iter().enumerate() {
+    let mut remaining = members.iter().copied().enumerate();
+    let mut start_next = |set: &mut tokio::task::JoinSet<(usize, Option<u64>)>| {
+        let Some((pos, member)) = remaining.next() else {
+            return;
+        };
         let shared = Arc::clone(shared);
         let router = Arc::clone(router);
-        let sem = Arc::clone(&sem);
-        let member = *member;
         set.spawn(async move {
-            let permit = sem.acquire().await.expect("probe pool never closes");
             let ms = probe_member(&shared, &router, member).await;
-            drop(permit);
             // Do not expose an earlier success as current availability
             // after a failed round (including all retries).
             if let Some(ms) = ms {
@@ -297,6 +294,9 @@ async fn probe_all(shared: &Arc<Shared>, router: &Arc<Router>, waking: bool) {
             }
             (pos, ms)
         });
+    };
+    for _ in 0..PROBE_CONCURRENCY.min(members.len()) {
+        start_next(&mut set);
     }
     let mut results = vec![None; members.len()];
     let current = shared.current.load(Ordering::Relaxed);
@@ -310,6 +310,7 @@ async fn probe_all(shared: &Arc<Shared>, router: &Arc<Router>, waking: bool) {
                     break;
                 }
             }
+            start_next(&mut set);
         }
     };
     if waking {
@@ -683,10 +684,21 @@ mod tests {
             }
         });
         for interrupt in [false, true] {
-            let root = json!({"outbounds":[
-                {"type":"block", "tag":"dead"}, {"type":"direct", "tag":"live"},
-                {"type":"urltest", "tag":"group", "outbounds":["dead","live"], "url":url, "interrupt_exist_connections":interrupt}
-            ]});
+            let mut members: Vec<_> = (0..PROBE_CONCURRENCY)
+                .map(|index| format!("dead-{index}"))
+                .collect();
+            let mut outbounds: Vec<_> = members
+                .iter()
+                .map(|tag| json!({"type":"block", "tag":tag}))
+                .collect();
+            // The sole healthy member starts only after the first slots finish.
+            members.push("live".into());
+            outbounds.push(json!({"type":"direct", "tag":"live"}));
+            outbounds.push(json!({
+                "type":"urltest", "tag":"group", "outbounds":members,
+                "url":url, "interrupt_exist_connections":interrupt
+            }));
+            let root = json!({"outbounds":outbounds});
             let router = Router::new(&root).unwrap();
             let idx = router.index_of("group").unwrap();
             let inner = router.inner();
@@ -708,7 +720,7 @@ mod tests {
                     source: "local".into(),
                     host: "example.com".into(),
                     destination: "example.com:443".into(),
-                    chains: vec!["group".into(), "dead".into()],
+                    chains: vec!["group".into(), "dead-0".into()],
                     rule: String::new(),
                     rule_payload: String::new(),
                 },

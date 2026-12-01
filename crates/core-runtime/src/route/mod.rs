@@ -844,6 +844,9 @@ pub struct RouterInner {
     neighbor_lease_files: Option<Vec<String>>,
     // Exact endpoint identity, kept private: these values contain keys.
     wireguard_configs: HashMap<String, (Value, Arc<WireGuard>)>,
+    // Keep only digests of the configured XHTTP outbounds, keyed by their
+    // current index. The old index is looked up by tag at reload time.
+    xhttp_reload_keys: HashMap<usize, [u8; 32]>,
 }
 
 pub struct Router {
@@ -852,6 +855,23 @@ pub struct Router {
     inner: std::sync::RwLock<Arc<RouterInner>>,
     applied_config: std::sync::Mutex<Value>,
     selection_cache: std::sync::RwLock<Option<crate::cache_file::SharedCacheFile>>,
+}
+
+fn xhttp_reload_key(outbound: &Value, resolver_policy: &[u8; 32]) -> Option<[u8; 32]> {
+    if outbound.pointer("/transport/type").and_then(Value::as_str) != Some("xhttp") {
+        return None;
+    }
+    // A CA file can change even when its pathname in the config stays the same.
+    if [
+        "/tls/certificate_path",
+        "/transport/download_settings/tls/certificate_path",
+    ]
+    .into_iter()
+    .any(|path| outbound.pointer(path).is_some_and(|value| !value.is_null()))
+    {
+        return None;
+    }
+    Some(crate::json_digest(&(outbound, resolver_policy)).into())
 }
 
 /// A `local` DNS server with `neighbor_domain` answers from the same tables.
@@ -963,16 +983,12 @@ impl RouterInner {
         let mut tags = HashMap::new();
         let mut wireguard_configs = HashMap::new();
         for (i, obj) in outbounds_list.iter().enumerate() {
-            let tag = obj
-                .get("tag")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+            let tag = obj.get("tag").and_then(Value::as_str).unwrap_or_default();
             if !tag.is_empty() {
-                if tags.contains_key(&tag) {
+                if tags.contains_key(tag) {
                     anyhow::bail!("duplicate outbound tag: {tag}");
                 }
-                tags.insert(tag, i);
+                tags.insert(tag.to_string(), i);
             }
             let mut outbound = Outbound::build(obj, &format!("outbounds[{i}]"))?;
             outbound.apply_dial_defaults(defaults.default_mark, bind_iface.as_deref());
@@ -1065,6 +1081,36 @@ impl RouterInner {
             }
         }
 
+        // A DNS rule may still name the same tag after its rule-set changes.
+        // Check the resolver policy once the replacement sets have been loaded.
+        let mut xhttp_reload_keys = HashMap::new();
+        if let Some(resolver_policy) = dns::configuration_identity(root, &registry) {
+            for (i, (obj, outbound)) in outbounds_list.iter().zip(&mut outbounds).enumerate() {
+                let tag = obj.get("tag").and_then(Value::as_str).unwrap_or_default();
+                if tag.is_empty() || !matches!(outbound, Outbound::Vless(_) | Outbound::Trojan(_)) {
+                    continue;
+                }
+                let Some(key) = xhttp_reload_key(obj, &resolver_policy) else {
+                    continue;
+                };
+                xhttp_reload_keys.insert(i, key);
+                if let Some(old) = previous
+                    && let Some(old_index) = old.tags.get(tag)
+                    && old.xhttp_reload_keys.get(old_index) == Some(&key)
+                {
+                    match (outbound, &old.outbounds[*old_index]) {
+                        (Outbound::Vless(next), Outbound::Vless(old)) => {
+                            next.reuse_xhttp_transport_from(old);
+                        }
+                        (Outbound::Trojan(next), Outbound::Trojan(old)) => {
+                            next.reuse_xhttp_transport_from(old);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         let default = match root
             .get("route")
             .and_then(|r| r.get("final"))
@@ -1122,6 +1168,7 @@ impl RouterInner {
             setup_timeouts,
             neighbor_lease_files,
             wireguard_configs,
+            xhttp_reload_keys,
         })
     }
 
