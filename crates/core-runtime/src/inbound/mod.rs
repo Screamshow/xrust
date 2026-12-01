@@ -2,8 +2,9 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -821,16 +822,136 @@ fn relay_buf() -> usize {
     })
 }
 
-/// Relay buffers waiting for the next read or connection. Drained userspace
-/// directions return them while waiting for data; other owners return them on
-/// close. At 128 KiB each can incur an mmap/munmap pair on glibc. Pool retention
-/// is capped at 16 x 128 KiB = 2 MiB, independently of active buffered data.
-static BUF_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+/// Relay buffers waiting for the next read or connection. Keep two warm
+/// spares, and release older free buffers even if other spares stay busy.
+static BUF_POOL: RelayBufferPool = RelayBufferPool::new();
 const POOL_CAP: usize = 16;
+const POOL_WARM: usize = 2;
+const POOL_TICK: Duration = Duration::from_secs(10);
+
+struct RelayBufferPool(Mutex<RelayBufferState>);
+
+struct RelaySpare {
+    buffer: Vec<u8>,
+    epoch: u64,
+}
+
+struct RelayBufferState {
+    buffers: Vec<RelaySpare>,
+    epoch: u64,
+    reaper_armed: bool,
+}
+
+impl RelayBufferState {
+    fn discard_oldest(&mut self, count: usize) -> Vec<RelaySpare> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let kept = self.buffers.split_off(count);
+        std::mem::replace(&mut self.buffers, kept)
+    }
+
+    fn tick(&mut self) -> Vec<RelaySpare> {
+        self.epoch = self.epoch.wrapping_add(1);
+        // Two ticks give a spare one full interval after its return. Spares
+        // are ordered by return time, with the most recent ones at the end.
+        let expired = self
+            .buffers
+            .iter()
+            .take(self.buffers.len().saturating_sub(POOL_WARM))
+            .take_while(|spare| self.epoch.wrapping_sub(spare.epoch) >= 2)
+            .count();
+        self.discard_oldest(expired)
+    }
+}
+
+impl RelayBufferPool {
+    const fn new() -> Self {
+        Self(Mutex::new(RelayBufferState {
+            buffers: Vec::new(),
+            epoch: 0,
+            reaper_armed: false,
+        }))
+    }
+
+    fn take(&self) -> Option<Vec<u8>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffers
+            .pop()
+            .map(|spare| spare.buffer)
+    }
+
+    fn give(&'static self, buf: Vec<u8>) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.buffers.len() == POOL_CAP {
+            return;
+        }
+        let runtime = if !state.reaper_armed && state.buffers.len() == POOL_WARM {
+            // Without a runtime, retain only the warm pair.
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            state.reaper_armed = true;
+            Some(runtime)
+        } else {
+            None
+        };
+        let epoch = state.epoch;
+        state.buffers.push(RelaySpare { buffer: buf, epoch });
+        drop(state);
+        if let Some(runtime) = runtime {
+            // Also clean up if shutdown cancels the task before its first poll.
+            let reaper = RelayBufferReaper {
+                pool: self,
+                armed: true,
+            };
+            drop(runtime.spawn(reaper.run()));
+        }
+    }
+}
+
+struct RelayBufferReaper {
+    pool: &'static RelayBufferPool,
+    armed: bool,
+}
+
+impl RelayBufferReaper {
+    async fn run(mut self) {
+        loop {
+            tokio::time::sleep(POOL_TICK).await;
+            let mut state = self.pool.0.lock().unwrap_or_else(|e| e.into_inner());
+            let discarded = state.tick();
+            if state.buffers.len() <= POOL_WARM {
+                // Release ownership before another return may arm a reaper.
+                state.reaper_armed = false;
+                self.armed = false;
+            }
+            drop(state);
+            drop(discarded);
+            if !self.armed {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for RelayBufferReaper {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.pool.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.reaper_armed = false;
+            let excess = state.buffers.len().saturating_sub(POOL_WARM);
+            let discarded = state.discard_oldest(excess);
+            drop(state);
+            drop(discarded);
+        }
+    }
+}
 
 fn take_buf() -> Vec<u8> {
-    let mut pool = BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    match pool.pop() {
+    match BUF_POOL.take() {
         Some(mut buf) => {
             buf.resize(relay_buf(), 0);
             buf
@@ -845,10 +966,7 @@ fn give_buf(buf: Vec<u8>) {
     }
     // Retain initialized length: reusing a drained buffer does not need another
     // zero-fill. Only the bytes actually filled by AsyncRead are forwarded.
-    let mut pool = BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.len() < POOL_CAP {
-        pool.push(buf);
-    }
+    BUF_POOL.give(buf);
 }
 
 /// The client side of a relay, counting what crosses it for the connection
@@ -1062,6 +1180,49 @@ impl Drop for PooledBuffer {
 mod relay_buffer_tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_pool_reclaims_cold_spares_under_background_churn() {
+        static POOL: RelayBufferPool = RelayBufferPool::new();
+        for marker in 1..=6 {
+            POOL.give(vec![marker]);
+        }
+        tokio::task::yield_now().await;
+        for round in 0..4 {
+            tokio::time::advance(Duration::from_secs(6)).await;
+            tokio::task::yield_now().await;
+            if round == 0 {
+                assert_eq!(POOL.0.lock().unwrap().buffers.len(), 6);
+            }
+            let active = POOL.take().unwrap();
+            assert_eq!(active, [6]);
+            POOL.give(active);
+        }
+        assert_eq!(POOL.take(), Some(vec![6]));
+        assert_eq!(POOL.take(), Some(vec![5]));
+        assert_eq!(POOL.take(), None);
+    }
+
+    #[test]
+    fn relay_pool_reclaims_excess_on_runtime_shutdown() {
+        static POOL: RelayBufferPool = RelayBufferPool::new();
+        for marker in 1..=3 {
+            POOL.give(vec![marker]);
+        }
+        assert_eq!(POOL.0.lock().unwrap().buffers.len(), POOL_WARM);
+        for _ in 0..2 {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(async { POOL.give(vec![4]) });
+            assert_eq!(POOL.0.lock().unwrap().buffers.len(), POOL_WARM + 1);
+            drop(runtime);
+            let state = POOL.0.lock().unwrap();
+            assert_eq!(state.buffers.len(), POOL_WARM);
+            assert!(!state.reaper_armed);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

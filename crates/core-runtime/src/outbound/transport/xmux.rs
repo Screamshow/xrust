@@ -11,16 +11,20 @@
 //! streams, handouts left, HTTP requests left and an expiry. Retiring is
 //! deferred: a connection with live streams stays up until the last one leaves.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use tokio::sync::Mutex;
+use tokio::time::{Instant, sleep_until};
 
 use crate::inbound::AnyStream;
 
 /// Xray `net.ChromeH2KeepAlivePeriod`.
 const H2_KEEP_ALIVE_DEFAULT: Duration = Duration::from_secs(45);
+/// Maximum time a raw POST socket can sit idle between requests.
+const H1_POST_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// `max_concurrency` bounds the streams one connection may carry,
 /// `max_connections` the pool size; both zero mean unlimited. A zero
@@ -234,7 +238,7 @@ impl Lifetime {
 /// Like Xray's HTTP/1.1 dialer, each XMUX client owns a pool of raw POST
 /// sockets while the GET and streaming POST run on dedicated sockets.
 struct H1Client {
-    sockets: std::sync::Mutex<Vec<AnyStream>>,
+    idle: std::sync::Mutex<H1IdleSockets>,
     running: AtomicUsize,
     lifetime: Lifetime,
 }
@@ -242,10 +246,61 @@ struct H1Client {
 impl H1Client {
     fn new(config: &XmuxConfig) -> Self {
         Self {
-            sockets: std::sync::Mutex::new(Vec::new()),
+            idle: std::sync::Mutex::new(H1IdleSockets::default()),
             running: AtomicUsize::new(0),
             lifetime: config.lifetime(),
         }
+    }
+}
+
+#[derive(Default)]
+struct H1IdleSockets {
+    sockets: VecDeque<(Instant, AnyStream)>,
+    reaper: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl H1IdleSockets {
+    fn expire(&mut self, now: Instant) {
+        while self
+            .sockets
+            .front()
+            .is_some_and(|(expiry, _)| *expiry <= now)
+        {
+            let _ = self.sockets.pop_front();
+        }
+    }
+}
+
+impl Drop for H1IdleSockets {
+    fn drop(&mut self) {
+        if let Some(reaper) = self.reaper.take() {
+            reaper.abort();
+        }
+    }
+}
+
+async fn reap_h1_idle_sockets(client: Weak<H1Client>) {
+    let task_id = tokio::task::id();
+    loop {
+        let next = {
+            let Some(client) = client.upgrade() else {
+                return;
+            };
+            let mut idle = client.idle.lock().expect("xhttp H1 sockets");
+            // An abort cannot interrupt a task already waiting on this lock.
+            // Only the installed reaper may update its handle or the queue.
+            if idle.reaper.as_ref().is_none_or(|task| task.id() != task_id) {
+                return;
+            }
+            idle.expire(Instant::now());
+            let Some((expiry, _)) = idle.sockets.front() else {
+                idle.sockets = VecDeque::new();
+                idle.reaper = None;
+                return;
+            };
+            *expiry
+        };
+        sleep_until(next).await;
     }
 }
 
@@ -255,13 +310,26 @@ struct H1Usage {
 
 impl Drop for H1Usage {
     fn drop(&mut self) {
-        if self.client.running.fetch_sub(1, Ordering::Relaxed) == 1
-            && !self.client.lifetime.can_reuse()
-        {
-            // No tunnel can borrow these POST sockets again. The pool may
-            // see no more dials for the lifetime of the router process.
-            let mut sockets = self.client.sockets.lock().expect("xhttp H1 sockets");
-            *sockets = Vec::new();
+        if self.client.running.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let mut idle = self.client.idle.lock().expect("xhttp H1 sockets");
+            if self.client.running.load(Ordering::Relaxed) != 0 {
+                return;
+            }
+            // While uploads overlap, keep reuse available for all of them.
+            // Once the last tunnel leaves, one warm socket is enough to start
+            // another and an exhausted client can release them all.
+            if self.client.lifetime.can_reuse() {
+                if idle.sockets.capacity() > 1 {
+                    idle.sockets = idle.sockets.pop_back().into_iter().collect();
+                }
+            } else {
+                idle.sockets = VecDeque::new();
+            }
+            if idle.sockets.is_empty()
+                && let Some(reaper) = idle.reaper.take()
+            {
+                reaper.abort();
+            }
         }
     }
 }
@@ -292,19 +360,31 @@ impl H1Session {
     }
 
     pub(crate) fn take_socket(&self) -> Option<AnyStream> {
-        self.client()
-            .sockets
-            .lock()
-            .expect("xhttp H1 sockets")
-            .pop()
+        let mut idle = self.client().idle.lock().expect("xhttp H1 sockets");
+        idle.expire(Instant::now());
+        idle.sockets.pop_back().map(|(_, io)| io)
     }
 
     pub(crate) fn return_socket(&self, io: AnyStream) {
-        self.client()
-            .sockets
-            .lock()
-            .expect("xhttp H1 sockets")
-            .push(io);
+        let client = &self.0.client;
+        let mut idle = client.idle.lock().expect("xhttp H1 sockets");
+        let now = Instant::now();
+        let idle_expiry = now + H1_POST_IDLE_TIMEOUT;
+        let expiry = client
+            .lifetime
+            .deadline
+            .unwrap_or(idle_expiry)
+            .min(idle_expiry);
+        if expiry <= now {
+            return;
+        }
+        if idle.reaper.as_ref().is_none_or(|task| task.is_finished()) {
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            idle.reaper = Some(runtime.spawn(reap_h1_idle_sockets(Arc::downgrade(client))));
+        }
+        idle.sockets.push_back((expiry, io));
     }
 }
 
@@ -573,9 +653,65 @@ mod tests {
         tunnel.return_socket(Box::new(socket));
         let active = tunnel.clone();
         drop(tunnel);
-        assert_eq!(client.sockets.lock().unwrap().len(), 1);
+        assert_eq!(client.idle.lock().unwrap().sockets.len(), 1);
         drop(active);
-        assert_eq!(client.sockets.lock().unwrap().capacity(), 0);
+        assert_eq!(client.idle.lock().unwrap().sockets.capacity(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h1_idle_socket_expires_while_a_borrowed_socket_stays_open() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let pool = Pool::new(XmuxConfig::default());
+        let tunnel = pool.h1_session().await;
+        let (borrowed, mut borrowed_peer) = tokio::io::duplex(16);
+        tunnel.return_socket(Box::new(borrowed));
+        let mut borrowed = tunnel.take_socket().unwrap();
+        let (spare, mut spare_peer) = tokio::io::duplex(16);
+        tunnel.return_socket(Box::new(spare));
+
+        tokio::time::advance(H1_POST_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        assert_eq!(tunnel.client().idle.lock().unwrap().sockets.len(), 1);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), spare_peer.read_u8())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert!(tunnel.take_socket().is_none());
+        borrowed.write_u8(42).await.unwrap();
+        assert_eq!(borrowed_peer.read_u8().await.unwrap(), 42);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h1_reusable_client_keeps_one_spare_until_its_xmux_deadline() {
+        use tokio::io::AsyncReadExt;
+
+        let pool = Pool::new(XmuxConfig {
+            h_max_reusable_secs: IntRange(2, 2),
+            ..XmuxConfig::default()
+        });
+        let session = pool.h1_session().await;
+        let client = session.0.client.clone();
+        let (old, mut old_peer) = tokio::io::duplex(16);
+        let (recent, mut recent_peer) = tokio::io::duplex(16);
+        session.return_socket(Box::new(old));
+        session.return_socket(Box::new(recent));
+        assert_eq!(client.idle.lock().unwrap().sockets.len(), 2);
+        drop(session);
+
+        assert_eq!(client.idle.lock().unwrap().sockets.len(), 1);
+        assert_eq!(old_peer.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), recent_peer.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert_eq!(client.idle.lock().unwrap().sockets.capacity(), 0);
     }
 
     #[tokio::test]

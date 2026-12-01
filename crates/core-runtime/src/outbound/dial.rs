@@ -57,7 +57,7 @@ const FAST_OPEN_QUEUE: libc::c_int = 256;
 #[cfg(target_os = "linux")]
 const TCP_MPTCP_ENABLED: libc::c_int = 42;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DialOptions {
     pub bind_interface: Option<String>,
     pub routing_mark: Option<u32>,

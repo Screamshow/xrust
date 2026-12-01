@@ -312,6 +312,38 @@ fn framed(msg: &[u8]) -> Vec<u8> {
     out
 }
 
+#[tokio::test]
+async fn truncated_udp_answer_retries_over_tcp_with_the_same_wire_query() {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let udp = UdpSocket::bind(addr).await.unwrap();
+    let serve = async {
+        let mut wire = [0; 512];
+        let (len, from) = udp.recv_from(&mut wire).await.unwrap();
+        let query = &wire[..len];
+        let mut truncated = query.to_vec();
+        truncated[2] |= 0x82;
+        udp.send_to(&truncated, from).await.unwrap();
+
+        let (mut stream, _) = tcp.accept().await.unwrap();
+        let tcp_query = read_framed(&mut stream).await.unwrap();
+        assert_eq!(tcp_query, query);
+        stream
+            .write_all(&framed(&answer(&tcp_query, REAL)))
+            .await
+            .unwrap();
+    };
+    let query = a_query(0x4242, "tc.test");
+    let ((), raw) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(serve, udp_exchange(addr, "2s", &query))
+    })
+    .await
+    .unwrap();
+    let raw = raw.unwrap();
+    assert_eq!(ips(&raw), vec![IpAddr::from(REAL)]);
+    assert_eq!(id_of(&raw), 0x4242);
+}
+
 /// A tcp upstream that writes `forges` and then, when `real`, the true answer
 /// on the same connection, and keeps it open.
 async fn spawn_tcp(forges: Vec<Forge>, real: bool) -> SocketAddr {

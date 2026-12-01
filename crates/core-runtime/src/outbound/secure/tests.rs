@@ -70,6 +70,37 @@ const UUID: [u8; 16] = [
 ];
 const UUID_TEXT: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
+#[tokio::test]
+async fn vless_mux_dialer_does_not_keep_its_own_pool_alive() {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    // Reserve the port without listening, so the mux dial fails locally.
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    socket
+        .bind(
+            &"127.0.0.1:0"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+    let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+    let mut outbound = config(port, "");
+    outbound.insert(
+        "multiplex".into(),
+        json!({"enabled": true, "protocol": "h2mux", "max_connections": 1}),
+    );
+    let client = Vless::build(&outbound, "test").unwrap();
+    let mux = client.mux.as_ref().unwrap();
+    let weak = std::sync::Arc::downgrade(mux);
+
+    let target = Target::Ip("127.0.0.1:80".parse().unwrap());
+    assert!(client.connect(&target).await.is_err());
+    assert!(mux.has_dialer().await);
+    drop(client);
+    assert!(weak.upgrade().is_none());
+}
+
 fn config(port: u16, flow: &str) -> serde_json::Map<String, serde_json::Value> {
     let mut outbound = json!({
         "type": "vless",

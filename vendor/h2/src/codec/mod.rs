@@ -32,6 +32,7 @@ const BUFFER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Codec<T, B> {
     inner: FramedRead<FramedWrite<T, B>>,
     buffer_idle: Option<Pin<Box<Sleep>>>,
+    trim_quiet_open_streams: bool,
 }
 
 impl<T, B> Codec<T, B>
@@ -67,6 +68,7 @@ where
         Codec {
             inner,
             buffer_idle: None,
+            trim_quiet_open_streams: false,
         }
     }
 }
@@ -74,6 +76,10 @@ where
 impl<T, B> Codec<T, B> {
     pub(crate) fn set_recycle_data(&mut self, enabled: bool) {
         self.inner.set_recycle_data(enabled);
+    }
+
+    pub(crate) fn set_trim_quiet_open_streams(&mut self, enabled: bool) {
+        self.trim_quiet_open_streams = enabled;
     }
 
     /// Updates the max received frame size.
@@ -156,7 +162,7 @@ where
     ) {
         let trim_read = self.inner.can_trim_buffer();
         let trim_write = self.framed_write().can_trim_buffer();
-        if !(trim_read || trim_write) || has_streams() {
+        if !(trim_read || trim_write) || (!self.trim_quiet_open_streams && has_streams()) {
             self.buffer_idle = None;
             return;
         }
@@ -297,7 +303,7 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use std::future::poll_fn;
-    use tokio::io::{duplex, AsyncWriteExt};
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn idle_buffer_trim_preserves_partial_frame_and_write_batching() {
@@ -337,7 +343,8 @@ mod tests {
         poll_fn(|cx| {
             codec.poll_idle_buffers(cx, || true);
             assert!(codec.buffer_idle.is_none());
-            codec.poll_idle_buffers(cx, || false);
+            codec.set_trim_quiet_open_streams(true);
+            codec.poll_idle_buffers(cx, || true);
             assert!(codec.buffer_idle.is_some());
             Poll::Ready(())
         })
@@ -347,7 +354,7 @@ mod tests {
         let elapsed = time::Instant::now() - BUFFER_IDLE_TIMEOUT;
         codec.buffer_idle.as_mut().unwrap().as_mut().reset(elapsed);
         poll_fn(|cx| {
-            codec.poll_idle_buffers(cx, || false);
+            codec.poll_idle_buffers(cx, || true);
             if codec.buffer_idle.is_none() {
                 Poll::Ready(())
             } else {
@@ -357,5 +364,19 @@ mod tests {
         .await;
         assert!(!codec.inner.can_trim_buffer());
         assert!(!codec.framed_write().can_trim_buffer());
+
+        // The same open stream can send and receive DATA after both buffers shrink.
+        peer.write_all(&[0, 0, 3, 0, 0, 0, 0, 0, 1, 1, 2, 3])
+            .await
+            .unwrap();
+        let frame = poll_fn(|cx| Pin::new(&mut codec).poll_next(cx)).await;
+        assert!(matches!(frame, Some(Ok(Frame::Data(data))) if data.payload() == &[1, 2, 3][..]));
+        codec
+            .buffer(Frame::Data(Data::new(stream, Bytes::from_static(&[4, 5, 6]))))
+            .unwrap();
+        poll_fn(|cx| codec.flush(cx)).await.unwrap();
+        let mut written = vec![0; 6 * (16 * 1024 + frame::HEADER_LEN) + 12];
+        peer.read_exact(&mut written).await.unwrap();
+        assert_eq!(&written[written.len() - 3..], &[4, 5, 6]);
     }
 }

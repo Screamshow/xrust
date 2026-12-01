@@ -81,6 +81,12 @@ pub struct Vless {
 }
 
 impl Vless {
+    pub(crate) fn reuse_xhttp_transport_from(&mut self, old: &Self) {
+        if self.dial == old.dial {
+            self.transport = old.transport.clone();
+        }
+    }
+
     pub fn build(obj: &serde_json::Map<String, Value>, at: &str) -> anyhow::Result<Self> {
         let (server, port) = server_endpoint(obj, at)?;
         let uuid_raw = obj
@@ -132,7 +138,12 @@ impl Vless {
             if !mux.has_dialer().await {
                 // a session is opened against the magic destination through the
                 // same request machinery a normal connection uses
-                let copy = self.clone();
+                // The pool owns this dialer. Capturing the pool here keeps the
+                // outbound and all its transport state alive after reload.
+                let copy = Self {
+                    mux: None,
+                    ..self.clone()
+                };
                 mux.set_dialer(Arc::new(move || {
                     let copy = copy.clone();
                     let target = mux::mux_target();
@@ -443,6 +454,12 @@ const TROJAN_CMD_TCP: u8 = 0x01;
 pub(crate) const TROJAN_CMD_UDP: u8 = 0x03;
 
 impl Trojan {
+    pub(crate) fn reuse_xhttp_transport_from(&mut self, old: &Self) {
+        if self.dial == old.dial {
+            self.transport = old.transport.clone();
+        }
+    }
+
     pub fn build(obj: &serde_json::Map<String, Value>, at: &str) -> anyhow::Result<Self> {
         let (server, port) = server_endpoint(obj, at)?;
         let password = obj
