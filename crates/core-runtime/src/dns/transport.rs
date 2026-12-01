@@ -129,11 +129,24 @@ impl Hosts {
 }
 
 /// The platform's hosts file.
-fn default_hosts_path() -> String {
+pub(super) fn default_hosts_path() -> String {
     if cfg!(windows) {
         "C:\\Windows\\System32\\drivers\\etc\\hosts".to_string()
     } else {
         "/etc/hosts".to_string()
+    }
+}
+
+pub(super) fn hosts_paths(path: Option<&Value>) -> anyhow::Result<Vec<String>> {
+    match path {
+        Some(Value::String(path)) => Ok(vec![path.clone()]),
+        Some(Value::Array(paths)) => Ok(paths
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()),
+        None => Ok(vec![default_hosts_path()]),
+        Some(_) => anyhow::bail!("must be a string or a list"),
     }
 }
 
@@ -840,17 +853,11 @@ impl ServerConfig {
             && map.get("accept_search_domain").and_then(Value::as_bool) == Some(true);
         let hosts = match kind {
             Kind::Hosts => {
-                let mut sources = Hosts::default();
-                match map.get("path") {
-                    Some(Value::String(path)) => sources.paths.push(path.clone()),
-                    Some(Value::Array(list)) => {
-                        sources
-                            .paths
-                            .extend(list.iter().filter_map(Value::as_str).map(str::to_string));
-                    }
-                    None => sources.paths.push(default_hosts_path()),
-                    Some(_) => anyhow::bail!("{at}.path: must be a string or a list"),
-                }
+                let mut sources = Hosts {
+                    paths: hosts_paths(map.get("path"))
+                        .map_err(|error| anyhow::anyhow!("{at}.path: {error}"))?,
+                    predefined: Vec::new(),
+                };
                 if let Some(Value::Object(entries)) = map.get("predefined") {
                     for (name, value) in entries {
                         let addrs = match value {

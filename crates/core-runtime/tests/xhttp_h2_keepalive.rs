@@ -401,8 +401,8 @@ async fn hot_reload_reopens_xhttp_when_a_dns_rule_set_changes() {
         stand.client_config["outbounds"][0]["server"] = json!("proxy.test");
         stand.client_config["dns"] = json!({
             "servers": [
-                {"type": "hosts", "tag": "first", "predefined": {"proxy.test": ["127.0.0.1"]}},
-                {"type": "hosts", "tag": "second", "predefined": {"proxy.test": ["127.0.0.2"]}}
+                {"type": "hosts", "tag": "first", "path": [], "predefined": {"proxy.test": ["127.0.0.1"]}},
+                {"type": "hosts", "tag": "second", "path": [], "predefined": {"proxy.test": ["127.0.0.2"]}}
             ],
             "rules": [{
                 "type": "logical", "mode": "and", "rules": [{"rule_set": "proxy-hosts"}],
@@ -456,6 +456,67 @@ async fn hot_reload_reopens_xhttp_when_a_dns_rule_set_changes() {
     })
     .await
     .expect("XHTTP DNS rule-set reload timed out");
+}
+
+#[tokio::test]
+async fn hot_reload_reopens_xhttp_when_the_hosts_file_changes() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let echo = spawn_echo().await;
+        let mut stand = stand("stream-one", keepalive_xmux()).await;
+        let port = stand.client_config["outbounds"][0]["server_port"]
+            .as_u64()
+            .unwrap() as u16;
+        let (second_relay, _) = Relay::spawn_at(
+            inbound_addr(&stand._server, "vless-in"),
+            ([127, 0, 0, 2], port).into(),
+        )
+        .await;
+        let path =
+            std::env::temp_dir().join(format!("xrust-reload-hosts-{}-{port}", std::process::id()));
+        std::fs::write(&path, "127.0.0.1 proxy.test\n").unwrap();
+        stand.client_config["outbounds"][0]["server"] = json!("proxy.test");
+        stand.client_config["dns"] = json!({
+            "servers": [{"type": "hosts", "tag": "proxy-hosts", "path": path}],
+            "strategy": "ipv4_only", "final": "proxy-hosts"
+        });
+        stand
+            .client
+            .reload_in_place(&stand.client_config)
+            .await
+            .unwrap();
+        let mut original = socks_connect(stand.socks, echo).await.unwrap();
+        echo_on(&mut original, b"first address").await.unwrap();
+        assert_eq!((stand.relay.accepted(), second_relay.accepted()), (1, 0));
+
+        stand
+            .client
+            .reload_in_place(&stand.client_config)
+            .await
+            .unwrap();
+        echo_once(stand.socks, echo, Duration::from_secs(4))
+            .await
+            .unwrap();
+        assert_eq!((stand.relay.accepted(), second_relay.accepted()), (1, 0));
+
+        std::fs::write(&path, "127.0.0.2 proxy.test\n").unwrap();
+        stand
+            .client
+            .reload_in_place(&stand.client_config)
+            .await
+            .unwrap();
+        echo_once(stand.socks, echo, Duration::from_secs(4))
+            .await
+            .unwrap();
+        assert_eq!((stand.relay.accepted(), second_relay.accepted()), (1, 1));
+        let old_bytes = stand.relay.up_bytes();
+        echo_on(&mut original, b"still on the first address")
+            .await
+            .unwrap();
+        assert!(stand.relay.up_bytes() > old_bytes);
+        std::fs::remove_file(path).unwrap();
+    })
+    .await
+    .expect("XHTTP hosts-file reload timed out");
 }
 
 /// Sessions after the link went silent: the first one is expected to wait
