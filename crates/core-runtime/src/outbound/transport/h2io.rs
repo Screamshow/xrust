@@ -1624,13 +1624,11 @@ pub(crate) fn h2_conn_idle() -> Option<std::time::Duration> {
     })
 }
 
-/// Completes once `counter` has stood at zero streams for `limit` without
-/// interruption. A handout raises the counter without notifying, so the count
-/// is read again after the wait: the caller may close the connection only when
-/// it is still idle.
+/// Completes once this connection has stood at zero streams for `limit`.
+/// Pool-wide notifications also fire when other connections release streams.
 async fn h2_idle_expired(counter: &H2Counter, limit: std::time::Duration) -> &'static str {
     loop {
-        let notified = counter.notify.notified();
+        let notified = counter.activity.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         if counter.load(std::sync::atomic::Ordering::Relaxed) > 0 {
@@ -1643,6 +1641,50 @@ async fn h2_idle_expired(counter: &H2Counter, limit: std::time::Duration) -> &'s
             return "idle with no streams";
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn h2_idle_timeout_ignores_sibling_activity_and_restarts_after_own_stream() {
+    use std::{sync::Arc, time::Duration};
+
+    let pool = Arc::new(H2Pool::new());
+    let add_connection = || async {
+        let (client, peer) = tokio::io::duplex(4096);
+        let (send, connection, _) = h2_handshake(Box::new(client), &client_builder(), "test")
+            .await
+            .unwrap();
+        let counter = pool.finish_dial(Some(send), 2).await.unwrap();
+        counter.release_stream();
+        (counter, connection, peer)
+    };
+    let (idle, _idle_connection, _idle_peer) = add_connection().await;
+    let (sibling, _sibling_connection, _sibling_peer) = add_connection().await;
+
+    let step = Duration::from_secs(100);
+    let expired = tokio::spawn({
+        let idle = Arc::clone(&idle);
+        async move { h2_idle_expired(&idle, 3 * step).await }
+    });
+    tokio::task::yield_now().await;
+    tokio::time::advance(step).await;
+    idle.add_stream();
+    tokio::task::yield_now().await;
+    tokio::time::advance(3 * step).await;
+    idle.release_stream();
+    tokio::task::yield_now().await;
+
+    for _ in 0..2 {
+        tokio::time::advance(step).await;
+        sibling.add_stream();
+        sibling.release_stream();
+        tokio::task::yield_now().await;
+        assert!(!expired.is_finished());
+    }
+    tokio::time::advance(step + Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert!(expired.is_finished());
+    assert_eq!(expired.await.unwrap(), "idle with no streams");
 }
 
 /// When anything was last read from a pooled HTTP/2 connection.
