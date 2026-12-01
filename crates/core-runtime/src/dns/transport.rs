@@ -332,8 +332,9 @@ impl FakeIpStore {
     pub fn attach_cache(&self, cache: Option<crate::cache_file::SharedCacheFile>) {
         let cache = cache.filter(|cache| cache.lock().expect("cache").options().store_fakeip);
         if let Some(cache) = &cache {
-            let mut cache = cache.lock().expect("cache");
+            // Match persist's lock order.
             let mut state = self.state.lock().expect("fakeip state");
+            let mut cache = cache.lock().expect("cache");
             let mut changes = Vec::new();
 
             for (bucket, v6) in [("fakeip_domain4", false), ("fakeip_domain6", true)] {
@@ -366,6 +367,21 @@ impl FakeIpStore {
                         ));
                     }
 
+                    match ip {
+                        IpAddr::V4(ip) if !v6 => {
+                            state.cur4 = Some(state.cur4.map_or(ip, |cur| cur.max(ip)))
+                        }
+                        IpAddr::V6(ip) if v6 => {
+                            state.cur6 = Some(state.cur6.map_or(ip, |cur| cur.max(ip)))
+                        }
+                        _ => {}
+                    }
+                    // A warm reload already migrated these pairs in LRU order.
+                    // Replaying them in cache-key order would mark old entries
+                    // as recently used and evict active mappings.
+                    if state.addr_to_domain.get(&ip) == Some(&domain) {
+                        continue;
+                    }
                     let (evicted, superseded) = Self::remember(&mut state, ip, &domain);
                     if let Some((ev_d, ev_ip)) = evicted {
                         let ev_bucket = if ev_ip.is_ipv4() {
@@ -378,15 +394,6 @@ impl FakeIpStore {
                     }
                     if let Some(prev) = superseded {
                         changes.push((bucket, prev.into_bytes(), None));
-                    }
-                    match ip {
-                        IpAddr::V4(ip) if !v6 => {
-                            state.cur4 = Some(state.cur4.map_or(ip, |cur| cur.max(ip)))
-                        }
-                        IpAddr::V6(ip) if v6 => {
-                            state.cur6 = Some(state.cur6.map_or(ip, |cur| cur.max(ip)))
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -2162,6 +2169,54 @@ mod tests {
             wrapped.create(&format!("wrap-{i}.example"), false).unwrap();
         }
         assert!(!wrapped.touch(first, "old.example"));
+    }
+
+    #[test]
+    fn fakeip_preserves_recency_when_persistent_cache_is_reattached() {
+        use crate::cache_file::{CacheFile, CacheFileOptions};
+
+        let make_store = || {
+            let store = FakeIpStore::new(
+                Some(IpPrefix::parse("198.18.0.0/15").unwrap()),
+                Some(IpPrefix::parse("fd00::/64").unwrap()),
+            );
+            {
+                let mut state = store.state.lock().unwrap();
+                state.domain_to_v4.resize(2.try_into().unwrap());
+                state.domain_to_v6.resize(2.try_into().unwrap());
+            }
+            store
+        };
+        let file = format!("xrust-fakeip-recency-{}.db", std::process::id());
+        let path = std::env::temp_dir().join(file);
+        let cache = Arc::new(Mutex::new(
+            CacheFile::open(CacheFileOptions {
+                enabled: true,
+                store_fakeip: true,
+                path: path.to_string_lossy().into_owned(),
+                flush_interval: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap(),
+        ));
+        let old = make_store();
+        old.attach_cache(Some(cache.clone()));
+        let active = [false, true].map(|v6| {
+            let ip = old.create("a-active.test", v6).unwrap();
+            old.create("z-idle.test", v6).unwrap();
+            assert!(old.touch(ip, "a-active.test"));
+            ip
+        });
+
+        let reloaded = make_store();
+        reloaded.migrate_from(&old);
+        reloaded.attach_cache(Some(cache));
+        for ip in active {
+            reloaded.create("new.test", ip.is_ipv6()).unwrap();
+            assert_eq!(reloaded.lookup_domain(ip).as_deref(), Some("a-active.test"));
+            assert_eq!(reloaded.lookup_address("z-idle.test", ip.is_ipv6()), None);
+        }
     }
 
     #[test]

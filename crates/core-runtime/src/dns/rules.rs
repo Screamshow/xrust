@@ -70,6 +70,11 @@ pub(crate) fn configuration_identity(root: &Value, registry: &RuleSetRegistry) -
         .flatten()
     {
         let kind = server.get("type").and_then(Value::as_str);
+        // MagicDNS reads the endpoint's live netmap. Its answers can change
+        // even when the endpoint tag and configuration stay the same.
+        if kind == Some("tailscale") {
+            return None;
+        }
         if kind == Some("local")
             && server
                 .get("neighbor_domain")
@@ -723,6 +728,21 @@ mod tests {
         assert_ne!(changed, original);
 
         root["outbounds"][1] = json!({"type": "selector", "tag": "wan", "outbounds": ["other"]});
+        assert_eq!(configuration_identity(&root, &registry), None);
+    }
+
+    #[test]
+    fn reload_identity_rejects_live_tailscale_dns() {
+        let mut root = json!({
+            "dns": {"servers": [{"type": "tailscale", "tag": "dns", "endpoint": "mesh"}]},
+            "endpoints": [
+                {"type": "tailscale", "tag": "mesh", "control_url": "https://first.example"}
+            ]
+        });
+        let registry = RuleSetRegistry::default();
+        assert_eq!(configuration_identity(&root, &registry), None);
+
+        root["endpoints"][0]["control_url"] = json!("https://second.example");
         assert_eq!(configuration_identity(&root, &registry), None);
     }
 
