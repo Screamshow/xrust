@@ -129,12 +129,13 @@ impl DnsService {
 
     /// Build from the root document; `Ok(None)` when there is no `dns` section.
     pub fn build(root: &Value) -> anyhow::Result<Option<Arc<Self>>> {
-        Self::build_with_rule_sets(root, None)
+        Self::build_with_rule_sets(root, None, None)
     }
 
     pub(crate) fn build_with_rule_sets(
         root: &Value,
         shared: Option<&crate::route::rule_set::RuleSetRegistry>,
+        previous: Option<&Self>,
     ) -> anyhow::Result<Option<Arc<Self>>> {
         let Some(dns) = root.get("dns") else {
             return Ok(None);
@@ -153,12 +154,25 @@ impl DnsService {
             .iter()
             .enumerate()
         {
-            let cfg = ServerConfig::build(obj, &format!("dns.servers[{i}"))?;
+            let mut cfg = ServerConfig::build(obj, &format!("dns.servers[{i}"))?;
             if cfg.tag.is_empty() {
                 anyhow::bail!("dns.servers[{i}]: missing tag");
             }
             if servers.contains_key(&cfg.tag) {
                 anyhow::bail!("dns.servers[{i}]: duplicate tag {:?}", cfg.tag);
+            }
+            // Both generations may serve requests across the router's async
+            // handoff. Keep one live set of mappings, cursors and LRU state
+            // for a pool with the same tag and address ranges.
+            if let Some(old_store) = previous
+                .and_then(|dns| dns.servers.get(&cfg.tag))
+                .and_then(|server| server.store.as_ref())
+                && cfg
+                    .store
+                    .as_ref()
+                    .is_some_and(|store| store.prefixes() == old_store.prefixes())
+            {
+                cfg.store = Some(Arc::clone(old_store));
             }
             order.push(cfg.tag.clone());
             servers.insert(cfg.tag.clone(), Arc::new(cfg));
@@ -321,6 +335,7 @@ impl DnsService {
         for (tag, new_server) in &self.servers {
             if let Some(old_server) = old.servers.get(tag)
                 && let (Some(new_store), Some(old_store)) = (&new_server.store, &old_server.store)
+                && !Arc::ptr_eq(new_store, old_store)
             {
                 new_store.migrate_from(old_store);
             }

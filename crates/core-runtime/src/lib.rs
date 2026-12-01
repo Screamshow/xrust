@@ -153,8 +153,12 @@ impl BoxInstance {
         let new_inner = prepared.inner();
 
         // 2. Build and validate new DNS service BEFORE mutating anything running
-        let new_dns = dns::DnsService::build_with_rule_sets(new_root, Some(new_inner.rule_sets()))
-            .context("dns section")?;
+        let new_dns = dns::DnsService::build_with_rule_sets(
+            new_root,
+            Some(new_inner.rule_sets()),
+            self.dns.as_deref(),
+        )
+        .context("dns section")?;
 
         // Prepare downloads and endpoints before changing the live router.
         let ready = async {
@@ -320,7 +324,7 @@ async fn start_inner(root: &Value, tasks: &mut Vec<JoinHandle<()>>) -> anyhow::R
     tasks.extend(router.take_probe_tasks());
     remote_result?;
     router.start_endpoints().await?;
-    let dns_service = dns::DnsService::build_with_rule_sets(root, Some(&router.rule_sets()))
+    let dns_service = dns::DnsService::build_with_rule_sets(root, Some(&router.rule_sets()), None)
         .context("dns section")?;
     if let Some(service) = &dns_service {
         service.attach_cache(cache_file.clone());
