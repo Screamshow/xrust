@@ -2,6 +2,7 @@
 //! real configs, evaluated sequentially like sing-box.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use hickory_proto::rr::RecordType;
@@ -9,6 +10,38 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::codec::QueryInfo;
+use crate::route::rule_set::RuleSetRegistry;
+
+/// Identity used only to compare policies within one running process. Hot
+/// reload keeps the old registry alive while building the next one and shares
+/// unchanged inline/local sets. A changed file or a reloaded remote gives a
+/// new Arc even when the DNS rule still names the same tag.
+pub(crate) fn configuration_identity(root: &Value, registry: &RuleSetRegistry) -> Option<[u8; 32]> {
+    fn collect(rules: &[Value], registry: &RuleSetRegistry, sets: &mut Vec<usize>) -> Option<()> {
+        for rule in rules {
+            let map = rule.as_object()?;
+            for tag in string_list(map, "rule_set", "dns.rules").ok()? {
+                sets.push(Arc::as_ptr(registry.get(&tag)?).addr());
+            }
+            if rule.get("type").and_then(Value::as_str) == Some("logical")
+                && let Some(nested) = rule.get("rules").and_then(Value::as_array)
+            {
+                collect(nested, registry, sets)?;
+            }
+        }
+        Some(())
+    }
+
+    let dns = root.get("dns");
+    let mut sets = Vec::new();
+    if let Some(rules) = dns
+        .and_then(|value| value.get("rules"))
+        .and_then(Value::as_array)
+    {
+        collect(rules, registry, &mut sets)?;
+    }
+    Some(crate::json_digest(&(dns, root.pointer("/route/default_domain_resolver"), sets)).into())
+}
 
 /// Per-query metadata visible to rule matchers.
 #[derive(Debug, Default, Clone)]

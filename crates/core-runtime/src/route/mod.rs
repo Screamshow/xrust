@@ -982,9 +982,6 @@ impl RouterInner {
         let mut outbounds = Vec::with_capacity(outbounds_list.len());
         let mut tags = HashMap::new();
         let mut wireguard_configs = HashMap::new();
-        let mut xhttp_reload_keys = HashMap::new();
-        let resolver_policy: [u8; 32] =
-            crate::json_digest(&(root.get("dns"), &defaults.default_domain_resolver)).into();
         for (i, obj) in outbounds_list.iter().enumerate() {
             let tag = obj.get("tag").and_then(Value::as_str).unwrap_or_default();
             if !tag.is_empty() {
@@ -995,26 +992,6 @@ impl RouterInner {
             }
             let mut outbound = Outbound::build(obj, &format!("outbounds[{i}]"))?;
             outbound.apply_dial_defaults(defaults.default_mark, bind_iface.as_deref());
-            if !tag.is_empty()
-                && matches!(outbound, Outbound::Vless(_) | Outbound::Trojan(_))
-                && let Some(key) = xhttp_reload_key(obj, &resolver_policy)
-            {
-                xhttp_reload_keys.insert(i, key);
-                if let Some(old) = previous
-                    && let Some(old_index) = old.tags.get(tag)
-                    && old.xhttp_reload_keys.get(old_index) == Some(&key)
-                {
-                    match (&mut outbound, &old.outbounds[*old_index]) {
-                        (Outbound::Vless(next), Outbound::Vless(old)) => {
-                            next.reuse_xhttp_transport_from(old);
-                        }
-                        (Outbound::Trojan(next), Outbound::Trojan(old)) => {
-                            next.reuse_xhttp_transport_from(old);
-                        }
-                        _ => {}
-                    }
-                }
-            }
             outbounds.push(outbound);
         }
         let endpoints_list = root
@@ -1100,6 +1077,36 @@ impl RouterInner {
                         true,
                         &registry,
                     )?);
+                }
+            }
+        }
+
+        // A DNS rule may still name the same tag after its rule-set changes.
+        // Check the resolver policy once the replacement sets have been loaded.
+        let mut xhttp_reload_keys = HashMap::new();
+        if let Some(resolver_policy) = dns::configuration_identity(root, &registry) {
+            for (i, (obj, outbound)) in outbounds_list.iter().zip(&mut outbounds).enumerate() {
+                let tag = obj.get("tag").and_then(Value::as_str).unwrap_or_default();
+                if tag.is_empty() || !matches!(outbound, Outbound::Vless(_) | Outbound::Trojan(_)) {
+                    continue;
+                }
+                let Some(key) = xhttp_reload_key(obj, &resolver_policy) else {
+                    continue;
+                };
+                xhttp_reload_keys.insert(i, key);
+                if let Some(old) = previous
+                    && let Some(old_index) = old.tags.get(tag)
+                    && old.xhttp_reload_keys.get(old_index) == Some(&key)
+                {
+                    match (outbound, &old.outbounds[*old_index]) {
+                        (Outbound::Vless(next), Outbound::Vless(old)) => {
+                            next.reuse_xhttp_transport_from(old);
+                        }
+                        (Outbound::Trojan(next), Outbound::Trojan(old)) => {
+                            next.reuse_xhttp_transport_from(old);
+                        }
+                        _ => {}
+                    }
                 }
             }
         }

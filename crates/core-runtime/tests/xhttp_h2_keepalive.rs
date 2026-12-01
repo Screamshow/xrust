@@ -71,7 +71,11 @@ struct Relay {
 
 impl Relay {
     async fn spawn(target: SocketAddr) -> (Self, SocketAddr) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
+        Self::spawn_at(target, ([127, 0, 0, 1], 0).into()).await
+    }
+
+    async fn spawn_at(target: SocketAddr, listen: SocketAddr) -> (Self, SocketAddr) {
+        let listener = TcpListener::bind(listen).await.expect("bind relay");
         let addr = listener.local_addr().expect("relay addr");
         let relay = Self::default();
         let this = relay.clone();
@@ -379,6 +383,79 @@ async fn hot_reload_reuses_only_an_unchanged_xhttp_pool() {
     })
     .await
     .expect("XHTTP hot reload round trips timed out");
+}
+
+#[tokio::test]
+async fn hot_reload_reopens_xhttp_when_a_dns_rule_set_changes() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let echo = spawn_echo().await;
+        let mut stand = stand("stream-one", keepalive_xmux()).await;
+        let port = stand.client_config["outbounds"][0]["server_port"]
+            .as_u64()
+            .unwrap() as u16;
+        let (second_relay, _) = Relay::spawn_at(
+            inbound_addr(&stand._server, "vless-in"),
+            ([127, 0, 0, 2], port).into(),
+        )
+        .await;
+        stand.client_config["outbounds"][0]["server"] = json!("proxy.test");
+        stand.client_config["dns"] = json!({
+            "servers": [
+                {"type": "hosts", "tag": "first", "predefined": {"proxy.test": ["127.0.0.1"]}},
+                {"type": "hosts", "tag": "second", "predefined": {"proxy.test": ["127.0.0.2"]}}
+            ],
+            "rules": [{
+                "type": "logical", "mode": "and", "rules": [{"rule_set": "proxy-hosts"}],
+                "action": "route", "server": "first"
+            }],
+            "strategy": "ipv4_only", "final": "second"
+        });
+        stand.client_config["route"]["rule_set"] = json!([{
+            "type": "inline", "tag": "proxy-hosts", "rules": [{"domain": "proxy.test"}]
+        }]);
+        stand
+            .client
+            .reload_in_place(&stand.client_config)
+            .await
+            .unwrap();
+        let mut original = socks_connect(stand.socks, echo).await.unwrap();
+        echo_on(&mut original, b"first address").await.unwrap();
+        assert_eq!((stand.relay.accepted(), second_relay.accepted()), (1, 0));
+
+        stand.client_config["route"]["rule_set"]
+            .as_array_mut()
+            .unwrap()
+            .push(
+                json!({"type": "inline", "tag": "unrelated", "rules": [{"domain": "other.test"}]}),
+            );
+        stand
+            .client
+            .reload_in_place(&stand.client_config)
+            .await
+            .unwrap();
+        echo_once(stand.socks, echo, Duration::from_secs(4))
+            .await
+            .expect("new stream after adding an unrelated rule set");
+        assert_eq!((stand.relay.accepted(), second_relay.accepted()), (1, 0));
+
+        stand.client_config["route"]["rule_set"][0]["rules"][0]["domain"] = json!("other.test");
+        stand
+            .client
+            .reload_in_place(&stand.client_config)
+            .await
+            .unwrap();
+        echo_once(stand.socks, echo, Duration::from_secs(4))
+            .await
+            .expect("new stream after changing the DNS rule set");
+        assert_eq!((stand.relay.accepted(), second_relay.accepted()), (1, 1));
+        let old_bytes = stand.relay.up_bytes();
+        echo_on(&mut original, b"still on the first address")
+            .await
+            .unwrap();
+        assert!(stand.relay.up_bytes() > old_bytes);
+    })
+    .await
+    .expect("XHTTP DNS rule-set reload timed out");
 }
 
 /// Sessions after the link went silent: the first one is expected to wait
