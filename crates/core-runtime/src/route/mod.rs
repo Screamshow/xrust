@@ -40,6 +40,7 @@ use crate::outbound::hysteria2::Hysteria2;
 use crate::outbound::masque::Masque;
 use crate::outbound::proxy::{HttpOut, Selector};
 use crate::outbound::secure::{Trojan, Vless};
+use crate::outbound::socks5::Socks5;
 #[cfg(not(feature = "forkop-client-lite"))]
 use crate::outbound::tailscale::Tailscale;
 use crate::outbound::urltest::Urltest;
@@ -250,6 +251,7 @@ pub enum Outbound {
     Direct(Direct),
     Block(Block),
     Http(HttpOut),
+    Socks5(Socks5),
     Vless(Vless),
     Trojan(Trojan),
     Hysteria2(Hysteria2),
@@ -275,6 +277,7 @@ impl Outbound {
                 .await
                 .map(|s| Conn::Plain(Box::new(s))),
             Outbound::Http(http) => http.connect(target).await.map(Conn::Plain),
+            Outbound::Socks5(socks) => socks.connect(target).await.map(Conn::Plain),
             Outbound::Vless(vless) => vless.connect(target).await.map(Conn::Plain),
             Outbound::Trojan(trojan) => trojan.connect(target).await.map(Conn::Plain),
             Outbound::Hysteria2(hy2) => hy2.connect(target).await.map(Conn::Plain),
@@ -320,6 +323,7 @@ impl Outbound {
             }
             Outbound::Vless(vless) => (vless.connect_udp(target).await?, address),
             Outbound::Trojan(trojan) => (trojan.connect_udp(target).await?, address),
+            Outbound::Socks5(socks) => (socks.connect_udp(target).await?, address),
             Outbound::WireGuard(wg) => {
                 let (socket, destination) = wg.connect_udp_with_destination(target).await?;
                 (socket, Some(destination))
@@ -371,6 +375,7 @@ impl Outbound {
             Outbound::Vless(v) => apply(&mut v.dial),
             Outbound::Trojan(t) => apply(&mut t.dial),
             Outbound::Http(h) => apply(&mut h.dial),
+            Outbound::Socks5(s) => apply(&mut s.dial),
             _ => {}
         }
     }
@@ -387,6 +392,7 @@ impl Outbound {
             "direct" => Ok(Outbound::Direct(Direct::build(obj, at)?)),
             "block" => Ok(Outbound::Block(Block)),
             "http" => Ok(Outbound::Http(HttpOut::build(obj, at)?)),
+            "socks" => Ok(Outbound::Socks5(Socks5::build(obj, at)?)),
             "vless" => Ok(Outbound::Vless(Vless::build(obj, at)?)),
             "trojan" => Ok(Outbound::Trojan(Trojan::build(obj, at)?)),
             "hysteria2" => Ok(Outbound::Hysteria2(Hysteria2::build(obj, at)?)),

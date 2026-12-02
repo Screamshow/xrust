@@ -10,6 +10,7 @@ pub mod packet;
 pub mod proxy;
 pub mod quic;
 pub mod secure;
+pub mod socks5;
 #[cfg(not(feature = "forkop-client-lite"))]
 pub mod tailscale;
 pub mod transport;
