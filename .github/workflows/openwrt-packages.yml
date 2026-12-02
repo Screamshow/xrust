@@ -33,9 +33,10 @@ jobs:
         run: bash scripts/openwrt_apk_tool.sh
       - name: Package
         run: |
-          # Historical unsigned releases predate MIPS; keep backfill possible.
+          # Keep backfill possible for archives without MIPS or ARMv7.
           cpus=aarch64,x86_64
           if [ -f "binaries/rust-x-mipsel-v$VERSION" ]; then cpus="$cpus,mipsel"; fi
+          if [ -f "binaries/rust-x-armv7-v$VERSION" ]; then cpus="$cpus,armv7"; fi
           layout=()
           if ! git show "$BINARY_COMMIT:scripts/package_openwrt.py" 2>/dev/null | grep -Fx 'MINIMUM_FORKOP_MAJOR = 3' >/dev/null; then
             layout+=(--legacy-layout)
