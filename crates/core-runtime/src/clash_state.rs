@@ -357,6 +357,7 @@ mod tests {
             inbound::Target,
             route::{ConnContext, Router},
         };
+        let _serial = guard().blocking_lock();
         let router =
             Router::new(&serde_json::json!({"outbounds":[{"type":"direct","tag":"node"}]}))
                 .unwrap();
