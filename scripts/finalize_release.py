@@ -29,7 +29,7 @@ def validate(directory, version, signed=False):
         raise ValueError('Unexpected minimum Forkop version for a native Xrust package')
     assets = manifest['assets']
     required = {'x86_64', 'aarch64_cortex-a53'}
-    supported = required | {'aarch64_cortex-a73', 'aarch64_generic', 'mipsel_24kc'}
+    supported = required | {'aarch64_cortex-a73', 'aarch64_generic', 'mipsel_24kc', 'arm_cortex-a9_vfpv3-d16'}
     actual = {(a['architecture'], a['format']) for a in assets}
     architectures = {arch for arch, _ in actual}
     complete = {(arch, fmt) for arch in architectures for fmt in ('apk', 'ipk')}

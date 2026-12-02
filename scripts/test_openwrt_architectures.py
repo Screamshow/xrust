@@ -85,7 +85,9 @@ class OpenWrtArchitectures(unittest.TestCase):
         mips = [('mipsel_24kc', fmt) for fmt in ('apk', 'ipk')]
         self.assertEqual(len(self.check_assets(original + beam + generic + mips)['assets']), 10)
         self.assertEqual(len(self.check_assets(original + mips)['assets']), 6)
-        for invalid in (original + mips[:1], original + generic[:1], original + beam[:1], original + [original[0]], original + [('arm_cortex-a7', fmt) for fmt in ('apk', 'ipk')]):
+        armv7 = [('arm_cortex-a9_vfpv3-d16', fmt) for fmt in ('apk', 'ipk')]
+        self.assertEqual(len(self.check_assets(original + armv7)['assets']), 6)
+        for invalid in (original + armv7[:1], original + mips[:1], original + generic[:1], original + beam[:1], original + [original[0]], original + [('arm_cortex-a7', fmt) for fmt in ('apk', 'ipk')]):
             with self.assertRaises(ValueError):
                 self.check_assets(invalid)
 

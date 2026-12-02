@@ -808,6 +808,14 @@ impl TlsOptions {
         self.reality.as_ref()
     }
 
+    pub(crate) fn allows_tls13(&self) -> bool {
+        !self.max_tls12
+    }
+
+    pub(crate) fn allows_tls12(&self) -> bool {
+        !self.min_tls13
+    }
+
     fn handshake_template(&self) -> io::Result<Arc<core_tls::hello::Template>> {
         let mut template = match self.fingerprint() {
             Some(fingerprint) => Arc::clone(&fingerprint.template),
@@ -1004,7 +1012,13 @@ impl TlsOptions {
             }
             None => handshake.run(&mut stream).await,
         }
-        .map_err(|e| io::Error::other(format!("{name} handshake: {e}")));
+        .map_err(|error| {
+            if core_tls::client::is_tls12_server_hello(&error) {
+                error
+            } else {
+                io::Error::other(format!("{name} handshake: {error}"))
+            }
+        });
         if let Some(v) = reality_verifier.as_ref() {
             if !v.is_verified() {
                 // A server that does not recognise us answers as the site it

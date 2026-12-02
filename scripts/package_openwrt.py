@@ -22,6 +22,7 @@ TARGETS = [
     ('aarch64', 'aarch64_cortex-a53', 2, 183),
     ('x86_64', 'x86_64', 2, 62),
     ('mipsel', 'mipsel_24kc', 1, 8),
+    ('armv7', 'arm_cortex-a9_vfpv3-d16', 1, 40),
 ]
 
 NATIVE_BINARY = 'usr/bin/xrust'
@@ -46,6 +47,10 @@ def validate_elf(binary, cpu, elf_class, machine, *, packed=False):
     if (len(binary) < 52 or binary[:6] != b'\x7fELF' + bytes([elf_class, 1]) or
             int.from_bytes(binary[18:20], 'little') != machine):
         raise ValueError(f'Wrong ELF architecture: {cpu}')
+    if cpu == 'armv7':
+        flags = struct.unpack_from('<I', binary, 36)[0]
+        if flags & 0xff000600 != 0x05000400:
+            raise ValueError('ARMv7 package requires EABI5 hard-float')
     if cpu != 'mipsel':
         return
     # 24Kc has no FPU: reject a valid MIPS ELF if its ABI needs one.
@@ -157,14 +162,14 @@ def main():
     p.add_argument('--source-commit', required=True)
     p.add_argument('--legacy-layout', action='store_true',
                    help='preserve the package layout for historical unsigned binary releases')
-    p.add_argument('--lite', action='store_true', help='package a UPX-packed Xrust Lite ARM64 binary')
+    p.add_argument('--lite', action='store_true', help='package a UPX-packed Xrust Lite binary')
     p.add_argument('--upx', default='upx', help='UPX executable used to verify a Lite input')
     p.add_argument('--cpus', default='aarch64,x86_64,mipsel',
-                   help='comma-separated subset of aarch64,x86_64,mipsel (default: all)')
+                   help='comma-separated subset of aarch64,x86_64,mipsel,armv7 (default: %(default)s)')
     a = p.parse_args(); a.output.mkdir(parents=True, exist_ok=True)
     assets = []
     requested = a.cpus.split(',')
-    if not requested or len(requested) != len(set(requested)) or set(requested) - {'aarch64', 'x86_64', 'mipsel'}:
+    if not requested or len(requested) != len(set(requested)) or set(requested) - {cpu for cpu, _, _, _ in TARGETS}:
         p.error('Invalid --cpus selection')
     if a.lite and a.legacy_layout:
         p.error('Lite requires the native layout')

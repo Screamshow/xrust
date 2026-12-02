@@ -188,6 +188,10 @@ impl Vless {
             // walks a wrapped stream just as well (see the function)
             crate::inbound::disable_tls_read_batching(&mut stream);
         }
+        let preserve_tls_batch = vision
+            && command == CMD_TCP
+            && self.encryption.is_none()
+            && crate::inbound::supports_vision_direct(&mut stream);
         if let Some(encryption) = &self.encryption {
             stream = encryption.wrap(stream).await?;
         }
@@ -224,9 +228,10 @@ impl Vless {
         });
         if vision {
             // Vision frames the payload that follows the request header
-            Ok(Box::new(crate::outbound::vision::VisionStream::new(
-                framed, self.uuid,
-            )))
+            Ok(Box::new(
+                crate::outbound::vision::VisionStream::new(framed, self.uuid)
+                    .with_tls_batch_padding(preserve_tls_batch),
+            ))
         } else {
             Ok(framed)
         }

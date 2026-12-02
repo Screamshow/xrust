@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 1 || $# -gt 4 ]]; then
-    echo "Usage: $0 OUTPUT_DIR [aarch64] [x86_64] [mipsel]" >&2
+if [[ $# -lt 1 || $# -gt 5 ]]; then
+    echo "Usage: $0 OUTPUT_DIR [aarch64] [x86_64] [mipsel] [armv7]" >&2
     exit 2
 fi
 
@@ -31,6 +31,10 @@ for cpu in "$@"; do
             ;;
         mipsel)
             XRUST_CLIENT_FEATURE=forkop-client-lite bash scripts/build_mips_openwrt.sh
+            ;;
+        armv7)
+            target=arm-unknown-linux-musleabihf
+            XRUST_CLIENT_FEATURE=forkop-client-lite bash scripts/build_armv7_openwrt.sh
             ;;
         *) echo "Unsupported Lite CPU: $cpu" >&2; exit 2 ;;
     esac

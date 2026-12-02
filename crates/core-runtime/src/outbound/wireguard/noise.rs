@@ -198,7 +198,7 @@ fn random_32() -> [u8; 32] {
     b
 }
 
-/// In-progress initiator handshake. One per attempt; retransmissions reuse it.
+/// Noise transcript and authentication data for an in-progress initiation.
 pub struct Handshake {
     ck: [u8; 32],
     h: [u8; 32],
@@ -228,10 +228,9 @@ impl Handshake {
     }
 }
 
-/// Build a handshake initiation. `tai64n` is fixed by the caller so
-/// retransmissions carry an identical timestamp. `type_word` is the AWG
-/// magic header for the initiation (pass 1 / `gen_type(HDR_INIT)` range
-/// value for plain WireGuard).
+/// Build a handshake initiation with the supplied timestamp. A retry that
+/// starts a new Noise attempt supplies a fresh timestamp. `type_word` is
+/// the AWG magic header, or 1 for plain WireGuard.
 pub fn build_initiation(
     our_static_priv: &[u8; 32],
     our_static_pub: &[u8; 32],
@@ -284,11 +283,11 @@ pub fn build_initiation(
 
     // mac1 / mac2
     let m1 = mac(&mac1_key(peer_static_pub), &msg[..MAC1_OFFSET_INIT]);
+    msg.extend_from_slice(&m1);
     let m2 = match cookie {
         Some(c) => mac(c, &msg[..MAC2_OFFSET_INIT]),
         None => [0u8; 16],
     };
-    msg.extend_from_slice(&m1);
     msg.extend_from_slice(&m2);
     debug_assert_eq!(msg.len(), INITIATION_LEN);
 
