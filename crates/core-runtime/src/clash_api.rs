@@ -1499,6 +1499,7 @@ fn clash_type_name(outbound: &Outbound) -> &'static str {
         // Reference maps TypeBlock to its clash display name "Reject".
         Outbound::Block(_) => "Reject",
         Outbound::Http(_) => "HTTP",
+        Outbound::Socks5(_) => "Socks5",
         Outbound::Vless(_) => "VLESS",
         Outbound::Trojan(_) => "Trojan",
         Outbound::Hysteria2(_) => "Hysteria2",
