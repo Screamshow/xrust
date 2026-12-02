@@ -963,6 +963,13 @@ struct HsRuntime {
     started: Instant,
     retry_at: Instant,
     max_attempts: u32,
+    cookie_follow_up_sent: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionFlush {
+    Initiator,
+    Responder,
 }
 
 struct PeerRt {
@@ -981,7 +988,7 @@ struct PeerRt {
     last_sent: Option<Instant>,
     reactive_keepalive: Option<Instant>,
     another_keepalive: bool,
-    flush: bool,
+    flush: Option<SessionFlush>,
     kick: bool,
 }
 
@@ -1009,7 +1016,7 @@ impl PeerRt {
             last_sent: None,
             reactive_keepalive: None,
             another_keepalive: false,
-            flush: false,
+            flush: None,
             kick: false,
         }
     }
@@ -1358,6 +1365,24 @@ impl Stack {
         &mut self,
         pi: usize,
         pkt: Vec<u8>,
+        mut outbox: Option<&mut Vec<(SocketAddr, Vec<u8>)>>,
+    ) -> Option<Vec<u8>> {
+        if self.peers[pi].flush == Some(SessionFlush::Initiator)
+            && !self.peers[pi].pending.is_empty()
+        {
+            // Staged plaintext precedes newly produced UDP or smoltcp data.
+            if let Some(outbox) = outbox.as_deref_mut() {
+                self.send_outbox(outbox);
+            }
+            self.flush_pending(pi);
+        }
+        self.send_peer_packet(pi, pkt, outbox)
+    }
+
+    fn send_peer_packet(
+        &mut self,
+        pi: usize,
+        pkt: Vec<u8>,
         outbox: Option<&mut Vec<(SocketAddr, Vec<u8>)>>,
     ) -> Option<Vec<u8>> {
         let sealed = self.seal_transport(pi, &pkt);
@@ -1371,14 +1396,16 @@ impl Stack {
                     }
                 }
                 self.peers[pi].last_sent = Some(Instant::now());
+                if self.peers[pi].flush == Some(SessionFlush::Initiator) && !pkt.is_empty() {
+                    self.peers[pi].flush = None;
+                }
                 Some(pkt)
             }
             None => {
                 // Session missing or counter exhausted — drop the session and
                 // queue for the next handshake.
                 if self.peers[pi].session.is_some() {
-                    self.peers[pi].session = None;
-                    self.peers[pi].session_since = None;
+                    self.clear_session(pi);
                 }
                 if self.peers[pi].pending.len() >= PENDING_MAX {
                     self.peers[pi].pending.pop_front();
@@ -1387,6 +1414,20 @@ impl Stack {
                 self.peers[pi].kick = true;
                 None
             }
+        }
+    }
+
+    fn flush_pending(&mut self, pi: usize) {
+        for pkt in std::mem::take(&mut self.peers[pi].pending) {
+            let _ = self.send_peer_packet(pi, pkt, None);
+        }
+    }
+
+    fn send_keepalive(&mut self, pi: usize) {
+        if let Some(msg) = self.seal_transport(pi, &[]) {
+            self.send_raw(pi, &msg);
+            self.wire_buffers.push(msg);
+            self.peers[pi].last_sent = Some(Instant::now());
         }
     }
 
@@ -1432,11 +1473,29 @@ impl Stack {
             .unwrap_or(Duration::from_secs(10))
     }
 
-    fn start_hs(&mut self, pi: usize) -> bool {
-        if self.peers[pi].resolved.is_none() {
-            return false;
+    fn clear_session(&mut self, pi: usize) {
+        let peer = &mut self.peers[pi];
+        peer.flush = None;
+        if let Some(session) = peer.session.take() {
+            self.index_peer.remove(&session.local_index);
         }
-        let now = Instant::now();
+        peer.session_since = None;
+    }
+
+    fn install_session(&mut self, pi: usize, session: noise::Session) {
+        self.clear_session(pi);
+        self.index_peer.insert(session.local_index, pi);
+        self.peers[pi].session = Some(session);
+        self.peers[pi].session_since = Some(Instant::now());
+    }
+
+    fn clear_handshake(&mut self, pi: usize) {
+        if let Some(hs) = self.peers[pi].hs.take() {
+            self.index_peer.remove(&hs.hs.sender_index);
+        }
+    }
+
+    fn send_new_initiation(&mut self, pi: usize, now: Instant) -> noise::Handshake {
         let cookie = self.peers[pi]
             .cookie
             .filter(|(_, exp)| now < *exp)
@@ -1449,20 +1508,34 @@ impl Stack {
                 .map(|a| a.header(awg::INIT))
                 .unwrap_or(noise::HDR_INIT),
         );
-        let hs = noise::build_initiation(
-            &self.cfg.private_key,
-            &self.cfg.public_key,
-            &peer_pub,
-            cookie.as_ref(),
-            &noise::tai64n_now(),
-            init_word,
-        );
+        let hs = loop {
+            let hs = noise::build_initiation(
+                &self.cfg.private_key,
+                &self.cfg.public_key,
+                &peer_pub,
+                cookie.as_ref(),
+                &noise::tai64n_now(),
+                init_word,
+            );
+            if !self.index_peer.contains_key(&hs.sender_index) {
+                break hs;
+            }
+        };
+        self.index_peer.insert(hs.sender_index, pi);
         self.send_handshake_init(pi, hs.initiation());
         logging::debug(format_args!(
             "wireguard[{}]: initiation sent idx={} peer {pi}",
             self.cfg.tag, hs.sender_index
         ));
-        self.index_peer.insert(hs.sender_index, pi);
+        hs
+    }
+
+    fn start_hs(&mut self, pi: usize) -> bool {
+        if self.peers[pi].resolved.is_none() {
+            return false;
+        }
+        let now = Instant::now();
+        let hs = self.send_new_initiation(pi, now);
         let retry_at = now + self.handshake_timeout() + jitter();
         let max_attempts = self
             .cfg
@@ -1475,10 +1548,52 @@ impl Stack {
             started: now,
             retry_at,
             max_attempts,
+            cookie_follow_up_sent: false,
             hs,
         });
         self.peers[pi].kick = false;
         true
+    }
+
+    fn can_retry_handshake(&self, hs: &HsRuntime, at: Instant) -> bool {
+        hs.attempt < hs.max_attempts
+            && (self
+                .cfg
+                .awg
+                .as_ref()
+                .and_then(|a| a.max_handshake_attempts)
+                .is_some()
+                || at.duration_since(hs.started) < REKEY_ATTEMPT_TIME)
+    }
+
+    fn maintain_handshake(&mut self, pi: usize, now: Instant) {
+        let Some(hs) = self.peers[pi].hs.as_ref().filter(|hs| now >= hs.retry_at) else {
+            return;
+        };
+        if !self.can_retry_handshake(hs, now) {
+            self.clear_handshake(pi);
+            self.peers[pi].pending.clear();
+            return;
+        }
+
+        // After a lost response the peer has already consumed the previous
+        // timestamp. Build a new Noise message and retire the previous index.
+        let hs = self.refresh_handshake(pi, now);
+        hs.attempt += 1;
+        hs.cookie_follow_up_sent = false;
+    }
+
+    fn refresh_handshake(&mut self, pi: usize, now: Instant) -> &mut HsRuntime {
+        let fresh = self.send_new_initiation(pi, now);
+        let retry_at = now + self.handshake_timeout() + jitter();
+        let hs = self.peers[pi]
+            .hs
+            .as_mut()
+            .expect("handshake retry is pending");
+        self.index_peer.remove(&hs.hs.sender_index);
+        hs.hs = fresh;
+        hs.retry_at = retry_at;
+        hs
     }
 
     fn process_cmd(&mut self, cmd: Cmd) {
@@ -1689,7 +1804,7 @@ impl Stack {
                 let receiver = u32::from_le_bytes(msg[8..12].try_into().expect("4 bytes"));
                 self.on_response(msg, receiver, src);
             }
-            noise::MSG_COOKIE_REPLY => self.on_cookie(msg, recv_idx),
+            noise::MSG_COOKIE_REPLY => self.on_cookie(msg, recv_idx, Instant::now()),
             noise::MSG_TRANSPORT => self.on_transport(msg, recv_idx, src),
             _ => {}
         }
@@ -1720,8 +1835,13 @@ impl Stack {
                 .map(|a| a.header(awg::RESPONSE))
                 .unwrap_or(noise::HDR_RESPONSE),
         );
-        let (resp_msg, mut session) =
-            noise::build_response(&init_res, &self.cfg.private_key, psk.as_ref(), resp_word);
+        let (resp_msg, mut session) = loop {
+            let response =
+                noise::build_response(&init_res, &self.cfg.private_key, psk.as_ref(), resp_word);
+            if !self.index_peer.contains_key(&response.1.local_index) {
+                break response;
+            }
+        };
         if let Some(params) = self.cfg.awg.as_ref() {
             session.set_awg_transport(params.header(awg::TRANSPORT));
         }
@@ -1730,14 +1850,12 @@ impl Stack {
             self.cfg.tag
         ));
         self.peers[pi].resolved = Some(src);
-        self.index_peer.insert(session.local_index, pi);
-        self.peers[pi].session = Some(session);
-        self.peers[pi].session_since = Some(Instant::now());
+        self.clear_handshake(pi);
+        self.install_session(pi, session);
         self.peers[pi].last_recv = Some(Instant::now());
-        self.peers[pi].hs = None;
         self.send_handshake_resp(pi, &resp_msg, src);
         self.peers[pi].last_sent = Some(Instant::now());
-        self.peers[pi].flush = true;
+        self.peers[pi].flush = Some(SessionFlush::Responder);
     }
 
     fn on_response(&mut self, msg: &[u8], recv_idx: u32, src: SocketAddr) {
@@ -1749,7 +1867,10 @@ impl Stack {
             ));
             return;
         };
-        let Some(hsrt) = self.peers[pi].hs.take() else {
+        let Some(hsrt) = self.peers[pi]
+            .hs
+            .take_if(|hs| hs.hs.sender_index == recv_idx)
+        else {
             return;
         };
         let psk = self.peers[pi].endpoint.pre_shared_key;
@@ -1763,11 +1884,9 @@ impl Stack {
                     self.cfg.tag
                 ));
                 self.peers[pi].resolved = Some(src);
-                self.index_peer.insert(session.local_index, pi);
-                self.peers[pi].session = Some(session);
-                self.peers[pi].session_since = Some(Instant::now());
+                self.install_session(pi, session);
                 self.peers[pi].last_recv = Some(Instant::now());
-                self.peers[pi].flush = true;
+                self.peers[pi].flush = Some(SessionFlush::Initiator);
                 self.peers[pi].kick = false;
             }
             Err(e) => {
@@ -1775,39 +1894,44 @@ impl Stack {
                     "wireguard[{}]: handshake response rejected: {e}",
                     self.cfg.tag
                 ));
-                // Keep the initiation: it is retransmitted until the
-                // handshake times out, like wireguard-go does.
+                // A valid response can still arrive before the scheduled retry.
                 self.peers[pi].hs = Some(hsrt);
                 self.peers[pi].kick = true;
             }
         }
     }
 
-    fn on_cookie(&mut self, msg: &[u8], recv_idx: u32) {
+    fn on_cookie(&mut self, msg: &[u8], recv_idx: u32, now: Instant) {
         let Some(&pi) = self.index_peer.get(&recv_idx) else {
             return;
         };
-        let Some(mut hsrt) = self.peers[pi].hs.take() else {
+        let Some(hsrt) = self.peers[pi]
+            .hs
+            .as_ref()
+            .filter(|hs| hs.hs.sender_index == recv_idx)
+        else {
             return;
         };
         let peer_pub = self.peers[pi].endpoint.public_key;
         match noise::decrypt_cookie(msg, &peer_pub, &hsrt.hs.mac1(), recv_idx) {
             Ok(cookie) => {
-                hsrt.hs.set_cookie(&cookie);
-                self.send_handshake_init(pi, hsrt.hs.initiation());
-                let now = Instant::now();
-                hsrt.attempt += 1;
-                hsrt.retry_at = now + self.handshake_timeout() + jitter();
-                self.peers[pi].cookie = Some((cookie, now + COOKIE_TTL));
-                self.peers[pi].hs = Some(hsrt);
+                let expires_at = now + COOKIE_TTL;
+                let next_retry = hsrt.retry_at.max(now);
+                let follow_up = self.cfg.awg.is_some()
+                    && !hsrt.cookie_follow_up_sent
+                    && (next_retry >= expires_at || !self.can_retry_handshake(hsrt, next_retry));
+                self.peers[pi].cookie = Some((cookie, expires_at));
+                if follow_up {
+                    // Complete the cookie exchange in this attempt when the
+                    // scheduled retry cannot carry a valid cookie.
+                    self.refresh_handshake(pi, now).cookie_follow_up_sent = true;
+                }
             }
             Err(e) => {
                 logging::debug(format_args!(
                     "wireguard[{}]: cookie reply rejected: {e}",
                     self.cfg.tag
                 ));
-                self.peers[pi].hs = Some(hsrt);
-                self.peers[pi].kick = true;
             }
         }
     }
@@ -1917,7 +2041,14 @@ impl Stack {
     }
 
     async fn flush_device_tx(&mut self) {
-        while self.offload_transport() {}
+        // Offload handles a single peer and reserves counters before send.
+        // Finish a new session's first send on the normal ordered path.
+        while !self
+            .peers
+            .first()
+            .is_some_and(|peer| peer.flush == Some(SessionFlush::Initiator))
+            && self.offload_transport()
+        {}
         if self.device.tx.is_empty() {
             return;
         }
@@ -2139,46 +2270,7 @@ impl Stack {
                 self.peers[pi].cookie = None;
             }
 
-            let retry = self.peers[pi]
-                .hs
-                .as_ref()
-                .filter(|h| now >= h.retry_at)
-                .map(|h| {
-                    (
-                        h.attempt,
-                        h.started,
-                        h.max_attempts,
-                        h.hs.initiation().to_vec(),
-                    )
-                });
-            if let Some((attempt, started, max_attempts, initiation)) = retry {
-                // AWG 3.x: rekey_timeout / max_handshake_attempts ranges are
-                // re-picked per attempt cycle.
-                let rekey_timeout = self
-                    .cfg
-                    .awg
-                    .as_ref()
-                    .map(|a| awg::pick_secs(a.rekey_timeout, REKEY_TIMEOUT.as_secs()))
-                    .unwrap_or(REKEY_TIMEOUT);
-                if attempt >= max_attempts
-                    || (self
-                        .cfg
-                        .awg
-                        .as_ref()
-                        .and_then(|a| a.max_handshake_attempts)
-                        .is_none()
-                        && now.duration_since(started) >= REKEY_ATTEMPT_TIME)
-                {
-                    self.peers[pi].hs = None;
-                    self.peers[pi].pending.clear();
-                } else {
-                    self.send_handshake_init(pi, &initiation);
-                    if let Some(hs) = &mut self.peers[pi].hs {
-                        hs.attempt += 1;
-                        hs.retry_at = now + rekey_timeout + jitter();
-                    }
-                }
-            }
+            self.maintain_handshake(pi, now);
 
             // AWG 3.x: keychain expiry = reject_after_time.Hi. The lifetime
             // runs from initiation, like the reference's REJECT_AFTER_TIME:
@@ -2196,8 +2288,7 @@ impl Stack {
                 && let Some(since) = self.peers[pi].session_since
                 && now.duration_since(since) >= reject_after
             {
-                self.peers[pi].session = None;
-                self.peers[pi].session_since = None;
+                self.clear_session(pi);
             }
 
             let want_session = self.peers[pi].kick || !self.peers[pi].pending.is_empty();
@@ -2217,6 +2308,18 @@ impl Stack {
                 && now.duration_since(since) >= rekey_after
             {
                 self.start_hs(pi);
+            }
+
+            if self.peers[pi].flush == Some(SessionFlush::Initiator)
+                && self.peers[pi].session.is_some()
+            {
+                self.flush_pending(pi);
+                if self.peers[pi].flush == Some(SessionFlush::Initiator) {
+                    // Pending or newly emitted data can confirm this session.
+                    // Only send an empty transport if neither was available.
+                    self.peers[pi].flush = None;
+                    self.send_keepalive(pi);
+                }
             }
 
             if self.peers[pi].session.is_some()
@@ -2243,30 +2346,16 @@ impl Stack {
                     .last_sent
                     .is_none_or(|t| now.duration_since(t) >= interval);
                 if due && self.peers[pi].hs.is_none() {
-                    let confirm = self.seal_transport(pi, &[]);
-                    if let Some(msg) = confirm {
-                        self.send_raw(pi, &msg);
-                        self.wire_buffers.push(msg);
-                        self.peers[pi].last_sent = Some(Instant::now());
-                    }
+                    self.send_keepalive(pi);
                 }
             }
 
-            if self.peers[pi].flush && self.peers[pi].session.is_some() {
-                self.peers[pi].flush = false;
-                // Key confirmation: an empty transport packet right away.
-                let confirm = self.seal_transport(pi, &[]);
-                if let Some(msg) = confirm {
-                    self.send_raw(pi, &msg);
-                    self.wire_buffers.push(msg);
-                    self.peers[pi].last_sent = Some(Instant::now());
-                }
-                let pending: Vec<Vec<u8>> = std::mem::take(&mut self.peers[pi].pending)
-                    .into_iter()
-                    .collect();
-                for pkt in pending {
-                    let _ = self.xmit_to_peer(pi, pkt);
-                }
+            if self.peers[pi].flush == Some(SessionFlush::Responder)
+                && self.peers[pi].session.is_some()
+            {
+                self.peers[pi].flush = None;
+                self.send_keepalive(pi);
+                self.flush_pending(pi);
             }
         }
     }
@@ -3088,6 +3177,167 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handshake_confirmation_prefers_staged_data_then_ready_tcp() {
+        for (profile, prefix) in [(json!({}), 0), (json!({"s4": 16}), 16)] {
+            let (mut stack, sink) = compat_stack(profile).await;
+            let src = Ipv4Addr::new(10, 66, 66, 2);
+            let dst = Ipv4Addr::new(10, 66, 66, 1);
+            let queued = build_ipv4_udp(src, dst, 123, 456, b"staged");
+            assert!(stack.xmit_to_peer(0, queued.clone()).is_none());
+            let mut server = compat_session(&mut stack);
+            stack.iface.update_ip_addrs(|addrs| {
+                addrs.push(IpCidr::new(IpAddress::Ipv4(src), 24)).unwrap();
+            });
+            let (to_caller, _received) = mpsc::channel(1);
+            let (resp, _connected) = oneshot::channel();
+            stack.process_cmd(Cmd::TcpConnect {
+                id: 1,
+                dst: SocketAddr::from((dst, 443)),
+                to_caller,
+                stalled: Arc::new(AtomicBool::new(false)),
+                resp,
+            });
+            stack.poll_stack();
+            assert_eq!(stack.device.tx.len(), 1);
+            stack.flush_device_tx().await;
+            stack.maintain_peers().await;
+
+            let mut wire = [0; 512];
+            tokio::time::timeout(Duration::from_secs(2), async {
+                sink.recv(&mut wire).await.unwrap(); // initiation
+                let n = sink.recv(&mut wire).await.unwrap();
+                let data = server.open(&wire[prefix..n]).unwrap();
+                assert_eq!(noise::trim_ip_padding(&data), queued.as_slice());
+                assert_eq!(
+                    u64::from_le_bytes(wire[prefix + 8..prefix + 16].try_into().unwrap()),
+                    0
+                );
+
+                let n = sink.recv(&mut wire).await.unwrap();
+                let syn = server.open(&wire[prefix..n]).unwrap();
+                let (_, _, protocol, ip_len) = ip_info(&syn).unwrap();
+                assert_eq!(protocol, 6);
+                assert_ne!(syn[ip_len + 13] & 0x02, 0);
+                assert_eq!(
+                    u64::from_le_bytes(wire[prefix + 8..prefix + 16].try_into().unwrap()),
+                    1
+                );
+            })
+            .await
+            .unwrap();
+            assert!(stack.peers[0].pending.is_empty());
+            assert!(stack.peers[0].flush.is_none());
+            assert_eq!(
+                sink.try_recv(&mut wire).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_confirmation_sends_one_empty_packet_when_idle() {
+        let (mut stack, sink) = compat_stack(json!({})).await;
+        let mut server = compat_session(&mut stack);
+        // Even when a persistent keepalive is due, one transport suffices.
+        stack.maintain_peers().await;
+        stack.maintain_peers().await;
+
+        let mut wire = [0; 512];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            sink.recv(&mut wire).await.unwrap(); // initiation
+            let n = sink.recv(&mut wire).await.unwrap();
+            assert_eq!(n, 32);
+            assert!(server.open(&wire[..n]).unwrap().is_empty());
+            assert_eq!(u64::from_le_bytes(wire[8..16].try_into().unwrap()), 0);
+        })
+        .await
+        .unwrap();
+        assert!(stack.peers[0].flush.is_none());
+        assert_eq!(
+            sink.try_recv(&mut wire).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_timeout_rebuilds_initiation_and_retires_pending_index() {
+        let (mut stack, _sink) = compat_stack(json!({})).await;
+        compat_session(&mut stack);
+        let live_index = stack.peers[0].session.as_ref().unwrap().local_index;
+        assert!(stack.start_hs(0));
+        stack.peers[0].pending.push_back(vec![1, 2, 3]);
+
+        let previous = stack.peers[0].hs.as_ref().unwrap();
+        let previous_index = previous.hs.sender_index;
+        let started = previous.started;
+        let max_attempts = previous.max_attempts;
+        let due = previous.retry_at;
+        let server_secret = [2; 32];
+        let server_public =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(server_secret));
+        let initial = noise::process_initiation(
+            &server_secret,
+            server_public.as_bytes(),
+            previous.hs.initiation(),
+        )
+        .unwrap();
+        let (delayed_response, _) = noise::build_response(&initial, &server_secret, None, 2);
+
+        stack.maintain_handshake(0, due);
+        let current = stack.peers[0].hs.as_ref().unwrap();
+        assert_eq!(current.started, started);
+        assert_eq!(current.max_attempts, max_attempts);
+        assert_eq!(current.attempt, 2);
+        assert!(current.retry_at >= due + REKEY_TIMEOUT);
+        let current_index = current.hs.sender_index;
+        assert_ne!(current_index, previous_index);
+        assert_eq!(stack.index_peer.get(&current_index), Some(&0));
+        assert!(!stack.index_peer.contains_key(&previous_index));
+        assert_eq!(stack.index_peer.get(&live_index), Some(&0));
+        assert_eq!(
+            stack.peers[0].session.as_ref().unwrap().local_index,
+            live_index
+        );
+        assert_eq!(
+            stack.peers[0].pending.front().unwrap().as_slice(),
+            [1, 2, 3]
+        );
+        let retried = noise::process_initiation(
+            &server_secret,
+            server_public.as_bytes(),
+            current.hs.initiation(),
+        )
+        .unwrap();
+        assert_ne!(retried.e_pub, initial.e_pub);
+        let (response, _) = noise::build_response(&retried, &server_secret, None, 2);
+
+        let src = stack.peers[0].resolved.unwrap();
+        stack.on_response(&delayed_response, previous_index, src);
+        assert_eq!(
+            stack.peers[0].hs.as_ref().unwrap().hs.sender_index,
+            current_index
+        );
+        stack.on_response(&response, current_index, src);
+        assert!(stack.peers[0].hs.is_none());
+        assert_eq!(
+            stack.peers[0].session.as_ref().unwrap().local_index,
+            current_index
+        );
+        assert!(!stack.index_peer.contains_key(&live_index));
+
+        assert!(stack.start_hs(0));
+        let last_attempt = stack.peers[0].hs.as_mut().unwrap();
+        last_attempt.attempt = last_attempt.max_attempts;
+        let last_index = last_attempt.hs.sender_index;
+        let exhausted_at = last_attempt.retry_at;
+        stack.maintain_handshake(0, exhausted_at);
+        assert!(stack.peers[0].hs.is_none());
+        assert!(stack.peers[0].pending.is_empty());
+        assert!(!stack.index_peer.contains_key(&last_index));
+        assert_eq!(stack.index_peer.get(&current_index), Some(&0));
+    }
+
+    #[tokio::test]
     async fn udp_transport_padding_is_removed_for_ipv4_ipv6_and_protected_awg() {
         use base64::Engine;
         for protected in [false, true] {
@@ -3250,16 +3500,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn awg_compat_cookie_is_consumed_even_when_challenges_disabled() {
+    fn handshake_cookie_reply(stack: &Stack, cookie: &[u8; 16]) -> (u32, Vec<u8>) {
         use blake2::Digest;
         use chacha20poly1305::{
             KeyInit, XChaCha20Poly1305, XNonce,
             aead::{Aead, Payload},
         };
-        let (mut stack, _sink) =
-            compat_stack(json!({"disable_cookies":true,"rekey_timeout":50})).await;
-        stack.start_hs(0);
         let hs = &stack.peers[0].hs.as_ref().unwrap().hs;
         let index = hs.sender_index;
         let mut input = b"cookie--".to_vec();
@@ -3271,7 +3517,7 @@ mod tests {
             .encrypt(
                 XNonce::from_slice(&nonce),
                 Payload {
-                    msg: &[9; 16],
+                    msg: cookie,
                     aad: &hs.mac1(),
                 },
             )
@@ -3280,15 +3526,127 @@ mod tests {
         msg.extend_from_slice(&index.to_le_bytes());
         msg.extend_from_slice(&nonce);
         msg.extend_from_slice(&encrypted);
-        stack.on_cookie(&msg, index);
-        assert_eq!(stack.peers[0].cookie.unwrap().0, [9; 16]);
-        let delay = stack.peers[0]
-            .hs
-            .as_ref()
-            .unwrap()
-            .retry_at
-            .duration_since(Instant::now());
+        (index, msg)
+    }
+
+    fn assert_initiation_mac2(hs: &mut noise::Handshake, cookie: &[u8; 16]) {
+        let authenticated = hs.initiation().to_vec();
+        assert_ne!(&authenticated[authenticated.len() - 16..], &[0; 16]);
+        hs.set_cookie(cookie);
+        assert_eq!(hs.initiation(), authenticated);
+    }
+
+    #[tokio::test]
+    async fn awg_compat_cookie_is_consumed_even_when_challenges_disabled() {
+        let (mut stack, _sink) =
+            compat_stack(json!({"disable_cookies":true,"rekey_timeout":50})).await;
+        assert!(stack.start_hs(0));
+        let retry_at = stack.peers[0].hs.as_ref().unwrap().retry_at;
+        let (index, msg) = handshake_cookie_reply(&stack, &[9; 16]);
+        stack.on_cookie(&msg, index, Instant::now());
+        let cookie = stack.peers[0].cookie.unwrap();
+        assert_eq!(cookie.0, [9; 16]);
+        let pending = stack.peers[0].hs.as_ref().unwrap();
+        assert_eq!(pending.retry_at, retry_at);
+        assert_eq!(pending.attempt, 1);
+        assert_eq!(pending.hs.sender_index, index);
+        let delay = retry_at.duration_since(Instant::now());
         assert!(delay >= Duration::from_secs(49) && delay < Duration::from_secs(51));
+
+        stack.maintain_handshake(0, retry_at);
+        stack.on_cookie(&msg, index, retry_at);
+        assert_eq!(stack.peers[0].cookie, Some(cookie));
+        let fresh = &mut stack.peers[0].hs.as_mut().unwrap().hs;
+        assert_ne!(fresh.sender_index, index);
+        assert_initiation_mac2(fresh, &cookie.0);
+    }
+
+    #[tokio::test]
+    async fn awg_cookie_follow_up_is_bounded_when_scheduled_retry_cannot_use_cookie() {
+        for config in [
+            json!({"max_handshake_attempts":1, "rekey_timeout":5}),
+            json!({"rekey_timeout":100}),
+            json!({"max_handshake_attempts":3, "rekey_timeout":180}),
+        ] {
+            let (mut stack, _sink) = compat_stack(config).await;
+            let timeout = stack.handshake_timeout();
+            assert!(stack.start_hs(0));
+            let pending = stack.peers[0].hs.as_ref().unwrap();
+            let started = pending.started;
+            let max_attempts = pending.max_attempts;
+            let (first_index, first_reply) = handshake_cookie_reply(&stack, &[9; 16]);
+            let before = Instant::now();
+            stack.on_cookie(&first_reply, first_index, before);
+
+            let follow_up = stack.peers[0].hs.as_mut().unwrap();
+            assert!(follow_up.cookie_follow_up_sent);
+            assert_eq!(follow_up.started, started);
+            assert_eq!(follow_up.attempt, 1);
+            assert_eq!(follow_up.max_attempts, max_attempts);
+            let retry_at = follow_up.retry_at;
+            assert!(retry_at >= before + timeout);
+            assert_initiation_mac2(&mut follow_up.hs, &[9; 16]);
+
+            let (current_index, second_reply) = handshake_cookie_reply(&stack, &[10; 16]);
+            assert_ne!(current_index, first_index);
+            assert!(!stack.index_peer.contains_key(&first_index));
+            assert_eq!(stack.index_peer.get(&current_index), Some(&0));
+            stack.on_cookie(&second_reply, current_index, Instant::now());
+            assert_eq!(stack.peers[0].cookie.unwrap().0, [10; 16]);
+            let pending = stack.peers[0].hs.as_ref().unwrap();
+            assert_eq!(pending.retry_at, retry_at);
+            assert_eq!(pending.attempt, 1);
+            assert_eq!(pending.hs.sender_index, current_index);
+
+            stack.maintain_handshake(0, retry_at);
+            let pending = stack.peers[0].hs.as_ref();
+            if timeout > COOKIE_TTL {
+                let retry = pending.unwrap();
+                assert!(!retry.cookie_follow_up_sent);
+                assert_eq!(retry.attempt, 2);
+                let unauthenticated = retry.hs.initiation();
+                assert_eq!(&unauthenticated[unauthenticated.len() - 16..], &[0; 16]);
+
+                let (retry_index, new_challenge) = handshake_cookie_reply(&stack, &[11; 16]);
+                stack.on_cookie(&new_challenge, retry_index, retry_at);
+                let follow_up = stack.peers[0].hs.as_mut().unwrap();
+                assert!(follow_up.cookie_follow_up_sent);
+                assert_eq!(follow_up.started, started);
+                assert_eq!(follow_up.attempt, 2);
+                let follow_up_index = follow_up.hs.sender_index;
+                let follow_up_deadline = follow_up.retry_at;
+                assert_ne!(follow_up_index, retry_index);
+                assert!(!stack.index_peer.contains_key(&retry_index));
+                assert_initiation_mac2(&mut follow_up.hs, &[11; 16]);
+
+                let (_, repeated_challenge) = handshake_cookie_reply(&stack, &[12; 16]);
+                stack.on_cookie(&repeated_challenge, follow_up_index, retry_at);
+                let hs = stack.peers[0].hs.as_ref().unwrap();
+                assert_eq!(hs.hs.sender_index, follow_up_index);
+                assert_eq!(hs.retry_at, follow_up_deadline);
+                assert_eq!(hs.attempt, 2);
+
+                let server_secret = [2; 32];
+                let server_public =
+                    x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(server_secret));
+                let initiation = noise::process_initiation(
+                    &server_secret,
+                    server_public.as_bytes(),
+                    hs.hs.initiation(),
+                )
+                .unwrap();
+                let (response, _) = noise::build_response(&initiation, &server_secret, None, 2);
+                stack.on_response(&response, follow_up_index, stack.peers[0].resolved.unwrap());
+                assert!(stack.peers[0].hs.is_none());
+                assert_eq!(
+                    stack.peers[0].session.as_ref().unwrap().local_index,
+                    follow_up_index
+                );
+            } else {
+                assert!(pending.is_none());
+            }
+            assert!(!stack.index_peer.contains_key(&current_index));
+        }
     }
 
     #[tokio::test]
@@ -3343,7 +3701,7 @@ mod tests {
     async fn awg_compat_reactive_keepalive_deadline_send_and_cancel() {
         let (mut stack, _sink) = compat_stack(json!({"keepalive_timeout":30})).await;
         let mut server = compat_session(&mut stack);
-        stack.peers[0].flush = false;
+        stack.peers[0].flush = None;
         stack.peers[0].endpoint.keepalive = None;
         let data = build_ipv4_udp(
             Ipv4Addr::new(10, 66, 66, 1),

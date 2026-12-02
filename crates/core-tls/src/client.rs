@@ -37,6 +37,25 @@ fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+#[derive(Debug)]
+struct Tls12ServerHello;
+
+impl std::fmt::Display for Tls12ServerHello {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("the server selected TLS 1.2")
+    }
+}
+
+impl std::error::Error for Tls12ServerHello {}
+
+/// A parsed TLS 1.2 selection can inform a caller that still supports that
+/// version. The first ServerHello is unauthenticated.
+pub fn is_tls12_server_hello(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<Tls12ServerHello>())
+}
+
 /// The TLS 1.3 suites, and the hash each one runs its schedule with.
 fn suite_of(id: u16) -> io::Result<(CipherSuite, Hash)> {
     match id {
@@ -278,6 +297,31 @@ impl<'a> Handshake<'a> {
         }
     }
 
+    fn peer_selected_tls12(&self, hello: &ServerHello, record_version: &[u8]) -> bool {
+        self.reality.is_none()
+            && record_version == [0x03, 0x03]
+            && hello.supported_version.is_none()
+            && hello.key_share.is_none()
+            && hello.session_id_echo.len() <= 32
+            && !hello.random.ends_with(b"DOWNGRD\x01")
+            && !hello.random.ends_with(b"DOWNGRD\x00")
+            && self.offered.contains(&hello.cipher_suite)
+            && self.config.template.extensions.iter().any(|ext| {
+                let Ext::Static(0x002b, body) = ext else {
+                    return false;
+                };
+                body.get(1..).is_some_and(|versions| {
+                    versions
+                        .chunks_exact(2)
+                        .any(|version| version == [0x03, 0x03])
+                })
+            })
+            && core_crypto::provider().cipher_suites.iter().any(|suite| {
+                suite.version() == &rustls::version::TLS12
+                    && u16::from(suite.suite()) == hello.cipher_suite
+            })
+    }
+
     /// Read the server's hello and derive the handshake keys, refusing anything
     /// that is not an answer to the hello we actually sent.
     pub async fn read_server_hello(&mut self, stream: &mut (dyn Stream + '_)) -> io::Result<()> {
@@ -298,11 +342,38 @@ impl<'a> Handshake<'a> {
                 detail
             )));
         }
-        let framed = raw[5..].to_vec();
-        let message = messages::take_message(&mut framed.as_slice())?;
-        if message.kind != HANDSHAKE_SERVER_HELLO {
+        let record_version = [raw[1], raw[2]];
+        let mut framed = raw[5..].to_vec();
+        if framed.first() != Some(&HANDSHAKE_SERVER_HELLO) {
             return Err(bad("the first message is not a ServerHello"));
         }
+        // ServerHello has 38 fixed bytes, up to 32 bytes of session ID, and
+        // an optional 16-bit-length-prefixed extensions vector.
+        const MAX_SERVER_HELLO: usize = 38 + 32 + 2 + u16::MAX as usize;
+        loop {
+            if framed.len() >= 4 {
+                let len = messages::Reader::new(&framed[1..4]).u24()?;
+                if len > MAX_SERVER_HELLO {
+                    return Err(bad("ServerHello exceeds its maximum length"));
+                }
+                if framed.len() >= 4 + len {
+                    break;
+                }
+            }
+            let next = read_record(stream).await?;
+            if next[0] == ContentType::Alert as u8 {
+                return Err(alert(&next[5..]));
+            }
+            if next[0] != ContentType::Handshake as u8
+                || next[1..3] != record_version
+                || next.len() == 5
+            {
+                return Err(bad("invalid continuation record for ServerHello"));
+            }
+            framed.extend_from_slice(&next[5..]);
+        }
+        let mut remaining = framed.as_slice();
+        let message = messages::take_message(&mut remaining)?;
         let hello = ServerHello::parse(message.body)?;
         if hello.legacy_version != VERSION_1_3 {
             return Err(bad("ServerHello has the wrong legacy version"));
@@ -311,7 +382,13 @@ impl<'a> Handshake<'a> {
             return Err(bad("ServerHello chose a compression method"));
         }
         if hello.supported_version != Some(0x0304) {
+            if self.peer_selected_tls12(&hello, &record_version) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, Tls12ServerHello));
+            }
             return Err(bad("the server did not negotiate TLS 1.3"));
+        }
+        if !remaining.is_empty() {
+            return Err(bad("plaintext after the TLS 1.3 ServerHello"));
         }
         if hello.session_id_echo != self.session_id {
             return Err(bad("ServerHello echoed a different session id"));
@@ -338,7 +415,7 @@ impl<'a> Handshake<'a> {
         self.suite = suite;
         self.hash = hash;
         self.key_len = key_len;
-        self.transcript.extend_from_slice(&raw[5..]);
+        self.transcript.extend_from_slice(&framed);
 
         self.schedule = KeySchedule::new(hash, &[]);
         self.schedule
@@ -721,6 +798,55 @@ mod tests {
     use super::*;
     use crate::fingerprints;
     use crate::verify::AcceptsAnything;
+
+    #[tokio::test]
+    async fn server_hello_reassembles_records_for_tls13_and_tls12() {
+        let template = fingerprints::chrome();
+        for tls13 in [true, false] {
+            let mut handshake = Handshake::new(Config {
+                template: &template,
+                server_name: "localhost",
+                alpn: &[],
+                verifier: &AcceptsAnything,
+                reality: None,
+                fragment: false,
+                cipher_suites: Vec::new(),
+            })
+            .unwrap();
+            let mut body = VERSION_1_3.to_vec();
+            body.extend_from_slice(&[7; 32]);
+            if tls13 {
+                body.push(handshake.session_id().len() as u8);
+                body.extend_from_slice(handshake.session_id());
+                body.extend_from_slice(&[0x13, 0x01, 0]);
+                let mut extensions = vec![0, 0x2b, 0, 2, 3, 4, 0, 0x33, 0, 36, 0, 29, 0, 32];
+                let public =
+                    x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([11; 32]));
+                extensions.extend_from_slice(public.as_bytes());
+                body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+                body.extend_from_slice(&extensions);
+            } else {
+                body.extend_from_slice(&[0, 0xc0, 0x2f, 0]);
+            }
+            let mut framed = vec![HANDSHAKE_SERVER_HELLO];
+            framed.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+            framed.extend_from_slice(&body);
+            let (mut peer, mut client) = tokio::io::duplex(256);
+            // Split the handshake message header itself across two records.
+            for part in [&framed[..2], &framed[2..]] {
+                let record =
+                    record::plaintext_record(ContentType::Handshake, part, VERSION_1_3).unwrap();
+                peer.write_all(&record).await.unwrap();
+            }
+            let result = handshake.read_server_hello(&mut client).await;
+            if tls13 {
+                result.unwrap();
+                assert_eq!(handshake.transcript, framed);
+            } else {
+                assert!(is_tls12_server_hello(&result.unwrap_err()));
+            }
+        }
+    }
 
     /// A connection and the peer's sealer, on keys we made up.
     fn pair() -> (Connection, Sealer) {

@@ -20,6 +20,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
+// The embedded runtimes share a process-wide DNS resolver and log settings.
+static STAND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 
 /// Keep-alive period the tests run with, seconds.
@@ -319,6 +322,7 @@ async fn echo_once(socks: SocketAddr, echo: SocketAddr, within: Duration) -> Res
 
 #[tokio::test]
 async fn hot_reload_reuses_only_an_unchanged_xhttp_pool() {
+    let _stand_guard = STAND_LOCK.lock().await;
     tokio::time::timeout(Duration::from_secs(15), async {
         let echo = spawn_echo().await;
         let mut stand = stand("stream-one", keepalive_xmux()).await;
@@ -387,6 +391,7 @@ async fn hot_reload_reuses_only_an_unchanged_xhttp_pool() {
 
 #[tokio::test]
 async fn hot_reload_reopens_xhttp_when_a_dns_rule_set_changes() {
+    let _stand_guard = STAND_LOCK.lock().await;
     tokio::time::timeout(Duration::from_secs(15), async {
         let echo = spawn_echo().await;
         let mut stand = stand("stream-one", keepalive_xmux()).await;
@@ -460,6 +465,7 @@ async fn hot_reload_reopens_xhttp_when_a_dns_rule_set_changes() {
 
 #[tokio::test]
 async fn hot_reload_reopens_xhttp_when_the_hosts_file_changes() {
+    let _stand_guard = STAND_LOCK.lock().await;
     tokio::time::timeout(Duration::from_secs(15), async {
         let echo = spawn_echo().await;
         let mut stand = stand("stream-one", keepalive_xmux()).await;
@@ -521,6 +527,7 @@ async fn hot_reload_reopens_xhttp_when_the_hosts_file_changes() {
 
 #[tokio::test]
 async fn hot_reload_revalidates_dns_tls_before_opening_a_new_xhttp_stream() {
+    let _stand_guard = STAND_LOCK.lock().await;
     struct CaFile(std::path::PathBuf);
     impl Drop for CaFile {
         fn drop(&mut self) {
@@ -672,16 +679,19 @@ async fn recovers_after_silent_loss(mode: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn silent_pooled_connection_is_evicted_packet_up() {
+    let _stand_guard = STAND_LOCK.lock().await;
     recovers_after_silent_loss("packet-up").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn silent_pooled_connection_is_evicted_stream_one() {
+    let _stand_guard = STAND_LOCK.lock().await;
     recovers_after_silent_loss("stream-one").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn silent_pooled_connection_is_evicted_with_default_xmux() {
+    let _stand_guard = STAND_LOCK.lock().await;
     // no h_keep_alive_period: the 45 s default applies, so only check that
     // the pool does not hand the dead connection out forever within the
     // default window (45 s + 15 s)
@@ -700,6 +710,7 @@ async fn silent_pooled_connection_is_evicted_with_default_xmux() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reset_pooled_connection_is_replaced() {
+    let _stand_guard = STAND_LOCK.lock().await;
     let echo = spawn_echo().await;
     let stand = stand("packet-up", keepalive_xmux()).await;
     echo_once(stand.socks, echo, Duration::from_secs(5))
@@ -715,6 +726,7 @@ async fn reset_pooled_connection_is_replaced() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn healthy_idle_connection_is_pinged_and_reused() {
+    let _stand_guard = STAND_LOCK.lock().await;
     let echo = spawn_echo().await;
     let stand = stand("packet-up", keepalive_xmux()).await;
     echo_once(stand.socks, echo, Duration::from_secs(5))
@@ -765,6 +777,7 @@ async fn spawn_trickle(parts: usize, gap: Duration) -> SocketAddr {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_transfer_outlives_the_ping_timeout() {
+    let _stand_guard = STAND_LOCK.lock().await;
     // gaps longer than the keep-alive period, for longer than period + PING
     // timeout in total: PINGs go out in between and must not cut the session
     let parts = 8;
@@ -786,6 +799,7 @@ async fn slow_transfer_outlives_the_ping_timeout() {
 
 #[tokio::test]
 async fn configured_grpc_keep_alive_reopens_a_silent_connection_to_xray() {
+    let _stand_guard = STAND_LOCK.lock().await;
     let Some(xray) = std::env::var_os("XRAY_REF") else {
         return;
     };

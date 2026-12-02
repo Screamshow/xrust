@@ -90,9 +90,25 @@ impl HttpOut {
     }
 
     pub async fn connect(&self, target: &Target) -> io::Result<AnyStream> {
-        let tcp =
-            crate::outbound::dial::connect_tcp(self.server.as_str(), self.port, &self.dial).await?;
+        let dial =
+            || crate::outbound::dial::connect_tcp(self.server.as_str(), self.port, &self.dial);
+        let tcp = dial().await?;
+        // A browser profile needs the fingerprint-aware stack. Preserve the
+        // existing TLS path for unprofiled and explicitly TLS 1.2 proxies.
         let mut stream: AnyStream = match &self.tls {
+            Some(tls)
+                if tls.fingerprint().is_some() && tls.allows_tls13() && tls.reality().is_none() =>
+            {
+                match tls.establish(tcp, &[b"http/1.1"]).await {
+                    Err(error)
+                        if tls.allows_tls12()
+                            && core_tls::client::is_tls12_server_hello(&error) =>
+                    {
+                        Box::new(tls.connect_stream(dial().await?, &[]).await?)
+                    }
+                    result => result?,
+                }
+            }
             Some(tls) => Box::new(tls.connect_stream(tcp, &[]).await?),
             None => Box::new(tcp),
         };
@@ -279,5 +295,136 @@ impl Selector {
             return Err(io::Error::other("selector has no members"));
         };
         router.connect_udp_with_destination(*member, target).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_tls::rustls;
+    use serde_json::json;
+    use tokio::net::TcpListener;
+    use tokio_rustls::LazyConfigAcceptor;
+
+    fn check_hello(hello: rustls::server::ClientHello<'_>, expect_fingerprint: bool) {
+        let grease = hello.cipher_suites().iter().any(|suite| {
+            let id = u16::from(*suite);
+            id & 0x0f0f == 0x0a0a && (id >> 8) == (id & 0xff)
+        });
+        assert_eq!(grease, expect_fingerprint);
+        let offered = hello.alpn().map(Iterator::collect::<Vec<_>>);
+        let expected = expect_fingerprint.then(|| vec![b"http/1.1".as_slice()]);
+        assert_eq!(offered, expected);
+    }
+
+    #[tokio::test]
+    async fn http_connect_honors_the_tls_fingerprint_and_keeps_legacy_tls() {
+        core_tls::install_default_provider();
+        const CERT: &str = include_str!("../../../../tests/golden/certs/localhost.crt");
+        const KEY: &[u8] = include_bytes!("../../../../tests/golden/certs/localhost.key");
+        // Fingerprint, client max TLS 1.2, client min TLS 1.3, TLS 1.2-only peer.
+        for (fingerprint, tls12_only, require_tls13, peer_tls12_only) in [
+            (true, false, false, false),
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, false, true),
+            (true, false, true, true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut cfg = json!({
+                "server": "127.0.0.1",
+                "server_port": port,
+                "tls": {"enabled": true, "server_name": "localhost", "certificate": CERT},
+            });
+            if fingerprint {
+                cfg["tls"]["utls"] = json!({"enabled": true, "fingerprint": "chrome"});
+            }
+            if tls12_only {
+                cfg["tls"]["max_version"] = json!("1.2");
+            }
+            if require_tls13 {
+                cfg["tls"]["min_version"] = json!("1.3");
+            }
+
+            let server = tokio::spawn(async move {
+                let certs = rustls_pemfile::certs(&mut CERT.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                let mut key_pem = KEY;
+                let key = rustls_pemfile::private_key(&mut key_pem).unwrap().unwrap();
+                let versions: &[&rustls::SupportedProtocolVersion] = if peer_tls12_only {
+                    &[&rustls::version::TLS12]
+                } else {
+                    rustls::ALL_VERSIONS
+                };
+                let mut config = rustls::ServerConfig::builder_with_protocol_versions(versions)
+                    .with_no_client_auth()
+                    .with_single_cert(certs, key)
+                    .unwrap();
+                config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                // Force even a minimal ServerHello across multiple records.
+                config.max_fragment_size = Some(32);
+                let config = Arc::new(config);
+
+                let (socket, _) = listener.accept().await.unwrap();
+                let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), socket)
+                    .await
+                    .unwrap();
+                check_hello(start.client_hello(), fingerprint && !tls12_only);
+
+                let first = start.into_stream(Arc::clone(&config)).await;
+                let mut stream = if peer_tls12_only {
+                    assert!(first.is_err(), "the browser profile uses TLS 1.3");
+                    if require_tls13 {
+                        return;
+                    }
+                    let (second, _) = listener.accept().await.unwrap();
+                    let retry =
+                        LazyConfigAcceptor::new(rustls::server::Acceptor::default(), second)
+                            .await
+                            .unwrap();
+                    check_hello(retry.client_hello(), false);
+                    retry.into_stream(config).await.unwrap()
+                } else {
+                    first.unwrap()
+                };
+                if tls12_only || peer_tls12_only {
+                    assert_eq!(
+                        stream.get_ref().1.protocol_version(),
+                        Some(rustls::ProtocolVersion::TLSv1_2)
+                    );
+                }
+                let request =
+                    b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n";
+                let mut received = vec![0; request.len()];
+                stream.read_exact(&mut received).await.unwrap();
+                assert_eq!(received.as_slice(), request);
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\necho")
+                    .await
+                    .unwrap();
+            });
+
+            let proxy = HttpOut::build(cfg.as_object().unwrap(), "test").unwrap();
+            let target = Target::Domain("example.test".into(), 443);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let connected = proxy.connect(&target).await;
+                if require_tls13 {
+                    let Err(error) = connected else {
+                        panic!("a TLS 1.3-only client must reject a TLS 1.2-only proxy");
+                    };
+                    assert!(core_tls::client::is_tls12_server_hello(&error));
+                } else {
+                    let mut stream = connected.unwrap();
+                    let mut echoed = [0; 4];
+                    stream.read_exact(&mut echoed).await.unwrap();
+                    assert_eq!(&echoed, b"echo");
+                }
+                server.await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
     }
 }

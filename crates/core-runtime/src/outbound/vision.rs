@@ -75,6 +75,8 @@ static READ_POOL: crate::bufpool::Pool = crate::bufpool::Pool::new();
 /// TLS 1.3 application data, `TlsApplicationDataStart` in the reference. Its
 /// arrival is what takes the padding phase out.
 const TLS_APP_DATA: [u8; 3] = [0x17, 0x03, 0x03];
+/// TLS 1.3 compatibility ChangeCipherSpec, including its single payload byte.
+const TLS_COMPATIBILITY_CCS: [u8; 6] = [0x14, 0x03, 0x03, 0, 1, 1];
 
 /// Inner TLS record boundaries survive both TCP reads and Vision frame splits.
 /// Retain only a header and a byte count, never the application's record body.
@@ -128,6 +130,19 @@ impl WriteRecords {
             }
         }
         (at, false)
+    }
+
+    fn feed_coalesced_app_records(&mut self, mut batch: &[u8]) -> bool {
+        let mut count = 0;
+        while batch.starts_with(&TLS_APP_DATA) {
+            let (consumed, complete) = self.feed(batch);
+            if !complete {
+                return false;
+            }
+            batch = &batch[consumed..];
+            count += 1;
+        }
+        count >= 2 && batch.is_empty()
     }
 }
 
@@ -275,6 +290,7 @@ pub struct VisionStream {
     direct_write_pending: bool,
     server_hello: ServerHello,
     write_records: WriteRecords,
+    preserve_tls_batch: bool,
 }
 
 impl VisionStream {
@@ -299,7 +315,13 @@ impl VisionStream {
             direct_write_pending: false,
             server_hello: ServerHello::default(),
             write_records: WriteRecords::default(),
+            preserve_tls_batch: false,
         }
+    }
+
+    pub(super) fn with_tls_batch_padding(mut self, enabled: bool) -> Self {
+        self.preserve_tls_batch = enabled;
+        self
     }
 
     /// Whether this stream sits on a transport that can go Direct.
@@ -399,30 +421,28 @@ impl VisionStream {
     fn next_command(&mut self, content: &[u8]) -> u8 {
         let (_, application_end) = self.write_records.feed(content);
         self.saw_tls |= self.write_records.saw_handshake;
-        let command = if self.saw_tls && application_end {
-            // The negotiated inner TLS version/cipher qualifies uploads even
-            // when the peer has not sent its own Direct command yet.
-            if self.direct_read
-                || (self.server_hello.eligible
-                    && crate::inbound::supports_vision_direct(&mut self.inner))
-            {
-                self.direct_write_pending = true;
-                PADDING_DIRECT
-            } else {
-                PADDING_END
-            }
+        if self.saw_tls && application_end {
+            self.end_padding(true)
         } else if !self.saw_tls && self.packets_to_filter <= 1 {
             // traffic that never turned out to be TLS leaves the phase early, for
             // compatibility with receivers that gave up waiting
-            PADDING_END
+            self.end_padding(false)
         } else {
             PADDING_CONTINUE
-        };
-        if command != PADDING_CONTINUE {
-            self.padding = false;
-            self.server_hello.stop(false);
         }
-        command
+    }
+
+    fn end_padding(&mut self, application_end: bool) -> u8 {
+        // The negotiated inner TLS version/cipher qualifies uploads even
+        // when the peer has not sent its own Direct command yet.
+        let direct = application_end
+            && (self.direct_read
+                || (self.server_hello.eligible
+                    && crate::inbound::supports_vision_direct(&mut self.inner)));
+        self.direct_write_pending = direct;
+        self.padding = false;
+        self.server_hello.stop(false);
+        if direct { PADDING_DIRECT } else { PADDING_END }
     }
 
     /// `VisionConn.filterTLS`, run once per write on the way out.
@@ -433,6 +453,45 @@ impl VisionStream {
         if self.packets_to_filter > 0 {
             self.packets_to_filter -= 1;
         }
+    }
+
+    /// Xray tests the contents of a whole read before deciding to go Direct.
+    /// Apply that distinction to aligned input that fits one Vision frame.
+    fn coalesced_command(&mut self, batch: &[u8]) -> Option<u8> {
+        if !self.preserve_tls_batch
+            || !self.saw_tls
+            || !self.server_hello.eligible
+            || self.write_records.disabled
+            || self.write_records.header_len != 0
+        {
+            return None;
+        }
+        let mut records = self.write_records.clone();
+        if batch.starts_with(&TLS_COMPATIBILITY_CCS) {
+            // A CCS-prefixed batch may include encrypted Finished and
+            // subsequent data. Keep it padded and advance past each record.
+            let mut tail = batch;
+            while !tail.is_empty() {
+                let (consumed, _) = records.feed(tail);
+                if records.disabled {
+                    return None;
+                }
+                tail = &tail[consumed..];
+            }
+            if records.header_len != 0 {
+                return None;
+            }
+            self.filter(batch);
+            self.write_records = records;
+            return Some(PADDING_CONTINUE);
+        }
+        if !records.feed_coalesced_app_records(batch) {
+            return None;
+        }
+        // The entire all-application batch precedes the switch to raw writes.
+        self.filter(batch);
+        self.write_records = records;
+        Some(self.end_padding(true))
     }
 
     /// `VisionConn.unPadding` over `raw`, moving payload into `self.payload`.
@@ -669,11 +728,18 @@ impl AsyncWrite for VisionStream {
                 return std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
             }
             let take = Self::frame_take(buf);
-            // Preview the tiny parser state to limit the frame at a real inner
-            // record boundary, then commit it exactly once in next_command.
-            let (take, _) = this.write_records.clone().feed(&buf[..take]);
-            this.filter(&buf[..take]);
-            let command = this.next_command(&buf[..take]);
+            let (take, command) = if take == buf.len()
+                && let Some(command) = this.coalesced_command(buf)
+            {
+                (take, command)
+            } else {
+                // Preview the tiny parser state to limit the frame at a real inner
+                // record boundary, then commit it exactly once in next_command.
+                let (take, _) = this.write_records.clone().feed(&buf[..take]);
+                this.filter(&buf[..take]);
+                let command = this.next_command(&buf[..take]);
+                (take, command)
+            };
             this.build_frame(&buf[..take], command);
             this.pending = take;
         }
@@ -943,6 +1009,136 @@ mod tests {
             !VisionStream::is_tls_app_data(&record[..20]),
             "half a record is not a reason to stop padding"
         );
+    }
+
+    async fn read_test_frame(peer: &mut tokio::io::DuplexStream, first: bool) -> (u8, Vec<u8>) {
+        if first {
+            let mut id = [0; 16];
+            peer.read_exact(&mut id).await.unwrap();
+            assert_eq!(id, uuid());
+        }
+        let command = peer.read_u8().await.unwrap();
+        let content_len = usize::from(peer.read_u16().await.unwrap());
+        let padding_len = usize::from(peer.read_u16().await.unwrap());
+        let mut bytes = vec![0; content_len + padding_len];
+        peer.read_exact(&mut bytes).await.unwrap();
+        bytes.truncate(content_len);
+        (command, bytes)
+    }
+
+    #[tokio::test]
+    async fn keeps_one_coalesced_ccs_batch_padded_and_tracks_later_records() {
+        let finished = [0x17, 3, 3, 0, 2, 0xaa, 0xbb];
+        let first_app = [0x17, 3, 3, 0, 1, 0xcc];
+        let following_app = [0x17, 3, 3, 0, 1, 0xdd];
+        let (client, mut peer) = pair();
+        let mut client = client.with_tls_batch_padding(true);
+        client.saw_tls = true;
+        client
+            .server_hello
+            .feed(&handshake_record(&hello(0x1301, [3, 4])));
+        assert!(client.server_hello.eligible);
+
+        let batch = [
+            TLS_COMPATIBILITY_CCS.as_slice(),
+            finished.as_slice(),
+            first_app.as_slice(),
+        ]
+        .concat();
+        client.write_all(&batch).await.unwrap();
+        assert_eq!(
+            read_test_frame(&mut peer, true).await,
+            (PADDING_CONTINUE, batch)
+        );
+        client.write_all(&following_app).await.unwrap();
+        assert_eq!(
+            read_test_frame(&mut peer, false).await,
+            (PADDING_END, following_app.to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_or_partial_tail_after_ccs_keeps_the_existing_transition() {
+        let finished = [0x17, 3, 3, 0, 2, 0xaa, 0xbb];
+        let padded = [TLS_COMPATIBILITY_CCS.as_slice(), finished.as_slice()].concat();
+        let invalid = [0x17, 3, 3, 0, 0];
+        for split in [3, invalid.len()] {
+            let (client, mut peer) = pair();
+            let mut client = client.with_tls_batch_padding(true);
+            client.saw_tls = true;
+            client
+                .server_hello
+                .feed(&handshake_record(&hello(0x1301, [3, 4])));
+            let batch = [padded.as_slice(), &invalid[..split]].concat();
+
+            client.write_all(&batch).await.unwrap();
+            assert_eq!(
+                read_test_frame(&mut peer, true).await,
+                (PADDING_END, padded.clone())
+            );
+            client.write_all(&invalid[split..]).await.unwrap();
+            let mut raw = [0; 5];
+            peer.read_exact(&mut raw).await.unwrap();
+            assert_eq!(raw, invalid);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_separate_ccs_write_does_not_defer_the_next_complete_record() {
+        let (client, mut peer) = pair();
+        let mut client = client.with_tls_batch_padding(true);
+        client.saw_tls = true;
+        client
+            .server_hello
+            .feed(&handshake_record(&hello(0x1301, [3, 4])));
+        client.write_all(&TLS_COMPATIBILITY_CCS).await.unwrap();
+        assert_eq!(
+            read_test_frame(&mut peer, true).await,
+            (PADDING_CONTINUE, TLS_COMPATIBILITY_CCS.to_vec())
+        );
+        let finished = [0x17, 3, 3, 0, 2, 0xaa, 0xbb];
+        client.write_all(&finished).await.unwrap();
+        assert_eq!(
+            read_test_frame(&mut peer, false).await,
+            (PADDING_END, finished.to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn finishes_padding_with_all_complete_application_records_in_one_batch() {
+        let first = [0x17, 3, 3, 0, 1, 0xaa];
+        let second = [0x17, 3, 3, 0, 2, 0xbb, 0xcc];
+        let invalid = [0x17, 3, 3, 0, 0];
+        for suffix in [second.as_slice(), &second[..3], invalid.as_slice()] {
+            let (client, mut peer) = pair();
+            let mut client = client.with_tls_batch_padding(true);
+            client.saw_tls = true;
+            client
+                .server_hello
+                .feed(&handshake_record(&hello(0x1301, [3, 4])));
+            assert!(client.server_hello.eligible);
+
+            let batch = [first.as_slice(), suffix].concat();
+            client.write_all(&batch).await.unwrap();
+            let (command, padded) = read_test_frame(&mut peer, true).await;
+            assert_eq!(command, PADDING_END);
+            if suffix == second.as_slice() {
+                assert_eq!(padded, batch);
+            } else {
+                // A partial or malformed tail keeps the existing transition
+                // at the first complete record.
+                assert_eq!(padded, first);
+                let mut raw = vec![0; suffix.len()];
+                peer.read_exact(&mut raw).await.unwrap();
+                assert_eq!(raw.as_slice(), suffix);
+            }
+
+            let after = [0x17, 3, 3, 0, 1, 0xdd];
+            client.write_all(&after).await.unwrap();
+            let mut raw = [0; 6];
+            peer.read_exact(&mut raw).await.unwrap();
+            assert_eq!(raw, after);
+        }
     }
 
     /// No frame passes the reference's frame buffer, padding included, so no

@@ -64,6 +64,8 @@ jobs:
             target: aarch64-unknown-linux-musl
           - name: mipsel
             target: mipsel-unknown-linux-musl
+          - name: armv7
+            target: arm-unknown-linux-musleabihf
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,6 +108,8 @@ jobs:
         run: |
           if [ '${{ matrix.name }}' = mipsel ]; then
             bash scripts/build_mips_openwrt.sh
+          elif [ '${{ matrix.name }}' = armv7 ]; then
+            bash scripts/build_armv7_openwrt.sh
           else
             cargo build --locked -p core-cli --no-default-features --features forkop-client --release --target ${{ matrix.target }}
           fi
@@ -116,6 +120,12 @@ jobs:
           sudo bash scripts/install_ci_tools.sh qemu-user
           qemu-mipsel -cpu 24Kc -L "$MIPS_TOOLCHAIN" target/mipsel-unknown-linux-musl/release/xrust version
           python3 scripts/test_mips_runtime.py --qemu qemu-mipsel --sysroot "$MIPS_TOOLCHAIN" --binary target/mipsel-unknown-linux-musl/release/xrust
+
+      - name: Cortex-A9 executable smoke test
+        if: ${{ matrix.name == 'armv7' }}
+        run: |
+          sudo bash scripts/install_ci_tools.sh qemu-user
+          qemu-arm -cpu cortex-a9,neon=off,vfp-d32=off target/arm-unknown-linux-musleabihf/release/xrust version
 
       - name: Size budget
         shell: bash
@@ -167,7 +177,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
-          targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl
+          targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl,arm-unknown-linux-musleabihf
           components: rust-src
       - name: Install Lite build and runtime tools
         run: |
@@ -184,7 +194,7 @@ jobs:
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           echo "XRUST_UPX=$RUNNER_TEMP/upx-5.3.1-amd64_linux/upx" >> "$GITHUB_ENV"
       - name: Build and verify UPX-packed Xrust Lite
-        run: bash scripts/build_openwrt_lite.sh lite-binaries aarch64 x86_64 mipsel
+        run: bash scripts/build_openwrt_lite.sh lite-binaries aarch64 x86_64 mipsel armv7
       - name: Run the packed cores and verify Clash API
         env:
           XRUST_WORKERS: "1"
@@ -213,6 +223,7 @@ jobs:
               exit 1
             fi
           )
+          smoke qemu-arm -cpu cortex-a9,neon=off,vfp-d32=off "lite-binaries/rust-x-lite-armv7-v$VERSION"
           smoke qemu-aarch64 -cpu cortex-a53 "lite-binaries/rust-x-lite-aarch64-v$VERSION"
           smoke "lite-binaries/rust-x-lite-x86_64-v$VERSION"
           smoke qemu-mipsel -cpu 24Kc -L "$MIPS_TOOLCHAIN" "lite-binaries/rust-x-lite-mipsel-v$VERSION"
@@ -224,7 +235,7 @@ jobs:
         env:
           VERSION: ${{ needs.check-version.outputs.version }}
         run: |
-          sudo env SOURCE_DATE_EPOCH=0 python3 scripts/package_openwrt.py --lite --cpus aarch64,x86_64,mipsel \
+          sudo env SOURCE_DATE_EPOCH=0 python3 scripts/package_openwrt.py --lite --cpus aarch64,x86_64,mipsel,armv7 \
             --upx "$XRUST_UPX" --binaries lite-binaries --output openwrt-lite --apk-tool "$APK_TOOL" \
             --version "$VERSION" --source-commit "$(git rev-parse HEAD)"
           (cd openwrt-lite && sha256sum --check OPENWRT-SHA256SUMS)
@@ -256,7 +267,7 @@ jobs:
         run: |
           tag="${{ inputs.tag || github.ref_name }}"
           for archive in artifacts/*.tar.gz; do tar -xzf "$archive" -C artifacts; done
-          sudo python3 scripts/package_openwrt.py --binaries artifacts --output artifacts --apk-tool "$APK_TOOL" --version "${tag#rust-x-v}" --source-commit "$(git rev-parse HEAD)"
+          sudo python3 scripts/package_openwrt.py --cpus aarch64,x86_64,mipsel,armv7 --binaries artifacts --output artifacts --apk-tool "$APK_TOOL" --version "${tag#rust-x-v}" --source-commit "$(git rev-parse HEAD)"
           cat artifacts/OPENWRT-SHA256SUMS > artifacts/openwrt.sha256
           rm artifacts/OPENWRT-SHA256SUMS
       - name: One checksum file for everything
