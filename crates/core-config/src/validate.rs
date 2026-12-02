@@ -249,6 +249,7 @@ const KNOWN_OUTBOUND_TYPES: &[&str] = &[
     "selector",
     "urltest",
     "http",
+    "socks",
     "vless",
     "trojan",
     "hysteria2",
@@ -417,6 +418,7 @@ const LEGACY_INBOUND_ERROR: &str = "legacy inbound fields are deprecated in sing
 /// carrying a plain-string `server` (snell/anytls/masque validate their own).
 const SERVER_OUT_BASES: &[(&str, &str)] = &[
     ("http", "HTTPOutboundOptions"),
+    ("socks", "SOCKSOutboundOptions"),
     ("vless", "VLESSOutboundOptions"),
     ("trojan", "TrojanOutboundOptions"),
     ("hysteria", "HysteriaOutboundOptions"),
@@ -1112,6 +1114,7 @@ const HY2_IN_FIELDS: &[&str] = &[
 ];
 
 const HTTP_OUT_FIELDS: &[&str] = &["username", "password", "path", "headers"];
+const SOCKS_OUT_FIELDS: &[&str] = &["version", "username", "password"];
 const VLESS_OUT_FIELDS: &[&str] = &[
     "uuid",
     "flow",
@@ -3832,7 +3835,7 @@ pub fn validate(root: &Value) -> Result<(), String> {
                             | "fptn"
                             | "openvpn"
                             | "openvpn-client"
-                    ) || (section == "outbounds" && ty == "socks")
+                    )
                         // the trojan client is in; a trojan server is not
                         || (section != "outbounds" && ty == "trojan");
                     if removed {
@@ -5505,6 +5508,47 @@ fn validate_trojan_client(i: usize, obj: &Map<String, Value>) -> Result<(), Stri
     Ok(())
 }
 
+fn validate_socks5_outbound(obj: &Map<String, Value>, at: &str) -> Result<(), String> {
+    if obj
+        .get("version")
+        .and_then(Value::as_str)
+        .is_some_and(|version| !matches!(version, "" | "5"))
+    {
+        return Err(format!("{at}: only SOCKS version 5 is supported"));
+    }
+    if obj
+        .get("server")
+        .and_then(Value::as_str)
+        .is_none_or(|server| server.trim().is_empty())
+    {
+        return Err(format!("{at}.server: expected a nonempty server address"));
+    }
+    if obj
+        .get("server_port")
+        .and_then(Value::as_u64)
+        .is_none_or(|port| !(1..=u64::from(u16::MAX)).contains(&port))
+    {
+        return Err(format!("{at}.server_port: expected a port from 1 to 65535"));
+    }
+    let credential_len = |key| obj.get(key).and_then(Value::as_str).map_or(0, str::len);
+    match (credential_len("username"), credential_len("password")) {
+        (0, 0) | (1..=255, 1..=255) => {}
+        _ => {
+            return Err(format!(
+                "{at}: SOCKS5 authentication requires both username and password, each 1 to 255 bytes"
+            ));
+        }
+    }
+    if obj
+        .get("detour")
+        .and_then(Value::as_str)
+        .is_some_and(|detour| !detour.is_empty())
+    {
+        return Err(format!("{at}: SOCKS5 outbound detour is not supported"));
+    }
+    Ok(())
+}
+
 /// Listable[string] → joined content (reference `strings.Join(list, "\n")`).
 fn validate_xhttp_client_tls(tls: Option<&Value>, at: &str) -> Result<(), String> {
     let Some(tls) = tls.filter(|tls| tls_enabled(Some(tls))) else {
@@ -5919,6 +5963,7 @@ fn validate_plain_out_decode(
     let at = format!("outbounds[{i}]");
     let (protocol, go_base, has_tls, has_quic): (&[&str], &str, bool, bool) = match ty {
         "http" => (HTTP_OUT_FIELDS, "HTTPOutboundOptions", true, false),
+        "socks" => (SOCKS_OUT_FIELDS, "SOCKSOutboundOptions", false, false),
         "vless" => (VLESS_OUT_FIELDS, "VLESSOutboundOptions", true, false),
         "trojan" => (TROJAN_OUT_FIELDS, "TrojanOutboundOptions", true, false),
         "hysteria" => (HYSTERIA_OUT_FIELDS, "HysteriaOutboundOptions", true, true),
@@ -5938,6 +5983,7 @@ fn validate_plain_out_decode(
 
     let strings: &[&str] = match ty {
         "http" => &["username", "password", "path"],
+        "socks" => &["version", "username", "password"],
         "vless" => &["uuid", "flow", "encryption", "packet_encoding"],
         "trojan" => &["password"],
         "ssh" => &[
@@ -6306,7 +6352,7 @@ fn validate_outbound(
     match ty {
         "hysteria2" => validate_hy2_out_decode(i, obj)?,
         "masque" => validate_masque_out_decode(i, obj)?,
-        "http" | "vless" | "trojan" | "hysteria" | "ssh" => {
+        "http" | "socks" | "vless" | "trojan" | "hysteria" | "ssh" => {
             validate_plain_out_decode(i, ty, tag, obj)?;
             if ty == "vless" {
                 validate_vless_encryption(i, obj)?;
@@ -6314,6 +6360,9 @@ fn validate_outbound(
             }
             if ty == "trojan" {
                 validate_trojan_client(i, obj)?;
+            }
+            if ty == "socks" {
+                validate_socks5_outbound(obj, &at)?;
             }
         }
         "direct" => validate_direct_out_decode(i, tag, obj)?,

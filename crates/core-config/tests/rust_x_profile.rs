@@ -52,8 +52,6 @@ fn rust_x_rejects_removed_protocols_at_check_time() {
             );
         }
     }
-    let error = check_str(r#"{"outbounds":[{"type":"socks"}]}"#).unwrap_err();
-    assert!(error.contains("excluded from Rust X"));
     // the trojan client is in, a trojan server is not
     for section in ["inbounds", "endpoints"] {
         let config = serde_json::json!({section: [{"type": "trojan"}]});
@@ -62,6 +60,53 @@ fn rust_x_rejects_removed_protocols_at_check_time() {
             error.contains("protocol \"trojan\" is excluded from Rust X"),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn socks5_check_accepts_only_supported_outbound_options() {
+    let check = |options: serde_json::Value| {
+        let mut outbound = serde_json::json!({
+            "type": "socks", "tag": "proxy", "server": "127.0.0.1", "server_port": 1080
+        });
+        outbound
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        check_str(&serde_json::json!({"outbounds": [outbound]}).to_string())
+    };
+    use serde_json::json;
+    for options in [
+        json!({}),
+        json!({"version": "5", "username": "u+ser", "password": "p@ss"}),
+        json!({"version": "5", "username": "", "password": ""}),
+        json!({"username": "x".repeat(255), "password": "y".repeat(255)}),
+    ] {
+        check(options).unwrap();
+    }
+    for (options, reason) in [
+        (json!({"version": "4"}), "only SOCKS version 5"),
+        (json!({"version": "4a"}), "only SOCKS version 5"),
+        (json!({"version": 5}), "version"),
+        (
+            json!({"username": "u"}),
+            "requires both username and password",
+        ),
+        (
+            json!({"password": "p"}),
+            "requires both username and password",
+        ),
+        (
+            json!({"username": "я".repeat(128), "password": "p"}),
+            "255 bytes",
+        ),
+        (json!({"server": ""}), "nonempty server"),
+        (json!({"server_port": 0}), "65535"),
+        (json!({"detour": "other"}), "SOCKS5 outbound detour"),
+        (json!({"udp_over_tcp": true}), "unknown field"),
+    ] {
+        let error = check(options).unwrap_err();
+        assert!(error.contains(reason), "{error}");
     }
 }
 
