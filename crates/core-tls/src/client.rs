@@ -311,9 +311,7 @@ impl<'a> Handshake<'a> {
                     return false;
                 };
                 body.get(1..).is_some_and(|versions| {
-                    versions
-                        .chunks_exact(2)
-                        .any(|version| version == [0x03, 0x03])
+                    versions.as_chunks::<2>().0.contains(&[0x03, 0x03])
                 })
             })
             && core_crypto::provider().cipher_suites.iter().any(|suite| {
