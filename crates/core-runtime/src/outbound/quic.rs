@@ -996,11 +996,11 @@ mod salamander_gso_tests {
 /// Gecko obfuscation: the salamander framing plus a fragmentation layer, from
 /// `sing-quic/hysteria2/gecko.go`.
 ///
-/// A packet whose first byte has the fragment flag set is split into 2..=8
-/// chunks, each prefixed with `[flag][msg id][index<<4 | count][pad_len:u16]`
-/// and padded with random bytes so the datagram looks like ordinary traffic.
-/// The receiver reassembles by message id until every chunk arrived.
+/// A datagram starting with a QUIC long header is split into 2..=8 chunks,
+/// each prefixed with `[flag][msg id][index<<4 | count][pad_len:u16]`
+/// and padded with random bytes. The receiver reassembles by message ID.
 const GECKO_FRAGMENT_FLAG: u8 = 0x80;
+const QUIC_LONG_HEADER_FLAG: u8 = 0x80;
 const GECKO_HEADER_LEN: usize = 5;
 const GECKO_MIN_CHUNKS: usize = 2;
 const GECKO_MAX_CHUNKS: usize = 8;
@@ -1289,8 +1289,18 @@ pub(crate) async fn spawn_hop_relay(
             let Ok(n) = sock_ep_up.recv(&mut buf).await else {
                 break;
             };
+            let datagram = &buf[..n];
+            if gecko.is_some() && datagram.is_empty() {
+                continue;
+            }
             let dst = *target_up.read().unwrap();
-            if let Some((min_packet, max_packet)) = gecko {
+            // Xray Gecko fragments datagrams starting with a QUIC long header.
+            // Short-header traffic uses the ordinary Salamander format.
+            if let Some((min_packet, max_packet)) = gecko
+                && datagram
+                    .first()
+                    .is_some_and(|byte| byte & QUIC_LONG_HEADER_FLAG != 0)
+            {
                 let min_p = if min_packet == 0 {
                     GECKO_DEFAULT_MIN_PACKET
                 } else {
@@ -1302,7 +1312,7 @@ pub(crate) async fn spawn_hop_relay(
                     max_packet
                 };
                 message_id = message_id.wrapping_add(1);
-                for frame in gecko_frames(&buf[..n], message_id, min_p, max_p) {
+                for frame in gecko_frames(datagram, message_id, min_p, max_p) {
                     let packet = if let Some(ref pw) = pw_up {
                         salamander_seal(pw, &frame)
                     } else {
@@ -1313,11 +1323,11 @@ pub(crate) async fn spawn_hop_relay(
                     }
                 }
             } else if let Some(ref pw) = pw_up {
-                salamander_seal_into(pw, &buf[..n], &mut sealed);
+                salamander_seal_into(pw, datagram, &mut sealed);
                 if sock_srv_up.send_to(&sealed, dst).await.is_err() {
                     break;
                 }
-            } else if sock_srv_up.send_to(&buf[..n], dst).await.is_err() {
+            } else if sock_srv_up.send_to(datagram, dst).await.is_err() {
                 break;
             }
         }
@@ -1791,6 +1801,55 @@ mod tests {
             reassembler.accept(&[0x40, 1, 2, 3]).expect("plain"),
             vec![0x40, 1, 2, 3]
         );
+    }
+
+    #[tokio::test]
+    async fn gecko_relay_fragments_only_long_header_datagrams() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let password = b"gecko-test";
+            let endpoint = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let relay = spawn_gecko_relay(
+                server.local_addr().unwrap(),
+                password.to_vec(),
+                endpoint.local_addr().unwrap(),
+                512,
+                1200,
+            )
+            .await
+            .unwrap();
+            let mut buf = [0; 2048];
+            let short = [0x40; 97];
+
+            endpoint.send_to(&[], relay.local).await.unwrap();
+            endpoint.send_to(&short, relay.local).await.unwrap();
+            let (n, relay_server) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, short.len() + 8);
+            assert_eq!(salamander_open(password, &buf[..n]).unwrap(), short);
+
+            let long = [0xc0; 1250];
+            endpoint.send_to(&long, relay.local).await.unwrap();
+            let mut reassembler = GeckoReassembler::new();
+            loop {
+                let (n, _) = server.recv_from(&mut buf).await.unwrap();
+                assert!((512..=1200).contains(&n));
+                let frame = salamander_open(password, &buf[..n]).unwrap();
+                assert_eq!(frame[0], GECKO_FRAGMENT_FLAG);
+                if let Some(datagram) = reassembler.accept(&frame) {
+                    assert_eq!(datagram, long);
+                    break;
+                }
+            }
+
+            server
+                .send_to(&salamander_seal(password, &short), relay_server)
+                .await
+                .unwrap();
+            let (n, _) = endpoint.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], short.as_slice());
+        })
+        .await
+        .expect("Gecko relay traffic timed out");
     }
 
     #[test]
