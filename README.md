@@ -1,17 +1,19 @@
-Изменения upstream перенесены выборочно; сокращённый
-профиль пакетов описан в [docs/RUST-X.md](docs/RUST-X.md). Протоколы вне
-этого профиля удалены из исходников, поэтому обычная Cargo-сборка совпадает с
-пакетной (`--no-default-features --features rust-x`). Числа и возможности в
-унаследованной документации ниже относятся к upstream, если не указано иначе.
+Xrust — прокси-ядро на Rust для Forkop X 3.x. Профили сборки и
+поддерживаемые протоколы описаны в [docs/RUST-X.md](docs/RUST-X.md).
+Пакеты OpenWrt используют профили `forkop-client` для Xrust и
+`forkop-client-lite` для Xrust Lite. Сборка Cargo по умолчанию использует
+профиль `full` с серверными входами VLESS и Hysteria2.
 
-Исходящие протоколы профиля: VLESS (с Vision), Trojan (только клиент),
-Hysteria2, WireGuard/AmneziaWG, MASQUE, Tailscale и HTTP; транспорты и
-TLS/uTLS/REALITY общие для VLESS и Trojan.
+Исходящие протоколы: VLESS (с Vision), Trojan (только клиент), Hysteria2,
+WireGuard/AmneziaWG, HTTP/HTTPS CONNECT и SOCKS5. VLESS и Trojan используют
+общие транспорты и параметры TLS/uTLS/REALITY. В обычной клиентской сборке
+также доступны MASQUE, Tailscale и XHTTP поверх HTTP/3.
 
-Поддерживаемые платформы: **OpenWrt x86_64 и aarch64_cortex-a53**.
-CI выполняет Linux-тесты и статические musl-сборки этих двух архитектур.
-Другие ОС и архитектуры не входят в поддержку нашего форка.
+Пакеты APK и IPK собираются для OpenWrt
+**x86_64, aarch64_generic, aarch64_cortex-a53, aarch64_cortex-a73,
+mipsel_24kc и arm_cortex-a9_vfpv3-d16**.
+Подробности — в [руководстве по пакетам](docs/OPENWRT-PACKAGES.md).
 
 ## 📜 Лицензия
 
-**[GPL-3.0-only](LICENSE)**, унаследована от sing-box и sing-box-lx. не аффилированная с SagerNet или Leadaxe. Авторские права на протоколы и спецификации sing-box принадлежат их законным авторам.
+**[GPL-3.0-only](LICENSE)**. Сведения об авторстве сохранены в исходниках.
