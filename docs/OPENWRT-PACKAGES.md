@@ -8,6 +8,10 @@ SRS rule sets, and supported proxy outbounds and tunnel endpoints remain enabled
 Use the default Cargo features to build the standalone executable with server
 listeners.
 
+Xrust Lite uses the `forkop-client-lite` profile and ships as `rust-x-lite`
+with a UPX-packed executable. See [Xrust profiles](RUST-X.md) for the
+capability differences.
+
 Packages for Forkop 3 ship the native executable at `/usr/bin/xrust`.
 `xrust version` reports `xrust version <release>` and the capability lines
 used by Forkop. The manifest sets `minimum_forkop_major: 3`. Forkop manages
@@ -21,7 +25,8 @@ provide the legacy layout when rolling back to 2.7.6.
 
 Supported package architectures are
 `aarch64_generic`, `aarch64_cortex-a53`, `aarch64_cortex-a73`, `x86_64` and
-`mipsel_24kc`, each in APK and IPK. MIPS additionally requires the firmware's
+`mipsel_24kc`, plus `arm_cortex-a9_vfpv3-d16` (ARMv7), each in APK and IPK.
+MIPS additionally requires the firmware's
 `libc` and `libgcc`; no foreign firmware dependencies are bundled. MIPS uses
 MIPS32r2 O32 little-endian soft-float. See
 [preparation and hardware limitations](mipsel-openwrt-preparation-2026-10-29.md).
