@@ -27,6 +27,7 @@ const KNOWN_TOP_LEVEL: &[&str] = &[
     "services",
     "experimental",
     "http_clients",
+    "xray_observatories",
     "network_namespaces",
 ];
 
@@ -248,6 +249,7 @@ const KNOWN_OUTBOUND_TYPES: &[&str] = &[
     "block",
     "selector",
     "urltest",
+    "xray_balancer",
     "http",
     "socks",
     "vless",
@@ -4034,6 +4036,10 @@ pub fn validate(root: &Value) -> Result<(), String> {
         }
     }
 
+    crate::xray_observatory::parse_registry(root.get("xray_observatories"), |tag| {
+        outbound_tags.contains(tag)
+    })?;
+
     // reference: decode-time shape of `route.default_domain_resolver`.
     let mut ddr_tag: Option<String> = None;
     if let Some(route) = root.get("route")
@@ -4055,6 +4061,7 @@ pub fn validate(root: &Value) -> Result<(), String> {
         ));
     }
 
+    crate::xray_balancer::validate_references(root)?;
     Ok(())
 }
 

@@ -18,3 +18,5 @@ pub mod urltest;
 pub mod vision;
 pub mod vless_enc;
 pub mod wireguard;
+pub mod xray_balancer;
+pub(crate) mod xray_observatory;

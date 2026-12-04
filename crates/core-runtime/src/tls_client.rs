@@ -1124,8 +1124,12 @@ pub(crate) fn parse_short_id(value: &str) -> Result<Vec<u8>, String> {
 /// independent of the proxy node's TLS/REALITY options. Embedded Mozilla
 /// roots also work on OpenWrt without a system CA package. Additional roots
 /// use the existing top-level certificate configuration.
-pub(crate) fn probe_connector(root: &Value) -> anyhow::Result<TlsConnector> {
+pub(crate) fn probe_connector(
+    root: &Value,
+    h2_connectivity: bool,
+) -> anyhow::Result<(TlsConnector, Option<TlsConnector>, [u8; 32])> {
     let mut roots = core_tls::verify::WebpkiVerifier::shared_mozilla_store();
+    let mut additional_roots = blake3::Hasher::new();
     if let Some(options) = root.get("certificate") {
         for field in ["certificate", "certificate_path"] {
             let Some(value) = options.get(field).filter(|v| !v.is_null()) else {
@@ -1162,6 +1166,8 @@ pub(crate) fn probe_connector(root: &Value) -> anyhow::Result<TlsConnector> {
                     "certificate.{field}: no PEM certificates"
                 );
                 for cert in parsed {
+                    additional_roots.update(&(cert.len() as u64).to_le_bytes());
+                    additional_roots.update(cert.as_ref());
                     Arc::make_mut(&mut roots).add(cert)?;
                 }
             }
@@ -1171,7 +1177,17 @@ pub(crate) fn probe_connector(root: &Value) -> anyhow::Result<TlsConnector> {
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(config)))
+    let connectivity = h2_connectivity.then(|| {
+        let mut config = config.clone();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        config.resumption = rustls::client::Resumption::default();
+        TlsConnector::from(Arc::new(config))
+    });
+    Ok((
+        TlsConnector::from(Arc::new(config)),
+        connectivity,
+        *additional_roots.finalize().as_bytes(),
+    ))
 }
 
 /// Authenticate an HTTPS server (URLTest site or download), including its name
@@ -1181,9 +1197,19 @@ pub(crate) async fn wrap_probe(
     server_name: &str,
     connector: &TlsConnector,
 ) -> io::Result<AnyStream> {
+    Ok(Box::new(
+        connect_probe_tls(stream, server_name, connector).await?,
+    ))
+}
+
+pub(crate) async fn connect_probe_tls(
+    stream: AnyStream,
+    server_name: &str,
+    connector: &TlsConnector,
+) -> io::Result<tokio_rustls::client::TlsStream<AnyStream>> {
     let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
         .map_err(|_| io::Error::other(format!("invalid probe server_name {server_name:?}")))?;
-    Ok(Box::new(connector.connect(name, stream).await?))
+    connector.connect(name, stream).await
 }
 
 fn load_pem_certs(

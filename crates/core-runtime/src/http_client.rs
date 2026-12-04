@@ -10,10 +10,13 @@
 use std::io;
 use std::time::Duration;
 
+use base64::Engine as _;
+use core_config::probe_url::ProbeUrl;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::inbound::AnyStream;
+use crate::outbound::transport::browser;
 use crate::route::Target;
 use crate::tls_client::TlsOptions;
 
@@ -61,14 +64,18 @@ impl Url {
         } else {
             raw
         };
-        let parsed = core_config::probe_url::ProbeUrl::parse(raw)
-            .ok_or_else(|| io::Error::other("invalid HTTP URL"))?;
-        Ok(Self {
+        ProbeUrl::parse(raw)
+            .map(Self::from_probe_url)
+            .ok_or_else(|| io::Error::other("invalid HTTP URL"))
+    }
+
+    fn from_probe_url(parsed: ProbeUrl) -> Self {
+        Self {
             secure: parsed.tls,
             host: parsed.host,
             port: parsed.port,
             path: parsed.path,
-        })
+        }
     }
 
     pub fn authority(&self) -> String {
@@ -95,12 +102,21 @@ impl Url {
         if location.contains("://") {
             return Url::parse(location);
         }
-        let base = if self.secure { "https" } else { "http" };
+        let base = self.scheme();
         if let Some(rest) = location.strip_prefix("//") {
             return Url::parse(&format!("{base}://{rest}"));
         }
+        Url::parse(&self.resolve_relative(location))
+    }
+
+    fn scheme(&self) -> &str {
+        if self.secure { "https" } else { "http" }
+    }
+
+    fn resolve_relative(&self, location: &str) -> String {
+        let origin = format!("{}://{}", self.scheme(), self.authority());
         if location.starts_with('/') {
-            return Url::parse(&format!("{base}://{}{location}", self.authority()));
+            return format!("{origin}{location}");
         }
         if location.starts_with(['?', '#']) || location.is_empty() {
             let path = if location.starts_with('?') {
@@ -108,17 +124,53 @@ impl Url {
             } else {
                 &self.path
             };
-            return Url::parse(&format!("{base}://{}{path}{location}", self.authority()));
+            return format!("{origin}{path}{location}");
         }
         let base_path = self.path.split('?').next().unwrap_or("/");
         let directory = match base_path.rfind('/') {
             Some(at) => &base_path[..=at],
             None => "/",
         };
-        Url::parse(&format!(
-            "{base}://{}{directory}{location}",
-            self.authority()
-        ))
+        format!("{origin}{directory}{location}")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct XrayProbeUrl {
+    pub(crate) destination: Url,
+    authorization: Option<String>,
+}
+
+impl XrayProbeUrl {
+    pub(crate) fn parse(raw: &str) -> io::Result<Self> {
+        let (destination, credentials) = ProbeUrl::parse_with_userinfo(raw)
+            .ok_or_else(|| io::Error::other("invalid HTTP probe URL"))?;
+        Ok(Self {
+            destination: Url::from_probe_url(destination),
+            authorization: credentials
+                .map(|value| base64::engine::general_purpose::STANDARD.encode(value)),
+        })
+    }
+
+    pub(crate) fn join(&self, location: &str) -> io::Result<Self> {
+        if let Some(rest) = location.strip_prefix("//") {
+            return Self::parse(&format!("{}://{rest}", self.destination.scheme()));
+        }
+        if location.split_once(':').is_some_and(|(scheme, _)| {
+            let mut bytes = scheme.bytes();
+            bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+                && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+        }) {
+            return Self::parse(location);
+        }
+        // A relative reference inherits the URL's userinfo in Go. A redirect
+        // with its own authority carries only credentials explicitly supplied
+        // in that new URL.
+        let mut next = Self::parse(&self.destination.resolve_relative(location))?;
+        if next.destination.same_origin(&self.destination) {
+            next.authorization.clone_from(&self.authorization);
+        }
+        Ok(next)
     }
 }
 
@@ -294,27 +346,38 @@ async fn read_response(stream: &mut AnyStream) -> io::Result<Response> {
     read_response_limited(stream, MAX_BODY).await
 }
 
-/// Read one response; the body, however it is framed, is bounded by `limit`.
-async fn read_response_limited(stream: &mut AnyStream, limit: usize) -> io::Result<Response> {
-    let mut buffer = Vec::with_capacity(8 * 1024);
+async fn read_response_head_bytes(
+    stream: &mut AnyStream,
+    mut buffer: Vec<u8>,
+    find_boundary: impl Fn(&[u8]) -> Option<(usize, usize)>,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let mut chunk = [0u8; 8 * 1024];
-    // head
-    let head_end = loop {
+    loop {
+        if let Some((head_end, body_start)) = find_boundary(&buffer) {
+            let body = buffer.split_off(body_start);
+            buffer.truncate(head_end);
+            return Ok((buffer, body));
+        }
+        if buffer.len() > 64 * 1024 {
+            return Err(io::Error::other("response head too large"));
+        }
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
             return Err(io::Error::other("connection closed before response head"));
         }
         buffer.extend_from_slice(&chunk[..read]);
-        if let Some(at) = find_head_end(&buffer) {
-            break at;
-        }
-        if buffer.len() > 64 * 1024 {
-            return Err(io::Error::other("response head too large"));
-        }
-    };
-    let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
-    // the head ends with the CRLFCRLF separator itself
-    let rest = buffer[head_end + 4..].to_vec();
+    }
+}
+
+async fn read_response_head(
+    stream: &mut AnyStream,
+    buffer: Vec<u8>,
+) -> io::Result<(Response, Vec<u8>)> {
+    let (head, rest) = read_response_head_bytes(stream, buffer, |bytes| {
+        find_head_end(bytes).map(|end| (end, end + 4))
+    })
+    .await?;
+    let head = String::from_utf8_lossy(&head);
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or_default();
     let status = status_line
@@ -331,6 +394,21 @@ async fn read_response_limited(stream: &mut AnyStream, limit: usize) -> io::Resu
             headers.push((key.trim().to_ascii_lowercase(), value.trim().to_string()));
         }
     }
+    Ok((
+        Response {
+            status,
+            headers,
+            body: Vec::new(),
+        },
+        rest,
+    ))
+}
+
+/// Read one response; the body, however it is framed, is bounded by `limit`.
+async fn read_response_limited(stream: &mut AnyStream, limit: usize) -> io::Result<Response> {
+    let (mut response, rest) = read_response_head(stream, Vec::with_capacity(8 * 1024)).await?;
+    let status = response.status;
+    let headers = &response.headers;
     let find = |name: &str| {
         headers
             .iter()
@@ -346,7 +424,7 @@ async fn read_response_limited(stream: &mut AnyStream, limit: usize) -> io::Resu
         Vec::new()
     } else if chunked {
         decode_chunked_limited(rest, stream, limit).await?
-    } else if let Some(length) = content_length(&headers)? {
+    } else if let Some(length) = content_length(headers)? {
         // The declared size is checked before any more of the body is read,
         // so a peer cannot make us buffer past the limit, or wait for a body
         // that would be refused anyway.
@@ -354,6 +432,7 @@ async fn read_response_limited(stream: &mut AnyStream, limit: usize) -> io::Resu
             return Err(io::Error::other("response body too large"));
         }
         let mut body = rest;
+        let mut chunk = [0u8; 8 * 1024];
         while body.len() < length {
             let read = stream.read(&mut chunk).await?;
             if read == 0 {
@@ -368,6 +447,7 @@ async fn read_response_limited(stream: &mut AnyStream, limit: usize) -> io::Resu
         body
     } else {
         let mut body = rest;
+        let mut chunk = [0u8; 8 * 1024];
         loop {
             if body.len() > limit {
                 return Err(io::Error::other("response body too large"));
@@ -383,11 +463,370 @@ async fn read_response_limited(stream: &mut AnyStream, limit: usize) -> io::Resu
     if body.len() > limit {
         return Err(io::Error::other("response body too large"));
     }
-    Ok(Response {
-        status,
-        headers,
+    response.body = body;
+    Ok(response)
+}
+
+#[derive(Clone, Copy)]
+enum ProbeBody {
+    Empty,
+    Fixed(u64),
+    Chunked,
+    UntilClose,
+}
+
+fn xray_head_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
+    // Go's textproto reader accepts both CRLF and LF as line endings.
+    for (end, pair) in buffer.windows(2).enumerate() {
+        let body_start = match pair {
+            b"\n\n" => end + 2,
+            b"\n\r" if buffer.get(end + 2) == Some(&b'\n') => end + 3,
+            _ => continue,
+        };
+        let head_end = if end > 0 && buffer[end - 1] == b'\r' {
+            end - 1
+        } else {
+            end
+        };
+        return Some((head_end, body_start));
+    }
+    None
+}
+
+fn xray_response_head(head: &[u8], method: &str) -> io::Result<(Response, ProbeBody)> {
+    let head = String::from_utf8_lossy(head);
+    let mut lines = head
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line));
+    let invalid_status = || io::Error::other("invalid HTTP probe status line");
+    let (version, status) = lines
+        .next()
+        .and_then(|line| line.split_once(' '))
+        .ok_or_else(invalid_status)?;
+    let [
+        b'H',
+        b'T',
+        b'T',
+        b'P',
+        b'/',
+        major @ b'0'..=b'9',
+        b'.',
+        minor @ b'0'..=b'9',
+    ] = version.as_bytes()
+    else {
+        return Err(invalid_status());
+    };
+    let status = status
+        .trim_start_matches(' ')
+        .split(' ')
+        .next()
+        .unwrap_or_default();
+    let status: u16 = (status.len() == 3)
+        .then(|| status.parse().ok())
+        .flatten()
+        .ok_or_else(invalid_status)?;
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let invalid_header = || io::Error::other("invalid HTTP probe response header");
+    for line in lines {
+        if line.starts_with([' ', '\t']) {
+            let (_, value) = headers.last_mut().ok_or_else(invalid_header)?;
+            value.push(' ');
+            value.push_str(xray_header_value(line)?);
+            continue;
+        }
+        let (key, value) = line.split_once(':').ok_or_else(invalid_header)?;
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b" !#$%&'*+-.^`_|~".contains(&byte))
+        {
+            return Err(invalid_header());
+        }
+        headers.push((
+            key.to_ascii_lowercase(),
+            xray_header_value(value)?.to_owned(),
+        ));
+    }
+    let version = (*major - b'0', *minor - b'0');
+    let body = xray_body_kind(&headers, version, status, method)?;
+    Ok((
+        Response {
+            status,
+            headers,
+            body: Vec::new(),
+        },
         body,
-    })
+    ))
+}
+
+fn xray_header_value(value: &str) -> io::Result<&str> {
+    if value
+        .bytes()
+        .any(|byte| byte.is_ascii_control() && byte != b'\t')
+    {
+        return Err(io::Error::other("invalid HTTP probe response header"));
+    }
+    Ok(value.trim_matches([' ', '\t']))
+}
+
+fn xray_body_kind(
+    headers: &[(String, String)],
+    version: (u8, u8),
+    status: u16,
+    method: &str,
+) -> io::Result<ProbeBody> {
+    let values = |name| {
+        headers
+            .iter()
+            .filter(move |(key, _)| key == name)
+            .map(|(_, value)| value.trim_matches([' ', '\t']))
+    };
+    let mut transfer_encoding = values("transfer-encoding");
+    let chunked = if (version >= (1, 1) || version == (0, 0))
+        && let Some(encoding) = transfer_encoding.next()
+    {
+        if !encoding.eq_ignore_ascii_case("chunked") || transfer_encoding.next().is_some() {
+            return Err(io::Error::other("invalid HTTP probe transfer encoding"));
+        }
+        true
+    } else {
+        false
+    };
+    let mut lengths = values("content-length");
+    let length = lengths
+        .next()
+        .map(|value| {
+            if lengths.any(|other| other != value) {
+                return Err(io::Error::other("conflicting HTTP probe content lengths"));
+            }
+            if value.bytes().all(|byte| byte.is_ascii_digit())
+                && let Ok(length) = value.parse::<i64>()
+            {
+                return Ok(length as u64);
+            }
+            Err(io::Error::other("invalid HTTP probe content length"))
+        })
+        .transpose()?;
+    if chunked
+        && values("trailer")
+            .flat_map(|value| value.split(','))
+            .any(|name| {
+                let name = name.trim_matches([' ', '\t']);
+                ["transfer-encoding", "trailer", "content-length"]
+                    .iter()
+                    .any(|key| name.eq_ignore_ascii_case(key))
+            })
+    {
+        return Err(io::Error::other("invalid HTTP probe trailer declaration"));
+    }
+    // Validate framing even when net/http will not expose a body to callers.
+    Ok(
+        if method == "HEAD" || (100..200).contains(&status) || matches!(status, 204 | 304) {
+            ProbeBody::Empty
+        } else if chunked {
+            ProbeBody::Chunked
+        } else if let Some(length) = length {
+            ProbeBody::Fixed(length)
+        } else {
+            ProbeBody::UntilClose
+        },
+    )
+}
+
+/// One Xray observatory request. Callers choose a tagged socket or a direct one
+/// and, for the direct connectivity check, decide whether to follow a redirect.
+pub(crate) async fn xray_probe(
+    mut stream: AnyStream,
+    url: &XrayProbeUrl,
+    method: &str,
+    read_body: bool,
+    follow_redirect: bool,
+) -> io::Result<Response> {
+    use std::fmt::Write as _;
+
+    let mut request = format!(
+        "{method} {} HTTP/1.1\r\nHost: {}\r\n",
+        url.destination.path,
+        url.destination.authority()
+    );
+    if let Some(authorization) = &url.authorization {
+        let _ = write!(request, "Authorization: Basic {authorization}\r\n");
+    }
+    let headers = browser::defaults(None, browser::Variant::Navigation);
+    for (name, value) in headers.force.into_iter().chain(headers.fill) {
+        let _ = write!(request, "{}: {value}\r\n", browser::h1_name(name));
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
+    let mut initial = Vec::with_capacity(1024);
+    let response = loop {
+        let (head, rest) =
+            read_response_head_bytes(&mut stream, initial, xray_head_boundary).await?;
+        let (response, body) = xray_response_head(&head, method)?;
+        if (100..200).contains(&response.status) && response.status != 101 {
+            initial = rest;
+            continue;
+        }
+        if read_body
+            && !matches!(body, ProbeBody::Empty | ProbeBody::Fixed(0))
+            && !(follow_redirect && redirect_location(&response).is_some())
+        {
+            discard_body(rest, &mut stream, body).await?;
+        }
+        break response;
+    };
+    Ok(response)
+}
+
+/// Direct Xray connectivity checks may negotiate HTTP/2 through TLS ALPN.
+pub(crate) async fn xray_connectivity_h2(
+    stream: AnyStream,
+    url: &XrayProbeUrl,
+    method: &str,
+    read_body: bool,
+) -> io::Result<Response> {
+    let destination = &url.destination;
+    let invalid_request = || io::Error::other("invalid HTTP/2 connectivity probe request");
+    let uri = http::Uri::builder()
+        .scheme("https")
+        .authority(destination.authority())
+        .path_and_query(destination.path.as_str())
+        .build()
+        .map_err(|_| invalid_request())?;
+    let mut request = http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .version(http::Version::HTTP_2);
+    if let Some(authorization) = &url.authorization {
+        let mut value = http::HeaderValue::from_str(&format!("Basic {authorization}"))
+            .map_err(|_| invalid_request())?;
+        value.set_sensitive(true);
+        request = request.header(http::header::AUTHORIZATION, value);
+    }
+    let headers = browser::defaults(None, browser::Variant::Navigation);
+    for (name, value) in headers.force.into_iter().chain(headers.fill) {
+        request = request.header(name, value);
+    }
+    let request = request.body(()).map_err(|_| invalid_request())?;
+    let (sender, connection) = h2::client::handshake(stream)
+        .await
+        .map_err(io::Error::other)?;
+    let exchange = async {
+        let mut sender = sender.ready().await.map_err(io::Error::other)?;
+        let (reply, _) = sender
+            .send_request(request, true)
+            .map_err(io::Error::other)?;
+        let (head, mut body) = reply.await.map_err(io::Error::other)?.into_parts();
+        let response = Response {
+            status: head.status.as_u16(),
+            headers: head
+                .headers
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.as_str().to_owned(),
+                        String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                    )
+                })
+                .collect(),
+            body: Vec::new(),
+        };
+        if read_body
+            && method != "HEAD"
+            && !matches!(response.status, 204 | 304)
+            && redirect_location(&response).is_none()
+        {
+            while let Some(data) = body.data().await {
+                let data = data.map_err(io::Error::other)?;
+                body.flow_control()
+                    .release_capacity(data.len())
+                    .map_err(io::Error::other)?;
+            }
+            body.trailers().await.map_err(io::Error::other)?;
+        }
+        Ok(response)
+    };
+    tokio::pin!(exchange);
+    // Both futures belong to the probe's deadline. No background connection
+    // task survives a timed-out probe or a completed response.
+    tokio::select! {
+        biased;
+        result = &mut exchange => result,
+        result = connection => {
+            result.map_err(io::Error::other)?;
+            exchange.await
+        }
+    }
+}
+
+pub(crate) fn redirect_location(response: &Response) -> Option<&str> {
+    match response.status {
+        301 | 302 | 303 | 307 | 308 => response
+            .header("location")
+            .filter(|value| !value.is_empty()),
+        _ => None,
+    }
+}
+
+async fn discard_body(initial: Vec<u8>, stream: &mut AnyStream, body: ProbeBody) -> io::Result<()> {
+    let mut reader = BufReader::new(initial.as_slice().chain(stream));
+    if matches!(body, ProbeBody::Chunked) {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            (&mut reader)
+                .take(MAX_CHUNK_LINE as u64 + 2)
+                .read_until(b'\n', &mut line)
+                .await?;
+            let size = line
+                .strip_suffix(b"\r\n")
+                .and_then(parse_chunk_size)
+                .ok_or_else(|| io::Error::other("invalid probe chunk size"))?;
+            if size == 0 {
+                // Consume trailers and wait for the real end of the body.
+                loop {
+                    line.clear();
+                    (&mut reader)
+                        .take(MAX_CHUNK_LINE as u64 + 2)
+                        .read_until(b'\n', &mut line)
+                        .await?;
+                    if line == b"\r\n" {
+                        return Ok(());
+                    }
+                    if !line.ends_with(b"\r\n") || !line.contains(&b':') {
+                        return Err(io::Error::other("invalid probe chunk trailer"));
+                    }
+                }
+            }
+            discard_exact(&mut reader, size as u64).await?;
+            let mut end = [0; 2];
+            reader.read_exact(&mut end).await?;
+            if end != *b"\r\n" {
+                return Err(io::Error::other("invalid probe chunk terminator"));
+            }
+        }
+    }
+    match body {
+        ProbeBody::Empty => Ok(()),
+        ProbeBody::Fixed(size) => discard_exact(&mut reader, size).await,
+        ProbeBody::UntilClose => tokio::io::copy(&mut reader, &mut tokio::io::sink())
+            .await
+            .map(|_| ()),
+        ProbeBody::Chunked => unreachable!("chunked bodies are handled above"),
+    }
+}
+
+async fn discard_exact(reader: impl tokio::io::AsyncRead + Unpin, size: u64) -> io::Result<()> {
+    let read = tokio::io::copy(&mut reader.take(size), &mut tokio::io::sink()).await?;
+    if read != size {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated probe body",
+        ));
+    }
+    Ok(())
 }
 
 /// Longest chunk-size line accepted, extensions included.
@@ -1102,6 +1541,116 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn xray_probe_applies_basic_auth_without_forwarding_it_to_another_authority() {
+        let start = XrayProbeUrl::parse("https://user+%3A:pa%2540ss@original.test/check").unwrap();
+        let relative = start.join("путь test%2F?q=x+y").unwrap();
+        let cross_origin = start.join("//other.test/next").unwrap();
+        let absolute = start.join("https://original.test/next").unwrap();
+        let own_userinfo = start.join("https://new:login@other.test/next").unwrap();
+
+        for (url, request_line, host, credentials) in [
+            (
+                &start,
+                "HEAD /check HTTP/1.1",
+                "original.test",
+                Some("user+::pa%40ss"),
+            ),
+            (
+                &relative,
+                "HEAD /%D0%BF%D1%83%D1%82%D1%8C%20test%2F?q=x+y HTTP/1.1",
+                "original.test",
+                Some("user+::pa%40ss"),
+            ),
+            (&cross_origin, "HEAD /next HTTP/1.1", "other.test", None),
+            (&absolute, "HEAD /next HTTP/1.1", "original.test", None),
+            (
+                &own_userinfo,
+                "HEAD /next HTTP/1.1",
+                "other.test",
+                Some("new:login"),
+            ),
+        ] {
+            let (client, mut server) = tokio::io::duplex(8192);
+            let capture = async {
+                let mut head = Vec::new();
+                let mut buf = [0; 1024];
+                while find_head_end(&head).is_none() {
+                    let read = server.read(&mut buf).await.unwrap();
+                    assert_ne!(read, 0);
+                    head.extend_from_slice(&buf[..read]);
+                }
+                server
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .await
+                    .unwrap();
+                String::from_utf8(head).unwrap()
+            };
+            let (response, head) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    xray_probe(Box::new(client), url, "HEAD", false, true),
+                    capture
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(response.unwrap().status, 204);
+            let mut lines = head.lines();
+            assert_eq!(lines.next(), Some(request_line));
+            let host = format!("Host: {host}");
+            assert_eq!(lines.next(), Some(host.as_str()));
+            let actual = lines
+                .find_map(|line| line.strip_prefix("Authorization: Basic "))
+                .map(|encoded| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .unwrap()
+                });
+            assert_eq!(actual.as_deref(), credentials.map(str::as_bytes));
+        }
+    }
+
+    async fn probe_reply(method: &str, body: bool, reply: &str) -> io::Result<Response> {
+        let stream = piecewise(vec![reply.as_bytes().to_vec()], true);
+        let url = XrayProbeUrl::parse("http://fixture.test/check").unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            xray_probe(stream, &url, method, body, false),
+        )
+        .await
+        .expect("the probe must finish without waiting for an absent body")
+    }
+
+    #[tokio::test]
+    async fn xray_probe_validates_status_and_framing_before_reporting_health() {
+        let conflicting = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n";
+        assert!(probe_reply("HEAD", false, conflicting).await.is_err());
+        assert!(probe_reply("GET", false, conflicting).await.is_err());
+        for reply in [
+            "NOT-HTTP 204 No Content\r\n\r\n",
+            "HTTP/1.1 20 OK\r\n\r\n",
+            "HTTP/1.1 304 Not Modified\r\nContent-Length: bogus\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nContent-Length: 0, 0\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nLength without a colon\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\nTrailer: Content-Length\r\n\r\n",
+            "HTTP/1.1 103 Early Hints\r\nContent-Length: bogus\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
+        ] {
+            assert!(probe_reply("GET", true, reply).await.is_err(), "{reply:?}");
+        }
+        let bodyless = "HTTP/1.0 304 Not Modified\nTransfer-Encoding: gzip\nContent-Length: 42\nContent-Length: 42\n\n";
+        assert_eq!(
+            probe_reply("GET", true, bodyless).await.unwrap().status,
+            304
+        );
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 42\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+        assert_eq!(probe_reply("GET", true, chunked).await.unwrap().status, 200);
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n";
+        assert_eq!(probe_reply("HEAD", false, head).await.unwrap().status, 200);
+        assert_eq!(probe_reply("GET", false, head).await.unwrap().status, 200);
     }
 
     #[tokio::test]
