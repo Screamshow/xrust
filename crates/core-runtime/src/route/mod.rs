@@ -314,7 +314,9 @@ impl Outbound {
             Outbound::WireGuard(wg) => wg.connect(target).await.map(Conn::Plain),
             Outbound::Urltest(urltest) => urltest.connect(router, target).await,
             Outbound::XrayBalancer(group) => {
-                router.connect_index(group.pick(&router.inner())?, target).await
+                router
+                    .connect_index(group.pick(&router.inner())?, target)
+                    .await
             }
             Outbound::Selector(selector) => selector.connect(router, target).await,
             Outbound::Chain(chain) => chain.connect(router, target).await,
@@ -1166,17 +1168,17 @@ impl RouterInner {
         let first_handler = outbounds
             .iter()
             .position(|outbound| !matches!(outbound, Outbound::XrayBalancer(_)));
-        let xray_observatories = core_config::xray_observatory::parse_registry(
-            root.get("xray_observatories"),
-            |tag| tags.contains_key(tag),
-        )
-        .map_err(anyhow::Error::msg)?
-        .into_iter()
-        .map(|(tag, cfg)| {
-            let observer = Observatory::build(cfg, &tags)?;
-            Ok((tag, Arc::new(observer)))
-        })
-        .collect::<anyhow::Result<HashMap<_, _>>>()?;
+        let xray_observatories =
+            core_config::xray_observatory::parse_registry(root.get("xray_observatories"), |tag| {
+                tags.contains_key(tag)
+            })
+            .map_err(anyhow::Error::msg)?
+            .into_iter()
+            .map(|(tag, cfg)| {
+                let observer = Observatory::build(cfg, &tags)?;
+                Ok((tag, Arc::new(observer)))
+            })
+            .collect::<anyhow::Result<HashMap<_, _>>>()?;
         for outbound in &mut outbounds {
             match outbound {
                 Outbound::Selector(selector) => selector.resolve(&tags)?,
@@ -1562,7 +1564,8 @@ impl Router {
         if !inner.xray_observatories.is_empty() {
             let snapshot = self.probe_snapshot(Arc::clone(inner));
             tasks.extend(
-                inner.xray_observatories
+                inner
+                    .xray_observatories
                     .values()
                     .filter_map(|observer| observer.spawn(Arc::clone(&snapshot))),
             );
