@@ -1,9 +1,7 @@
 //! Go `regexp` syntax that the `regex` crate spells differently.
 //!
-//! Only `\Q...\E` is translated. Go (`regexp/syntax`, Perl flags) reads
-//! everything after `\Q` up to the first `\E`, or to the end of the pattern,
-//! as literal text, backslashes included. Inside a character class `\Q` is an
-//! invalid escape in both engines, so classes are copied unchanged.
+//! Rule-set regexes translate `\Q...\E`. Provider weights also translate
+//! differences in Go's character-class and word-boundary syntax.
 //!
 //! The two syntaxes still differ elsewhere; see `docs/rule-set-regex.md`.
 
@@ -23,13 +21,7 @@ pub fn translate(pattern: &str) -> Cow<'_, str> {
                 chars.next();
                 match chars.next() {
                     Some('Q') => {
-                        let span = &rest[2..];
-                        let (literal, after) = match span.find("\\E") {
-                            Some(end) => (&span[..end], &span[end + 2..]),
-                            None => (span, ""),
-                        };
-                        push_literal(&mut out, literal);
-                        rest = after;
+                        rest = push_quoted_span(&rest[2..], &mut out);
                     }
                     Some(next) => {
                         // an escape pair, copied as is
@@ -55,6 +47,148 @@ pub fn translate(pattern: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(out)
+}
+
+/// Translate Go character classes, ASCII Perl shorthands and word boundaries
+/// before compiling a provider cost expression.
+pub fn translate_for_weight(mut pattern: &str) -> String {
+    let mut result = String::with_capacity(pattern.len());
+    while let Some(character) = pattern.chars().next() {
+        if character == '[' {
+            pattern = push_weight_class(&pattern[1..], &mut result);
+            continue;
+        }
+        if character == '\\'
+            && let Some(next) = pattern[1..].chars().next()
+        {
+            let len = 1 + next.len_utf8();
+            match next {
+                'Q' => {
+                    pattern = push_quoted_span(&pattern[len..], &mut result);
+                    continue;
+                }
+                'b' => result.push_str(r"(?-u:\b)"),
+                'B' => result.push_str(r"(?-u:\B)"),
+                _ => result.push_str(ascii_group(next).unwrap_or(&pattern[..len])),
+            }
+            pattern = &pattern[len..];
+        } else {
+            result.push(character);
+            pattern = &pattern[character.len_utf8()..];
+        }
+    }
+    result
+}
+
+fn ascii_group(escape: char) -> Option<&'static str> {
+    Some(match escape {
+        'd' => "[0-9]",
+        'D' => "[^0-9]",
+        's' => r"[\t\n\f\r ]",
+        'S' => r"[^\t\n\f\r ]",
+        'w' => "[0-9A-Za-z_]",
+        'W' => "[^0-9A-Za-z_]",
+        _ => return None,
+    })
+}
+
+fn push_weight_class<'a>(mut pattern: &'a str, out: &mut String) -> &'a str {
+    out.push('[');
+    if let Some(rest) = pattern.strip_prefix('^') {
+        out.push('^');
+        pattern = rest;
+    }
+    let mut first = true;
+    while !pattern.is_empty() {
+        if !first && let Some(rest) = pattern.strip_prefix(']') {
+            out.push(']');
+            return rest;
+        }
+        first = false;
+        if let Some(inner) = pattern.strip_prefix("[:")
+            && let Some(end) = inner.find(":]")
+        {
+            let (group, rest) = pattern.split_at(end + 4);
+            out.push_str(group);
+            pattern = rest;
+            continue;
+        }
+        if let Some(inner) = pattern.strip_prefix('\\')
+            && let Some(escape) = inner.chars().next()
+        {
+            if let Some(group) = ascii_group(escape) {
+                out.push_str(group);
+                pattern = &inner[1..];
+                continue;
+            }
+            if matches!(escape, 'p' | 'P') {
+                let name = &inner[1..];
+                let len = if name.starts_with('{') {
+                    name.find('}').map_or(0, |end| end + 1)
+                } else {
+                    name.chars().next().map_or(0, char::len_utf8)
+                };
+                let (group, rest) = pattern.split_at(2 + len);
+                out.push_str(group);
+                pattern = rest;
+                continue;
+            }
+        }
+        // Go treats a hyphen between two single-character atoms as a range.
+        // Other raw hyphens, including the two in [a-z--], are literals.
+        pattern = push_weight_class_rune(pattern, out);
+        if let Some(end) = pattern.strip_prefix('-')
+            && !end.is_empty()
+            && !end.starts_with(']')
+        {
+            out.push('-');
+            pattern = push_weight_class_rune(end, out);
+        }
+    }
+    pattern
+}
+
+fn push_weight_class_rune<'a>(pattern: &'a str, out: &mut String) -> &'a str {
+    let character = pattern.chars().next().expect("character-class atom");
+    let rest = &pattern[character.len_utf8()..];
+    if character == '\\'
+        && let Some(escape) = rest.chars().next()
+    {
+        let suffix = &rest[escape.len_utf8()..];
+        let length = match escape {
+            // Keep each escaped code point intact when looking for a range.
+            'x' if suffix.starts_with('{') => suffix.find('}').map_or(0, |end| end + 1),
+            'x' => suffix
+                .bytes()
+                .take(2)
+                .take_while(u8::is_ascii_hexdigit)
+                .count(),
+            '0'..='7' => suffix
+                .bytes()
+                .take(2)
+                .take_while(|byte| matches!(*byte, b'0'..=b'7'))
+                .count(),
+            _ => 0,
+        };
+        let (atom, rest) = pattern.split_at(1 + escape.len_utf8() + length);
+        out.push_str(atom);
+        return rest;
+    }
+    // Rust otherwise reads these as nesting, negation, or set operators.
+    if matches!(character, '[' | ']' | '^' | '-' | '&' | '~') {
+        out.push('\\');
+    }
+    out.push(character);
+    rest
+}
+
+fn push_quoted_span<'a>(span: &'a str, out: &mut String) -> &'a str {
+    let (literal, rest) = match span.find("\\E") {
+        Some(end) => (&span[..end], &span[end + 2..]),
+        None => (span, ""),
+    };
+    push_literal(out, literal);
+    rest
 }
 
 /// One literal per character: letters and digits as they are, everything

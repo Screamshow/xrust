@@ -34,6 +34,7 @@ use tokio::task::JoinHandle;
 
 use crate::clash_state;
 use crate::inbound::Target;
+use crate::outbound::xray_balancer::MANUAL_PROBE;
 use crate::route::{Outbound, Router, SelectError};
 #[cfg(not(feature = "forkop-client-lite"))]
 use crate::zip;
@@ -1400,7 +1401,7 @@ async fn handle_proxy_route(
             if group
                 && !matches!(
                     inner.outbounds[index],
-                    Outbound::Selector(_) | Outbound::Urltest(_)
+                    Outbound::Selector(_) | Outbound::Urltest(_) | Outbound::XrayBalancer(_)
                 )
             {
                 respond_json(stream, 404, "Not Found", &not_found(), cors).await?;
@@ -1487,6 +1488,11 @@ fn proxy_info_outbound(
             info.insert("now".into(), json!(urltest.now()));
             info.insert("all".into(), json!(urltest.all()));
         }
+        Outbound::XrayBalancer(group) => {
+            let selected = group.now().map_or("", |index| inner.tag_of(index));
+            info.insert("now".into(), json!(selected));
+            info.insert("all".into(), json!(group.all()));
+        }
         _ => {}
     }
     Value::Object(info)
@@ -1507,6 +1513,7 @@ fn clash_type_name(outbound: &Outbound) -> &'static str {
         Outbound::Masque(_) => "MASQUE",
         Outbound::WireGuard(_) => "WireGuard",
         Outbound::Urltest(_) => "URLTest",
+        Outbound::XrayBalancer(_) => "LoadBalance",
         Outbound::Selector(_) => "Selector",
         Outbound::Chain(_) => "Chain",
         #[cfg(not(feature = "forkop-client-lite"))]
@@ -1544,6 +1551,7 @@ async fn delay_test(
     fn visit(
         inner: &crate::route::RouterInner,
         index: usize,
+        list_xray_members: bool,
         seen: &mut std::collections::HashSet<usize>,
         order: &mut Vec<usize>,
     ) {
@@ -1553,19 +1561,26 @@ async fn delay_test(
         let members: &[String] = match &inner.outbounds[index] {
             Outbound::Selector(group) => group.all(),
             Outbound::Urltest(group) => group.all(),
+            Outbound::XrayBalancer(group) if list_xray_members => group.all(),
             _ => &[],
         };
         for tag in members {
             if let Some(child) = inner.index_of(tag) {
-                visit(inner, child, seen, order);
+                visit(inner, child, false, seen, order);
             }
         }
-        order.push(index);
+        if !list_xray_members {
+            order.push(index);
+        }
     }
     let mut order = Vec::new();
+    // A native balancer is dialled as a single outbound, including when a
+    // parent group lists it as a member. Only /group on that balancer asks
+    // for a separate measurement of each of its configured members.
     visit(
         &inner,
         index,
+        group && matches!(inner.outbounds[index], Outbound::XrayBalancer(_)),
         &mut std::collections::HashSet::new(),
         &mut order,
     );
@@ -1623,6 +1638,7 @@ async fn delay_test(
         if !Arc::ptr_eq(&inner, &router.inner()) {
             return Outcome::Timeout;
         }
+        let mut native_previews = std::collections::HashSet::new();
         for &node in &order {
             // a group answers with its selected member, and so does the
             // member's reason for having no answer
@@ -1641,7 +1657,13 @@ async fn delay_test(
                 fails.insert(node, fail);
             }
             results.insert(node, ms);
-            if let Some(ms) = ms {
+            // Group history follows the latest traffic selection. Do not
+            // attribute a native preview to that node, even through an alias.
+            if matches!(inner.outbounds[node], Outbound::XrayBalancer(_))
+                || source.is_some_and(|from| native_previews.contains(&from))
+            {
+                native_previews.insert(node);
+            } else if let Some(ms) = ms {
                 inner.record_delay(node, ms.into());
             } else {
                 inner.clear_delay(node);
@@ -1651,6 +1673,7 @@ async fn delay_test(
             let members: &[String] = match &inner.outbounds[index] {
                 Outbound::Selector(members) => members.all(),
                 Outbound::Urltest(members) => members.all(),
+                Outbound::XrayBalancer(members) => members.all(),
                 _ => &[],
             };
             let map: serde_json::Map<String, Value> = members
@@ -1732,7 +1755,9 @@ async fn probe_delay(router: &Router, index: usize, url: &str) -> Result<u16, Pr
     } = core_config::probe_url::ProbeUrl::parse(url).ok_or(ProbeFail::Url)?;
     let target = Target::Domain(host.clone(), port);
     let mut start = Instant::now();
-    let dialled = router.connect_index(index, &target).await;
+    let dialled = MANUAL_PROBE
+        .scope((), router.connect_index(index, &target))
+        .await;
     let conn = match dialled {
         Ok(crate::inbound::Conn::Plain(conn)) => conn,
         Err(e) => {
