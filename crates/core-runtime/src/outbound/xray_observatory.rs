@@ -447,7 +447,7 @@ async fn request(
             return Ok(());
         };
         url = url.join(location)?;
-        if matches!(response.status, 301 | 302 | 303) && !matches!(method, "GET" | "HEAD") {
+        if matches!(response.status, 301..=303) && !matches!(method, "GET" | "HEAD") {
             method = "GET";
         }
     }
