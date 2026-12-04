@@ -674,7 +674,9 @@ pub fn spawn_tailscale_engine_with_tun(
                         }
                     }
                 }
-                if (lan_ready || exit_ready) && let Some(tun) = &tun {
+                if (lan_ready || exit_ready)
+                    && let Some(tun) = &tun
+                {
                     // Pending replies can outlive readiness and approval changes.
                     let allow_reply = |packet: &[u8]| {
                         super::lan::reply_permitted(
