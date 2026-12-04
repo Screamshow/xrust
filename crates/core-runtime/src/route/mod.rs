@@ -12,7 +12,7 @@ pub mod sniff;
 pub(crate) mod sniff_bittorrent;
 mod sniff_quic;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -45,6 +45,8 @@ use crate::outbound::socks5::Socks5;
 use crate::outbound::tailscale::Tailscale;
 use crate::outbound::urltest::Urltest;
 use crate::outbound::wireguard::WireGuard;
+use crate::outbound::xray_balancer::XrayBalancer;
+use crate::outbound::xray_observatory::Observatory;
 
 pub(crate) struct UdpConnection {
     pub(crate) socket: UdpSocket,
@@ -185,6 +187,9 @@ fn outbound_setup_budgets(root: &Value) -> anyhow::Result<Vec<std::time::Duratio
         .enumerate()
         .filter_map(|(i, c)| c.get("tag").and_then(Value::as_str).map(|tag| (tag, i)))
         .collect();
+    let first_handler = configs
+        .iter()
+        .position(|config| config.get("type").and_then(Value::as_str) != Some("xray_balancer"));
     let mut own = Vec::new();
     for config in &configs {
         let mut options = serde_json::Map::new();
@@ -199,6 +204,7 @@ fn outbound_setup_budgets(root: &Value) -> anyhow::Result<Vec<std::time::Duratio
         configs: &[&Value],
         tags: &HashMap<&str, usize>,
         own: &[Duration],
+        first_handler: Option<usize>,
         path: &mut Vec<usize>,
         memo: &mut [Option<Duration>],
     ) -> Duration {
@@ -212,16 +218,26 @@ fn outbound_setup_budgets(root: &Value) -> anyhow::Result<Vec<std::time::Duratio
         let c = configs[i];
         let kind = c.get("type").and_then(Value::as_str).unwrap_or("");
         let mut budget = own[i];
-        if matches!(kind, "selector" | "urltest" | "chain") {
+        if matches!(kind, "selector" | "urltest" | "chain" | "xray_balancer") {
+            let fallback = if kind == "xray_balancer" {
+                ["fallback", "default"]
+                    .into_iter()
+                    .filter_map(|field| c.get(field).and_then(Value::as_str))
+                    .find_map(|tag| tags.get(tag).copied())
+                    .or(first_handler)
+            } else {
+                None
+            };
             let children = c
                 .get("outbounds")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|v| v.as_str().and_then(|tag| tags.get(tag).copied()));
+                .filter_map(|v| v.as_str().and_then(|tag| tags.get(tag).copied()))
+                .chain(fallback);
             let mut group = Duration::ZERO;
             for child in children {
-                let next = visit(child, configs, tags, own, path, memo);
+                let next = visit(child, configs, tags, own, first_handler, path, memo);
                 group = if kind == "chain" {
                     group.saturating_add(next)
                 } else {
@@ -235,7 +251,8 @@ fn outbound_setup_budgets(root: &Value) -> anyhow::Result<Vec<std::time::Duratio
             .and_then(Value::as_str)
             .and_then(|tag| tags.get(tag))
         {
-            budget = budget.saturating_add(visit(detour, configs, tags, own, path, memo));
+            budget =
+                budget.saturating_add(visit(detour, configs, tags, own, first_handler, path, memo));
         }
         path.pop();
         memo[i] = Some(budget);
@@ -243,7 +260,17 @@ fn outbound_setup_budgets(root: &Value) -> anyhow::Result<Vec<std::time::Duratio
     }
     let mut memo = vec![None; configs.len()];
     Ok((0..configs.len())
-        .map(|i| visit(i, &configs, &tags, &own, &mut Vec::new(), &mut memo))
+        .map(|i| {
+            visit(
+                i,
+                &configs,
+                &tags,
+                &own,
+                first_handler,
+                &mut Vec::new(),
+                &mut memo,
+            )
+        })
         .collect())
 }
 
@@ -259,6 +286,7 @@ pub enum Outbound {
     Masque(Masque),
     WireGuard(Arc<WireGuard>),
     Urltest(Urltest),
+    XrayBalancer(XrayBalancer),
     Selector(Selector),
     Chain(Chain),
     #[cfg(not(feature = "forkop-client-lite"))]
@@ -285,6 +313,9 @@ impl Outbound {
             Outbound::Masque(masque) => masque.connect(target).await.map(Conn::Plain),
             Outbound::WireGuard(wg) => wg.connect(target).await.map(Conn::Plain),
             Outbound::Urltest(urltest) => urltest.connect(router, target).await,
+            Outbound::XrayBalancer(group) => {
+                router.connect_index(group.pick(&router.inner())?, target).await
+            }
             Outbound::Selector(selector) => selector.connect(router, target).await,
             Outbound::Chain(chain) => chain.connect(router, target).await,
             #[cfg(not(feature = "forkop-client-lite"))]
@@ -340,6 +371,11 @@ impl Outbound {
             Outbound::Urltest(urltest) => {
                 return urltest.connect_udp_with_destination(router, target).await;
             }
+            Outbound::XrayBalancer(group) => {
+                return router
+                    .connect_udp_with_destination(group.pick(&router.inner())?, target)
+                    .await;
+            }
             Outbound::Chain(chain) => {
                 return chain.connect_udp_with_destination(router, target).await;
             }
@@ -385,6 +421,9 @@ impl Outbound {
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("{at}: missing type"))?;
+        if ty == "xray_balancer" {
+            return Ok(Outbound::XrayBalancer(XrayBalancer::build(obj, at)?));
+        }
         let obj = obj
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("{at}: must be an object"))?;
@@ -832,6 +871,10 @@ fn detect_default_interface() -> Option<String> {
 
 pub struct RouterInner {
     pub(crate) probe_tls: tokio_rustls::TlsConnector,
+    pub(crate) xray_connectivity_tls: Option<tokio_rustls::TlsConnector>,
+    pub(crate) xray_observatories: HashMap<String, Arc<Observatory>>,
+    xray_probe_context: Option<[u8; 32]>,
+    xray_probe_paths: HashMap<usize, [u8; 32]>,
     pub(crate) outbounds: Vec<Outbound>,
     pub(crate) tags: HashMap<String, usize>,
     pub(crate) default: usize,
@@ -878,6 +921,71 @@ fn xhttp_reload_key(outbound: &Value, resolver_policy: &[u8; 32]) -> Option<[u8;
         return None;
     }
     Some(crate::json_digest(&(outbound, resolver_policy)).into())
+}
+
+/// Identity of each watched outbound and its reachable dial dependencies.
+/// Tag order in the table can change independently of the dial path.
+fn xray_probe_paths(
+    outbounds: &[Value],
+    endpoints: &[Value],
+    tags: &HashMap<String, usize>,
+    observatories: &HashMap<String, Arc<Observatory>>,
+    first_handler: Option<usize>,
+) -> HashMap<usize, [u8; 32]> {
+    let watched: HashSet<_> = observatories
+        .values()
+        .flat_map(|observer| observer.subjects().iter().copied())
+        .collect();
+    if watched.is_empty() {
+        return HashMap::new();
+    }
+    let configs: Vec<_> = outbounds.iter().chain(endpoints).collect();
+    watched
+        .into_iter()
+        .map(|subject| {
+            let mut queue = vec![subject];
+            let mut visited = HashSet::new();
+            let mut path = Vec::new();
+            while let Some(index) = queue.pop() {
+                if !visited.insert(index) {
+                    continue;
+                }
+                let config = configs[index];
+                let kind = config.get("type").and_then(Value::as_str).unwrap_or("");
+                let members = config
+                    .get("outbounds")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten();
+                let explicit = if kind == "xray_balancer" {
+                    ["fallback", "default"].into_iter().find_map(|field| {
+                        config
+                            .get(field)
+                            .and_then(Value::as_str)
+                            .filter(|tag| !tag.is_empty())
+                    })
+                } else {
+                    None
+                };
+                let implicit = if kind == "xray_balancer" && explicit.is_none() {
+                    first_handler
+                } else {
+                    None
+                };
+                queue.extend(
+                    members
+                        .chain(config.get("detour"))
+                        .filter_map(Value::as_str)
+                        .chain(explicit)
+                        .filter_map(|tag| tags.get(tag).copied()),
+                );
+                queue.extend(implicit);
+                path.push((config, implicit.map(|index| configs[index])));
+            }
+            path.sort_unstable_by_key(|&(config, _)| config.get("tag").and_then(Value::as_str));
+            (subject, crate::json_digest(&path).into())
+        })
+        .collect()
 }
 
 /// A `local` DNS server with `neighbor_domain` answers from the same tables.
@@ -950,18 +1058,19 @@ impl RouterInner {
             .clone()
     }
 
-    /// Walk `now` down through selector/urltest chains to the member that
+    /// Walk `now` down through group chains to the member that
     /// holds the record.
     fn delay_provenance_index(&self, index: usize) -> usize {
         let mut index = index;
         for _ in 0..self.outbounds.len() {
-            let now_tag = match self.outbounds.get(index) {
-                Some(Outbound::Selector(selector)) => selector.now(),
-                Some(Outbound::Urltest(urltest)) => urltest.now(),
+            let next = match self.outbounds.get(index) {
+                Some(Outbound::Selector(selector)) => self.index_of(selector.now()),
+                Some(Outbound::Urltest(urltest)) => self.index_of(urltest.now()),
+                Some(Outbound::XrayBalancer(group)) => group.now(),
                 _ => break,
             };
-            match self.tags.get(now_tag) {
-                Some(&next) if next != index => index = next,
+            match next {
+                Some(next) if next != index => index = next,
                 _ => break,
             }
         }
@@ -978,6 +1087,9 @@ impl RouterInner {
         root: &Value,
         previous: Option<&RouterInner>,
     ) -> anyhow::Result<Self> {
+        if let Some(root) = root.as_object() {
+            core_config::xray_balancer::validate_references(root).map_err(anyhow::Error::msg)?;
+        }
         let defaults = RouteDefaults::parse(root.get("route"))?;
         let bind_iface = defaults.bind_interface();
         let empty = Vec::new();
@@ -1051,10 +1163,25 @@ impl RouterInner {
             }
             outbounds.push(outbound);
         }
+        let first_handler = outbounds
+            .iter()
+            .position(|outbound| !matches!(outbound, Outbound::XrayBalancer(_)));
+        let xray_observatories = core_config::xray_observatory::parse_registry(
+            root.get("xray_observatories"),
+            |tag| tags.contains_key(tag),
+        )
+        .map_err(anyhow::Error::msg)?
+        .into_iter()
+        .map(|(tag, cfg)| {
+            let observer = Observatory::build(cfg, &tags)?;
+            Ok((tag, Arc::new(observer)))
+        })
+        .collect::<anyhow::Result<HashMap<_, _>>>()?;
         for outbound in &mut outbounds {
             match outbound {
                 Outbound::Selector(selector) => selector.resolve(&tags)?,
                 Outbound::Urltest(urltest) => urltest.resolve(&tags)?,
+                Outbound::XrayBalancer(group) => group.resolve(&tags, first_handler)?,
                 Outbound::Chain(chain) => chain.resolve(&tags)?,
                 _ => {}
             }
@@ -1090,7 +1217,8 @@ impl RouterInner {
         // A DNS rule may still name the same tag after its rule-set changes.
         // Check the resolver policy once the replacement sets have been loaded.
         let mut xhttp_reload_keys = HashMap::new();
-        if let Some(resolver_policy) = dns::configuration_identity(root, &registry) {
+        let resolver_policy = dns::configuration_identity(root, &registry);
+        if let Some(resolver_policy) = resolver_policy {
             for (i, (obj, outbound)) in outbounds_list.iter().zip(&mut outbounds).enumerate() {
                 let tag = obj.get("tag").and_then(Value::as_str).unwrap_or_default();
                 if tag.is_empty() || !matches!(outbound, Outbound::Vless(_) | Outbound::Trojan(_)) {
@@ -1160,8 +1288,44 @@ impl RouterInner {
             .collect();
         let mut setup_timeouts = outbound_setup_budgets(root)?;
         setup_timeouts.resize(outbounds.len(), OUTBOUND_SETUP_TIMEOUT);
+        let h2_connectivity = xray_observatories
+            .values()
+            .any(|observer| observer.has_connectivity_check());
+        let (probe_tls, xray_connectivity_tls, probe_trust) =
+            crate::tls_client::probe_connector(root, h2_connectivity)?;
+        // A probe dials its outbound directly. Ordinary routing rules can
+        // change without invalidating the observations made on that path.
+        let xray_probe_context = (!xray_observatories.is_empty()).then(|| {
+            let unresolved_dns_sets = if resolver_policy.is_none() {
+                root.pointer("/route/rule_set")
+            } else {
+                None
+            };
+            crate::json_digest(&(
+                root.get("dns"),
+                defaults.default_domain_resolver.as_deref(),
+                defaults.default_mark,
+                bind_iface.as_deref(),
+                root.get("network_namespaces"),
+                unresolved_dns_sets,
+                resolver_policy,
+                probe_trust,
+            ))
+            .into()
+        });
+        let xray_probe_paths = xray_probe_paths(
+            outbounds_list,
+            endpoints_list,
+            &tags,
+            &xray_observatories,
+            first_handler,
+        );
         Ok(RouterInner {
-            probe_tls: crate::tls_client::probe_connector(root)?,
+            probe_tls,
+            xray_connectivity_tls,
+            xray_observatories,
+            xray_probe_context,
+            xray_probe_paths,
             outbounds,
             tags,
             default,
@@ -1205,17 +1369,27 @@ impl RouterInner {
         self.tags.get(tag).copied()
     }
 
+    pub(crate) fn tag_of(&self, index: usize) -> &str {
+        self.tags
+            .iter()
+            .find(|(_, candidate)| **candidate == index)
+            .map(|(tag, _)| tag.as_str())
+            .unwrap_or_default()
+    }
+
+    fn resolve_balancer(&self, mut index: usize) -> io::Result<usize> {
+        while let Some(Outbound::XrayBalancer(group)) = self.outbounds.get(index) {
+            index = group.pick(self)?;
+        }
+        Ok(index)
+    }
+
     /// (index, tag, outbound) for every built outbound — clash API views.
     pub fn outbound_table(&self) -> impl Iterator<Item = (usize, &str, &Outbound)> {
-        self.outbounds.iter().enumerate().map(|(i, outbound)| {
-            let tag = self
-                .tags
-                .iter()
-                .find(|(_, idx)| **idx == i)
-                .map(|(t, _)| t.as_str())
-                .unwrap_or("");
-            (i, tag, outbound)
-        })
+        self.outbounds
+            .iter()
+            .enumerate()
+            .map(|(i, outbound)| (i, self.tag_of(i), outbound))
     }
 
     /// Clash view: per rule, the Clash condition items and the
@@ -1358,17 +1532,7 @@ impl Router {
             applied_config: std::sync::Mutex::new(serde_json::json!({"generation": 0})),
             selection_cache: std::sync::RwLock::new(None),
         });
-        let inner_ref = router.inner();
-        for outbound in &inner_ref.outbounds {
-            if let Outbound::Urltest(urltest) = outbound {
-                let handle = urltest.spawn(Arc::clone(&router));
-                inner_ref
-                    .probe_tasks
-                    .lock()
-                    .expect("probe tasks")
-                    .push(handle);
-            }
-        }
+        router.start_probes(&router.inner());
         Ok(router)
     }
 
@@ -1376,9 +1540,8 @@ impl Router {
         self.inner.read().expect("router inner lock").clone()
     }
 
-    /// Manual probes use numeric outbound IDs, including in nested detours.
+    /// Probes use numeric outbound IDs, including in nested detours.
     /// Keep every lookup within the generation that assigned those IDs.
-    #[cfg(feature = "clash-api")]
     pub(crate) fn probe_snapshot(&self, inner: Arc<RouterInner>) -> Arc<Self> {
         Arc::new(Self {
             inner: std::sync::RwLock::new(inner),
@@ -1387,6 +1550,23 @@ impl Router {
             applied_config: std::sync::Mutex::new(Value::Null),
             selection_cache: std::sync::RwLock::new(None),
         })
+    }
+
+    fn start_probes(self: &Arc<Self>, inner: &Arc<RouterInner>) {
+        let mut tasks = inner.probe_tasks.lock().expect("probe tasks");
+        for outbound in &inner.outbounds {
+            if let Outbound::Urltest(urltest) = outbound {
+                tasks.push(urltest.spawn(Arc::clone(self)));
+            }
+        }
+        if !inner.xray_observatories.is_empty() {
+            let snapshot = self.probe_snapshot(Arc::clone(inner));
+            tasks.extend(
+                inner.xray_observatories
+                    .values()
+                    .filter_map(|observer| observer.spawn(Arc::clone(&snapshot))),
+            );
+        }
     }
 
     /// Restore only selections that still belong to the same named group.
@@ -1592,7 +1772,8 @@ impl Router {
     ) -> Pin<Box<dyn Future<Output = io::Result<Conn>> + Send + 'a>> {
         let inner = self.inner();
         Box::pin(async move {
-            let Some(outbound) = inner.outbounds.get(index) else {
+            let resolved = inner.resolve_balancer(index)?;
+            let Some(outbound) = inner.outbounds.get(resolved) else {
                 return Err(io::Error::other("outbound index out of range"));
             };
             tokio::time::timeout(inner.setup_timeouts[index], outbound.connect(self, target))
@@ -1617,7 +1798,8 @@ impl Router {
     ) -> Pin<Box<dyn Future<Output = io::Result<UdpConnection>> + Send + 'a>> {
         let inner = self.inner();
         Box::pin(async move {
-            let Some(outbound) = inner.outbounds.get(index) else {
+            let resolved = inner.resolve_balancer(index)?;
+            let Some(outbound) = inner.outbounds.get(resolved) else {
                 return Err(io::Error::other("outbound index out of range"));
             };
             tokio::time::timeout(
@@ -1696,10 +1878,28 @@ impl Router {
             }
         }
 
-        // 3. Stop old urltest probe tasks
+        // 3. Stop old probe tasks
         let old_tasks = old_inner.take_probe_tasks();
         for task in old_tasks {
             task.abort();
+        }
+        if new_inner.xray_probe_context.is_some()
+            && new_inner.xray_probe_context == old_inner.xray_probe_context
+        {
+            let indices = old_inner
+                .tags
+                .iter()
+                .filter_map(|(tag, &old)| {
+                    let new = *new_inner.tags.get(tag)?;
+                    let old_path = old_inner.xray_probe_paths.get(&old)?;
+                    (new_inner.xray_probe_paths.get(&new) == Some(old_path)).then_some((old, new))
+                })
+                .collect();
+            for (tag, new_observatory) in &new_inner.xray_observatories {
+                if let Some(old_observatory) = old_inner.xray_observatories.get(tag) {
+                    new_observatory.inherit_results(old_observatory, &indices);
+                }
+            }
         }
 
         // 4. Atomically install new inner router
@@ -1707,17 +1907,7 @@ impl Router {
         *self.inner.write().expect("router inner lock") = Arc::clone(&new_inner);
         self.prune_selection_cache();
 
-        // 5. Spawn new urltest probe tasks using self (Arc<Router>)
-        for outbound in &new_inner.outbounds {
-            if let Outbound::Urltest(urltest) = outbound {
-                let handle = urltest.spawn(Arc::clone(self));
-                new_inner
-                    .probe_tasks
-                    .lock()
-                    .expect("probe tasks")
-                    .push(handle);
-            }
-        }
+        self.start_probes(&new_inner);
 
         Ok(())
     }
@@ -2200,6 +2390,80 @@ mod tests {
         // Verify selector choice preserved:
         let sel_idx = router.index_of("sel").unwrap();
         assert_eq!(router.delay_history(sel_idx).unwrap().1, 123);
+    }
+
+    #[tokio::test]
+    async fn xray_observer_reload_keeps_results_for_an_unchanged_probe_path() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio::time::{Duration, timeout};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 512];
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                let count = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&chunk[..count]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let mut config = json!({
+            "outbounds": [
+                {"type": "block", "tag": "backup"},
+                {"type": "direct", "tag": "healthy"},
+                {"type": "xray_balancer", "tag": "preferred", "outbounds": ["healthy"],
+                 "fallback": "backup", "observatory": "provider",
+                 "strategy": {"type": "leastPing"}}
+            ],
+            "route": {"final": "preferred"},
+            "xray_observatories": {"provider": {
+                "type": "simple", "outbounds": ["healthy"],
+                "probeURL": format!("http://{addr}/health"), "probeInterval": "5m"
+            }}
+        });
+        let router = Router::new(&config).unwrap();
+        let selected = || {
+            let inner = router.inner();
+            let group = inner.index_of("preferred").unwrap();
+            inner.resolve_balancer(group).unwrap()
+        };
+        let healthy = router.index_of("healthy").unwrap();
+        timeout(Duration::from_secs(3), async {
+            while selected() != healthy {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("initial health probe");
+        peer.await.unwrap();
+
+        config["route"]["rules"] =
+            json!([{"domain": ["unrelated.example"], "action": "route", "outbound": "backup"}]);
+        router.reload(&config).await.unwrap();
+        assert_eq!(selected(), healthy);
+
+        config["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"type": "direct", "tag": "unrelated"}));
+        router.reload(&config).await.unwrap();
+        let moved = router.index_of("healthy").unwrap();
+        assert_ne!(moved, healthy);
+        assert_eq!(selected(), moved);
+
+        config["outbounds"][moved]["disable_tcp_keep_alive"] = json!(true);
+        router.reload(&config).await.unwrap();
+        assert_eq!(selected(), router.index_of("backup").unwrap());
+        for task in router.take_probe_tasks() {
+            task.abort();
+        }
     }
 
     #[test]

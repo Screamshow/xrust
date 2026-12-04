@@ -17,6 +17,8 @@ use std::sync::OnceLock;
 /// Which request the headers belong to: the reference's variant argument.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Variant {
+    /// Xray observatory requests.
+    Navigation,
     /// `fetch`: the XHTTP requests.
     Fetch,
     /// `ws`: the WebSocket and HTTPUpgrade upgrade requests.
@@ -125,6 +127,23 @@ pub(crate) fn defaults(configured_ua: Option<&str>, variant: Variant) -> Default
         }
     }
     match variant {
+        Variant::Navigation => {
+            set.force.push(("upgrade-insecure-requests", "1".into()));
+            set.force.push(("sec-fetch-site", "none".into()));
+            set.force.push(("sec-fetch-mode", "navigate".into()));
+            if profile != Profile::Safari {
+                set.force.push(("sec-fetch-user", "?1".into()));
+            }
+            set.force.push(("sec-fetch-dest", "document".into()));
+            set.force.push(("priority", "u=0, i".into()));
+            let accept = if matches!(profile, Profile::Chrome | Profile::Edge) {
+                set.fill.push(("cache-control", "max-age=0".into()));
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+            } else {
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            };
+            set.fill.push(("accept", accept.into()));
+        }
         Variant::Ws => {
             set.force.push(("sec-fetch-mode", "websocket".to_string()));
             // Safari is not web-compliant here, and the reference follows it.
@@ -175,6 +194,8 @@ pub(crate) fn h1_name(lower: &str) -> &'static str {
         "sec-fetch-mode" => "Sec-Fetch-Mode",
         "sec-fetch-dest" => "Sec-Fetch-Dest",
         "sec-fetch-site" => "Sec-Fetch-Site",
+        "sec-fetch-user" => "Sec-Fetch-User",
+        "upgrade-insecure-requests" => "Upgrade-Insecure-Requests",
         "cache-control" => "Cache-Control",
         "pragma" => "Pragma",
         "accept" => "Accept",

@@ -15,6 +15,8 @@ pub mod socks5;
 pub mod tailscale;
 pub mod transport;
 pub mod urltest;
+pub mod xray_balancer;
 pub mod vision;
 pub mod vless_enc;
 pub mod wireguard;
+pub(crate) mod xray_observatory;

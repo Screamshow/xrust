@@ -7,6 +7,8 @@ pub mod srs;
 pub mod validate;
 pub mod vless_enc;
 pub mod wireguard;
+pub mod xray_balancer;
+pub mod xray_observatory;
 #[cfg(not(feature = "forkop-client-lite"))]
 pub mod xhttp_quic;
 
