@@ -506,16 +506,40 @@ mod tests {
         packet[16..20].copy_from_slice(&[100, 64, 0, 2]);
 
         packet[12..16].copy_from_slice(&[192, 168, 1, 2]);
-        assert!(reply_permitted(&packet, true, false, &advertised, &[nested]));
-        assert!(!reply_permitted(&packet, true, false, &advertised, &[broad]));
+        assert!(reply_permitted(
+            &packet,
+            true,
+            false,
+            &advertised,
+            &[nested]
+        ));
+        assert!(!reply_permitted(
+            &packet,
+            true,
+            false,
+            &advertised,
+            &[broad]
+        ));
         assert!(!reply_permitted(&packet, true, true, &advertised, &[broad]));
-        assert!(!reply_permitted(&packet, false, true, &advertised, &[nested]));
+        assert!(!reply_permitted(
+            &packet,
+            false,
+            true,
+            &advertised,
+            &[nested]
+        ));
 
         packet[12..16].copy_from_slice(&[1, 1, 1, 1]);
         assert!(!reply_permitted(&packet, true, true, &advertised, &[]));
         packet[12..16].copy_from_slice(&[8, 8, 8, 8]);
         assert!(reply_permitted(&packet, false, true, &advertised, &[]));
-        assert!(!reply_permitted(&packet, true, false, &advertised, &[broad]));
+        assert!(!reply_permitted(
+            &packet,
+            true,
+            false,
+            &advertised,
+            &[broad]
+        ));
         packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
         assert!(!reply_permitted(&packet, true, true, &advertised, &[broad]));
     }

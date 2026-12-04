@@ -410,19 +410,20 @@ async fn run_inner() -> Result<RunOutcome, Box<dyn std::error::Error>> {
             }
             udp_ready = helper("/usr/lib/forkop/tailscale/transport.sh");
             if lan_config.is_some() || exit_enabled {
-                (lan_ready, exit_ready) = std::process::Command::new("/usr/lib/forkop/tailscale/lan.sh")
-                    .arg("setup-status")
-                    .stderr(std::process::Stdio::null())
-                    .output()
-                    .map(|output| {
-                        forwarding_readiness(
-                            output.status.success(),
-                            &output.stdout,
-                            lan_config.is_some(),
-                            exit_enabled,
-                        )
-                    })
-                    .unwrap_or_default();
+                (lan_ready, exit_ready) =
+                    std::process::Command::new("/usr/lib/forkop/tailscale/lan.sh")
+                        .arg("setup-status")
+                        .stderr(std::process::Stdio::null())
+                        .output()
+                        .map(|output| {
+                            forwarding_readiness(
+                                output.status.success(),
+                                &output.stdout,
+                                lan_config.is_some(),
+                                exit_enabled,
+                            )
+                        })
+                        .unwrap_or_default();
             }
             synced = Some((signature, std::time::Instant::now()));
         }
@@ -502,10 +503,7 @@ mod tests {
             forwarding_readiness(true, b"lan=0 exit=0\n", true, true),
             (false, false)
         );
-        assert_eq!(
-            forwarding_readiness(true, b"", true, true),
-            (true, true)
-        );
+        assert_eq!(forwarding_readiness(true, b"", true, true), (true, true));
         assert_eq!(
             forwarding_readiness(false, b"lan=1 exit=1\n", true, true),
             (false, false)
