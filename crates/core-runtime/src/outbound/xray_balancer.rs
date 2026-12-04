@@ -234,7 +234,7 @@ impl XrayBalancer {
                 Some((rank, member.index))
             })
             .collect();
-        qualified.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        qualified.sort_unstable_by_key(|(rank, _)| *rank);
 
         let available = qualified.len();
         let expected = settings.expected.max(1).min(available);
