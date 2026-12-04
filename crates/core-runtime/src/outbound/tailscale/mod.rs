@@ -269,6 +269,7 @@ impl Tailscale {
             let mut rules = vec![];
             let mut named_rules = std::collections::HashMap::new();
             let mut addresses_valid = true;
+            let mut approved_lan_routes = Vec::new();
             let mut network = network_rx.borrow_and_update().clone();
             loop {
                 if weak.strong_count() == 0 {
@@ -405,12 +406,17 @@ impl Tailscale {
                                 }
                             }
                             let (lan, exit) = cfg.route_approvals(local.allowed_ips());
+                            approved_lan_routes = if addresses_valid { lan } else { Vec::new() };
                             shared
                                 .exit_approved
                                 .store(addresses_valid && exit, Ordering::Relaxed);
-                            shared
-                                .routes_approved
-                                .store(addresses_valid && lan, Ordering::Relaxed);
+                            shared.routes_approved.store(
+                                !approved_lan_routes.is_empty()
+                                    && approved_lan_routes.len() == cfg.advertise_routes.len(),
+                                Ordering::Relaxed,
+                            );
+                            *shared.approved_lan_routes.write().unwrap() =
+                                approved_lan_routes.clone();
                         }
                         let peers = if addresses_valid {
                             peers.values().cloned().collect()
@@ -425,8 +431,7 @@ impl Tailscale {
                         let _ = shared
                             .cmd_tx
                             .send(Cmd::UpdateLanApproval {
-                                approved: addresses_valid
-                                    && shared.routes_approved.load(Ordering::Relaxed),
+                                approved_routes: approved_lan_routes.clone(),
                                 exit_approved: addresses_valid
                                     && shared.exit_approved.load(Ordering::Relaxed),
                             })

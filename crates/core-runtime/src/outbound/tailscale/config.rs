@@ -46,17 +46,18 @@ impl TailscaleConfig {
         routes
     }
 
-    pub fn route_approvals(&self, allowed: &[String]) -> (bool, bool) {
-        let contains = |route: &IpCidr| {
-            allowed
-                .iter()
-                .any(|a| a.parse::<IpCidr>().ok().as_ref() == Some(route))
-        };
-        let lan = !self.advertise_routes.is_empty() && self.advertise_routes.iter().all(contains);
+    pub fn route_approvals(&self, allowed: &[String]) -> (Vec<IpCidr>, bool) {
+        let allowed: Vec<IpCidr> = allowed.iter().filter_map(|a| a.parse().ok()).collect();
+        let lan = self
+            .advertise_routes
+            .iter()
+            .copied()
+            .filter(|route| allowed.contains(route))
+            .collect();
         let exit = self.advertise_exit_node
             && ["0.0.0.0/0", "::/0"]
                 .iter()
-                .all(|r| contains(&r.parse().unwrap()));
+                .all(|r| allowed.contains(&r.parse().unwrap()));
         (lan, exit)
     }
 
@@ -163,19 +164,25 @@ mod exit_tests {
     use super::*;
     #[test]
     fn exit_and_subnet_approvals_are_independent() {
-        let value =
-            serde_json::json!({"advertise_exit_node":true,"advertise_routes":["192.168.1.0/24"]});
+        let value = serde_json::json!({
+            "advertise_exit_node": true,
+            "advertise_routes": ["192.168.1.0/24", "192.168.2.0/24"]
+        });
         let cfg = TailscaleConfig::parse(value.as_object().unwrap(), "test").unwrap();
-        assert_eq!(cfg.offered_routes().len(), 3);
+        assert_eq!(cfg.offered_routes().len(), 4);
         assert_eq!(
             cfg.route_approvals(&["0.0.0.0/0".into(), "::/0".into()]),
-            (false, true)
+            (vec![], true)
         );
         assert_eq!(
-            cfg.route_approvals(&["192.168.1.0/24".into()]),
-            (true, false)
+            cfg.route_approvals(&["192.168.1.0/24".into(), "192.168.0.0/16".into()]),
+            (vec!["192.168.1.0/24".parse().unwrap()], false)
         );
-        assert_eq!(cfg.route_approvals(&["0.0.0.0/0".into()]), (false, false));
-        assert_eq!(cfg.route_approvals(&[]), (false, false));
+        assert_eq!(
+            cfg.route_approvals(&["192.168.2.0/24".into(), "0.0.0.0/0".into(), "::/0".into()]),
+            (vec!["192.168.2.0/24".parse().unwrap()], true)
+        );
+        assert_eq!(cfg.route_approvals(&["0.0.0.0/0".into()]), (vec![], false));
+        assert_eq!(cfg.route_approvals(&[]), (vec![], false));
     }
 }
