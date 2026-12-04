@@ -211,13 +211,14 @@ fn version_is_the_shape_forkop_parses() {
         assert!(!said.contains("transport.xhttp.http3"), "{said}");
         assert!(!said.contains("with_tailscale"), "{said}");
         assert!(said.contains("transport.xhttp.http2"), "{said}");
+        assert!(said.contains("routing.xray-balancer"), "{said}");
         return;
     }
     // Forkop X turns features on by these tokens: the order is kept and new
     // ones go at the end
     assert!(
         lines.contains(
-            &"Features: transport.xhttp,transport.xhttp.http1,transport.xhttp.http2,transport.xhttp.http3,outbound.trojan,outbound.vless.encryption,sniff.bittorrent-extended,outbound.transport-mark,transport.xhttp.split,transport.grpc.multi,tls.xray-pins,tls.verify-name,transport.finalmask.tlshello,transport.finalmask.tlshello-chain,outbound.socks5"
+            &"Features: transport.xhttp,transport.xhttp.http1,transport.xhttp.http2,transport.xhttp.http3,outbound.trojan,outbound.vless.encryption,sniff.bittorrent-extended,outbound.transport-mark,transport.xhttp.split,transport.grpc.multi,tls.xray-pins,tls.verify-name,transport.finalmask.tlshello,transport.finalmask.tlshello-chain,outbound.socks5,routing.xray-balancer"
         ),
         "{said}"
     );
