@@ -67,11 +67,55 @@ pub fn exit_permitted(packet: &[u8], rules: &[Rule]) -> bool {
     };
     allows_protocol(rules, src, dst, port, proto)
 }
-pub fn permitted(packet: &[u8], routes: &[IpCidr], rules: &[Rule]) -> bool {
+fn approved_destination(
+    address: IpAddr,
+    advertised_routes: &[IpCidr],
+    approved_routes: &[IpCidr],
+) -> bool {
+    if approved_routes.is_empty() {
+        return false;
+    }
+    // Choose the most specific advertisement before checking approval. A broader
+    // approved route cannot grant access to a narrower, unapproved advertisement.
+    // For equally specific advertisements, an unapproved match takes precedence.
+    let destination = address.into();
+    let matching_route = advertised_routes
+        .iter()
+        .filter(|route| route.contains_addr(&destination))
+        .max_by_key(|route| (route.prefix_len(), !approved_routes.contains(route)));
+    matching_route.is_some_and(|route| approved_routes.contains(route))
+}
+
+pub(super) fn reply_permitted(
+    packet: &[u8],
+    lan_ready: bool,
+    exit_ready_and_approved: bool,
+    advertised_routes: &[IpCidr],
+    approved_routes: &[IpCidr],
+) -> bool {
+    let Some((source, _, _)) = super::mesh::packet_ips(packet) else {
+        return false;
+    };
+    if advertised_routes
+        .iter()
+        .any(|route| route.contains_addr(&source.into()))
+    {
+        lan_ready && approved_destination(source, advertised_routes, approved_routes)
+    } else {
+        exit_ready_and_approved && internet_destination(source)
+    }
+}
+
+pub fn permitted(
+    packet: &[u8],
+    advertised_routes: &[IpCidr],
+    approved_routes: &[IpCidr],
+    rules: &[Rule],
+) -> bool {
     let Some((src, dst, len)) = super::mesh::packet_ips(packet) else {
         return false;
     };
-    if !routes.iter().any(|r| r.contains_addr(&dst.into())) {
+    if !approved_destination(dst, advertised_routes, approved_routes) {
         return false;
     }
     if !matches!(dst, IpAddr::V4(_))
@@ -407,15 +451,96 @@ mod tests {
         packet[12..16].copy_from_slice(&[100, 64, 0, 2]);
         packet[16..20].copy_from_slice(&[192, 168, 1, 2]);
         packet[22..24].copy_from_slice(&53u16.to_be_bytes());
-        assert!(permitted(&packet, &routes, &rules));
-        assert!(!permitted(&packet, &routes, &[]));
+        assert!(permitted(&packet, &routes, &routes, &rules));
+        assert!(!permitted(&packet, &routes, &routes, &[]));
         packet[22..24].copy_from_slice(&54u16.to_be_bytes());
-        assert!(!permitted(&packet, &routes, &rules));
+        assert!(!permitted(&packet, &routes, &routes, &rules));
         packet[22..24].copy_from_slice(&53u16.to_be_bytes());
         packet[16] = 8;
-        assert!(!permitted(&packet, &routes, &rules));
+        assert!(!permitted(&packet, &routes, &routes, &rules));
         packet[16] = 192;
         packet[6] = 0x20;
-        assert!(!permitted(&packet, &routes, &rules));
+        assert!(!permitted(&packet, &routes, &routes, &rules));
+    }
+
+    #[test]
+    fn subnet_approvals_apply_independently_to_the_most_specific_route() {
+        let rules: Vec<Rule> = serde_json::from_value(serde_json::json!([{
+            "SrcIPs": ["100.64.0.0/10"],
+            "DstPorts": [{"IP":"192.168.0.0/16","Ports":{"First":53,"Last":53}}]
+        }]))
+        .unwrap();
+        let broad = "192.168.0.0/16".parse().unwrap();
+        let nested = "192.168.1.0/24".parse().unwrap();
+        let separate = "192.168.2.0/24".parse().unwrap();
+        let routes = [nested, broad, separate];
+        let mut packet = [0; 28];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&28u16.to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[100, 64, 0, 2]);
+        packet[16..20].copy_from_slice(&[192, 168, 1, 2]);
+        packet[22..24].copy_from_slice(&53u16.to_be_bytes());
+
+        assert!(permitted(&packet, &routes, &[nested], &rules));
+        assert!(!permitted(&packet, &routes, &[broad], &rules));
+        assert!(!permitted(&packet, &routes, &[separate], &rules));
+        packet[18] = 2;
+        assert!(permitted(&packet, &routes, &[separate], &rules));
+        assert!(!permitted(&packet, &routes, &[nested], &rules));
+        packet[18] = 3;
+        assert!(permitted(&packet, &routes, &[broad], &rules));
+        assert!(!permitted(&packet, &routes, &[], &rules));
+    }
+
+    #[test]
+    fn queued_replies_require_current_readiness_and_approval() {
+        let broad = "192.168.0.0/16".parse().unwrap();
+        let nested = "192.168.1.0/24".parse().unwrap();
+        let public_advertised = "1.1.1.0/24".parse().unwrap();
+        let advertised = [broad, nested, public_advertised];
+        let mut packet = [0; 28];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&28u16.to_be_bytes());
+        packet[9] = 17;
+        packet[16..20].copy_from_slice(&[100, 64, 0, 2]);
+
+        packet[12..16].copy_from_slice(&[192, 168, 1, 2]);
+        assert!(reply_permitted(
+            &packet,
+            true,
+            false,
+            &advertised,
+            &[nested]
+        ));
+        assert!(!reply_permitted(
+            &packet,
+            true,
+            false,
+            &advertised,
+            &[broad]
+        ));
+        assert!(!reply_permitted(&packet, true, true, &advertised, &[broad]));
+        assert!(!reply_permitted(
+            &packet,
+            false,
+            true,
+            &advertised,
+            &[nested]
+        ));
+
+        packet[12..16].copy_from_slice(&[1, 1, 1, 1]);
+        assert!(!reply_permitted(&packet, true, true, &advertised, &[]));
+        packet[12..16].copy_from_slice(&[8, 8, 8, 8]);
+        assert!(reply_permitted(&packet, false, true, &advertised, &[]));
+        assert!(!reply_permitted(
+            &packet,
+            true,
+            false,
+            &advertised,
+            &[broad]
+        ));
+        packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        assert!(!reply_permitted(&packet, true, true, &advertised, &[broad]));
     }
 }
