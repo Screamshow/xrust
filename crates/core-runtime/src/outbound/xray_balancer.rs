@@ -27,6 +27,15 @@ pub struct XrayBalancer {
     last: AtomicUsize,
 }
 
+#[cfg(any(feature = "clash-api", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Available,
+    Unverified,
+    Fallback(usize),
+    Unavailable,
+}
+
 struct Member {
     index: usize,
     original: String,
@@ -119,19 +128,43 @@ impl XrayBalancer {
     }
 
     pub fn pick(&self, router: &RouterInner) -> io::Result<usize> {
-        let snapshot = self
-            .observer_tag()
+        self.pick_from(self.observations(router))?
+            .ok_or_else(|| io::Error::other("xray_balancer has no qualified or fallback outbound"))
+    }
+
+    #[cfg(feature = "clash-api")]
+    pub(crate) fn status(&self, router: &RouterInner) -> Status {
+        self.status_from(self.observations(router))
+    }
+
+    fn observations(&self, router: &RouterInner) -> Option<Arc<[Observation]>> {
+        self.observer_tag()
             .filter(|_| self.uses_observation())
             .and_then(|tag| router.xray_observatories.get(tag))
-            .map(|observer| observer.snapshot());
-        self.pick_from(snapshot)?
-            .ok_or_else(|| io::Error::other("xray_balancer has no qualified or fallback outbound"))
+            .map(|observer| observer.snapshot())
     }
 
     fn uses_observation(&self) -> bool {
         match self.options.strategy {
             Strategy::Random | Strategy::RoundRobin => self.options.fallback.is_some(),
             Strategy::LeastPing | Strategy::LeastLoad(_) => true,
+        }
+    }
+
+    #[cfg(any(feature = "clash-api", test))]
+    fn status_from(&self, snapshot: Option<Arc<[Observation]>>) -> Status {
+        let snapshot = snapshot.filter(|_| self.uses_observation());
+        let observations = snapshot.as_deref().unwrap_or_default();
+        if self.build_pool(observations).is_empty() {
+            return self.fallback.map_or(Status::Unavailable, Status::Fallback);
+        }
+        if observations
+            .iter()
+            .any(|record| record.alive && self.by_index.contains_key(&record.index))
+        {
+            Status::Available
+        } else {
+            Status::Unverified
         }
     }
 
@@ -391,6 +424,34 @@ mod tests {
                 deviation_ns: deviation,
             }),
         }
+    }
+
+    #[test]
+    fn status_uses_the_qualified_pool_without_changing_the_last_pick() {
+        let mut group = group(
+            json!({"type":"leastLoad", "settings":{"maxRTT":"800ms", "tolerance":0.2}}),
+            Some("fallback"),
+        );
+        let known = Arc::from([
+            burst(0, 800_000_000, 1, 7, 0),
+            burst(1, 200_000_000, 1, 7, 2),
+        ]);
+        assert_eq!(group.status_from(None), Status::Fallback(5));
+        assert_eq!(group.status_from(Some(known)), Status::Fallback(5));
+        let healthy = Arc::from([burst(2, 200_000_000, 1, 7, 1)]);
+        assert_eq!(group.status_from(Some(healthy)), Status::Available);
+        assert_eq!(group.now(), None);
+        group.fallback = None;
+        assert_eq!(group.status_from(None), Status::Unavailable);
+    }
+
+    #[test]
+    fn polling_unverified_round_robin_does_not_consume_a_pick() {
+        let group = group(json!({"type":"roundRobin"}), Some("fallback"));
+        assert_eq!(group.pick_from(None).unwrap(), Some(0));
+        assert_eq!(group.status_from(None), Status::Unverified);
+        assert_eq!(group.now(), Some(0));
+        assert_eq!(group.pick_from(None).unwrap(), Some(1));
     }
 
     #[test]
