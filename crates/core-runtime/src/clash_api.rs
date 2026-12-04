@@ -34,7 +34,7 @@ use tokio::task::JoinHandle;
 
 use crate::clash_state;
 use crate::inbound::Target;
-use crate::outbound::xray_balancer::MANUAL_PROBE;
+use crate::outbound::xray_balancer::{MANUAL_PROBE, Status as BalancerStatus};
 use crate::route::{Outbound, Router, SelectError};
 #[cfg(not(feature = "forkop-client-lite"))]
 use crate::zip;
@@ -1492,6 +1492,18 @@ fn proxy_info_outbound(
             let selected = group.now().map_or("", |index| inner.tag_of(index));
             info.insert("now".into(), json!(selected));
             info.insert("all".into(), json!(group.all()));
+            let status = match group.status(inner) {
+                BalancerStatus::Available => "available",
+                BalancerStatus::Unverified => "unverified",
+                BalancerStatus::Unavailable => "unavailable",
+                BalancerStatus::Fallback(index) => match inner.outbounds.get(index) {
+                    Some(Outbound::Direct(_)) => "direct",
+                    Some(Outbound::Block(_)) => "blocked",
+                    Some(_) => "fallback",
+                    None => "unavailable",
+                },
+            };
+            info.insert("balancerStatus".into(), json!(status));
         }
         _ => {}
     }
