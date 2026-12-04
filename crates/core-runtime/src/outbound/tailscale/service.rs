@@ -5,6 +5,7 @@ use std::{path::Path, sync::atomic::Ordering, time::Duration};
 const STATUS: &str = "/var/run/forkop/ui-state/tailscale-status.json";
 const AUTH: &str = "/var/run/forkop/ui-state/tailscale-auth";
 const CONTROL_SERVER: &str = "/etc/forkop-tailscale/control-server";
+const LAN_CONFIG: &str = "/etc/forkop-tailscale/lan.json";
 const ROUTERICH_STATE: &str = "/etc/forkop-tailscale/routerich";
 const ROUTERICH_REGISTERED: &str = "/etc/forkop-tailscale/routerich/registered";
 const NATIVE_BINARY: &str = "/usr/bin/xrust";
@@ -130,7 +131,7 @@ fn default_route_devices(ipv4: &str, ipv6: &str) -> std::collections::BTreeSet<S
 
 /// What the network helpers set up against: the default route devices with
 /// their interface indexes (a reconnected PPPoE link gets a new one), the
-/// tailnet device, and IPv4 forwarding. Read from /proc and /sys, no process.
+/// tailnet device, IPv4 forwarding, and the state file recreated by fw4.
 fn network_signature() -> String {
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
     let devices = default_route_devices(&read("/proc/net/route"), &read("/proc/net/ipv6_route"));
@@ -138,13 +139,38 @@ fn network_signature() -> String {
     for device in devices.iter().map(String::as_str).chain(["forkop-tslan"]) {
         signature.push_str(&format!("{device}:{:?} ", ifindex(device)));
     }
-    signature.push_str(read("/proc/sys/net/ipv4/ip_forward").trim());
+    signature.push_str(&format!(
+        "{} {:?}",
+        read("/proc/sys/net/ipv4/ip_forward").trim(),
+        file_stamp("/var/run/fw4.state")
+    ));
     signature
 }
 
-/// The helpers also repair rules a firewall reload removed; nothing reports
-/// that reload, so they run at least this often.
+/// Periodic recovery also covers rules deleted without a change to fw4 state.
 const NETWORK_RESYNC: Duration = Duration::from_secs(10);
+
+fn forwarding_readiness(
+    success: bool,
+    output: &[u8],
+    lan_requested: bool,
+    exit_requested: bool,
+) -> (bool, bool) {
+    let (lan, exit) = if success {
+        match output {
+            b"lan=1 exit=1\n" => (true, true),
+            b"lan=1 exit=0\n" => (true, false),
+            b"lan=0 exit=1\n" => (false, true),
+            // Older packaged helpers treat setup-status as setup and report
+            // a single success status without writing to stdout.
+            b"" => (true, true),
+            _ => (false, false),
+        }
+    } else {
+        (false, false)
+    };
+    (lan_requested && lan, exit_requested && exit)
+}
 
 fn cleanup_network() {
     // Embedded: an old incoming Forkop package removes the newer helper files.
@@ -168,6 +194,8 @@ if [ -f /var/run/forkop/ui-state/tailscale-lan-owned ]; then
  ip -6 route flush table 52743 2>/dev/null || true
  table=$(ucode /usr/lib/forkop/core/constants.uc get NFT_TABLE_NAME 2>/dev/null)
  interfaces=$(ucode /usr/lib/forkop/core/constants.uc get NFT_INTERFACE_SET_NAME 2>/dev/null)
+ nft flush chain inet "${table:-ForkopTable}" forkop_ts_exit_probe 2>/dev/null || true
+ nft delete chain inet "${table:-ForkopTable}" forkop_ts_exit_probe 2>/dev/null || true
  configured=$(uci -q get forkop.settings.source_network_interfaces)
  case " $configured " in *' forkop-tslan '*) ;; *)
   nft delete element inet "${table:-ForkopTable}" "${interfaces:-forkop_interfaces}" '{ "forkop-tslan" }' 2>/dev/null || true;;
@@ -199,13 +227,52 @@ fn status(value: serde_json::Value) -> std::io::Result<()> {
     std::fs::write(format!("{STATUS}.new"), value.to_string())?;
     std::fs::rename(format!("{STATUS}.new"), STATUS)
 }
+
+fn sync_lan_config() -> std::io::Result<Option<serde_json::Value>> {
+    if Path::new(LAN_CONFIG).is_file() {
+        // Older Forkop builds do not implement sync. Keep their saved snapshot.
+        let _ = std::process::Command::new("ucode")
+            .args([
+                "-L",
+                "/usr/lib/forkop",
+                "/usr/lib/forkop/tailscale/action.uc",
+                "lan",
+                "sync",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    match std::fs::read_to_string(LAN_CONFIG) {
+        Ok(contents) => Ok(Some(serde_json::from_str(&contents)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+enum RunOutcome {
+    Stopped,
+    LanChanged,
+}
+
+fn apply_lan_config(config: &mut serde_json::Value, lan: Option<&serde_json::Value>, exit: bool) {
+    let routes = lan.and_then(|lan| lan["routes"].as_array());
+    config["system_interface"] = (exit || routes.is_some_and(|routes| !routes.is_empty())).into();
+    config["advertise_routes"] = serde_json::Value::Array(routes.cloned().unwrap_or_default());
+}
+
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !compatible() {
         cleanup_network();
         return Ok(());
     }
     let result = tokio::select! {
-        result = run_inner() => result,
+        result = async {
+            while let RunOutcome::LanChanged = run_inner().await? {
+                cleanup_network();
+            }
+            Ok(())
+        } => result,
         _ = async {
             let mut checked = compatibility_stamp();
             loop {
@@ -230,8 +297,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     result
 }
-async fn run_inner() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_inner() -> Result<RunOutcome, Box<dyn std::error::Error>> {
     status(serde_json::json!({"state":"connecting"}))?;
+    let mut lan_config = sync_lan_config()?;
     let auth = match std::fs::read_to_string(AUTH) {
         Ok(value) => {
             std::fs::remove_file(AUTH)?;
@@ -263,21 +331,10 @@ async fn run_inner() -> Result<(), Box<dyn std::error::Error>> {
         }
         config["auth_key"] = auth.into();
     }
-    let lan_config: Option<serde_json::Value> =
-        std::fs::read_to_string("/etc/forkop-tailscale/lan.json")
-            .ok()
-            .map(|s| serde_json::from_str(&s))
-            .transpose()?;
     let exit_enabled = Path::new("/etc/forkop-tailscale/exit-enabled").exists();
     config["advertise_exit_node"] = exit_enabled.into();
-    if exit_enabled {
-        config["system_interface"] = true.into();
-    }
-    if let Some(lan) = &lan_config {
-        config["system_interface"] = true.into();
-        config["advertise_routes"] = lan["routes"].clone();
-    }
-    let endpoint = Tailscale::build(config.as_object().unwrap(), "tailscale")?;
+    apply_lan_config(&mut config, lan_config.as_ref(), exit_enabled);
+    let mut endpoint = Tailscale::build(config.as_object().unwrap(), "tailscale")?;
     let mut delay = 2;
     let shared = loop {
         match endpoint.shared().await {
@@ -291,7 +348,7 @@ async fn run_inner() -> Result<(), Box<dyn std::error::Error>> {
                         "Ключ отклонён или требуется авторизация устройства в Tailscale."
                     }}))?;
                     stay_stopped();
-                    return Ok(());
+                    return Ok(RunOutcome::Stopped);
                 }
                 let retry_after = super::session::retry_after(&error);
                 let wait = retry_after.unwrap_or_else(|| Duration::from_secs(delay));
@@ -300,9 +357,20 @@ async fn run_inner() -> Result<(), Box<dyn std::error::Error>> {
                         "error_kind":format!("{:?}", error.kind()), "error_reason":safe_failure_reason(&error), "retry_in_seconds":wait.as_secs()}),
                 )?;
                 if !Path::new("/etc/forkop-tailscale/enabled").exists() {
-                    return Ok(());
+                    return Ok(RunOutcome::Stopped);
                 }
                 tokio::time::sleep(wait).await;
+                if !Path::new("/etc/forkop-tailscale/enabled").exists() {
+                    return Ok(RunOutcome::Stopped);
+                }
+                if lan_config.is_some()
+                    && let Ok(current) = sync_lan_config()
+                    && current != lan_config
+                {
+                    lan_config = current;
+                    apply_lan_config(&mut config, lan_config.as_ref(), exit_enabled);
+                    endpoint = Tailscale::build(config.as_object().unwrap(), "tailscale")?;
+                }
                 if retry_after.is_none() {
                     delay = (delay * 2).min(30);
                 }
@@ -320,7 +388,7 @@ async fn run_inner() -> Result<(), Box<dyn std::error::Error>> {
             .status()
             .is_ok_and(|s| s.success())
     };
-    let (mut udp_ready, mut lan_ready) = (false, false);
+    let (mut udp_ready, mut lan_ready, mut exit_ready) = (false, false, false);
     let mut synced: Option<(String, std::time::Instant)> = None;
     loop {
         if Path::new("/var/run/forkop/ui-state/tailscale-stopping").exists() {
@@ -334,28 +402,56 @@ async fn run_inner() -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .is_none_or(|(last, at)| *last != signature || at.elapsed() >= NETWORK_RESYNC);
         if due {
+            if lan_config.is_some()
+                && matches!(sync_lan_config(), Ok(current) if current != lan_config)
+            {
+                status(serde_json::json!({"state":"connecting"}))?;
+                return Ok(RunOutcome::LanChanged);
+            }
             udp_ready = helper("/usr/lib/forkop/tailscale/transport.sh");
-            lan_ready = if lan_config.is_some() || exit_enabled {
-                helper("/usr/lib/forkop/tailscale/lan.sh")
-            } else {
-                true
-            };
+            if lan_config.is_some() || exit_enabled {
+                (lan_ready, exit_ready) = std::process::Command::new("/usr/lib/forkop/tailscale/lan.sh")
+                    .arg("setup-status")
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .map(|output| {
+                        forwarding_readiness(
+                            output.status.success(),
+                            &output.stdout,
+                            lan_config.is_some(),
+                            exit_enabled,
+                        )
+                    })
+                    .unwrap_or_default();
+            }
             synced = Some((signature, std::time::Instant::now()));
         }
         if shared
             .cmd_tx
-            .send(super::engine::Cmd::UpdateForwardingReady { ready: lan_ready })
+            .send(super::engine::Cmd::UpdateForwardingReady {
+                lan_ready,
+                exit_ready,
+            })
             .await
             .is_err()
         {
             break;
         }
+        let lan_approved_routes = shared
+            .approved_lan_routes
+            .read()
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let forwarding_failed = (lan_config.is_some() || exit_enabled) && !lan_ready && !exit_ready;
         status(
             serde_json::json!({"state":if shared.control_connected.load(Ordering::Relaxed) {"connected"} else {"reconnecting"}, "ip":shared.local_ip().to_string(),
             "udp_ready":udp_ready,"transport":shared.transport.read().unwrap().clone(),
             "stable_tailnet_id":&*shared.stable_tailnet_id.read().unwrap(),
-            "lan_ready":lan_ready, "exit_ready":exit_enabled && lan_ready, "exit_approved":shared.exit_approved.load(Ordering::Relaxed), "routes_approved":shared.routes_approved.load(Ordering::Relaxed),
-            "message":if lan_ready {None} else {Some("Не удалось настроить передачу трафика Tailscale")},
+            "lan_ready":lan_ready, "exit_ready":exit_ready, "exit_approved":shared.exit_approved.load(Ordering::Relaxed), "routes_approved":shared.routes_approved.load(Ordering::Relaxed),
+            "lan_approved_routes":lan_approved_routes,
+            "message":if forwarding_failed {Some("Не удалось настроить передачу трафика Tailscale")} else {None},
             "updated_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()}),
         )?;
         // Service stop kills the process and closes every remote listener.
@@ -364,12 +460,62 @@ async fn run_inner() -> Result<(), Box<dyn std::error::Error>> {
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    Ok(())
+    Ok(RunOutcome::Stopped)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshing_lan_updates_routes_without_changing_registration_config() {
+        let mut config = serde_json::json!({"state_directory":"fixture", "auth_key":"fixture"});
+        let lan = serde_json::json!({"device":"br-lan", "routes":["172.16.9.0/24"]});
+        apply_lan_config(&mut config, Some(&lan), false);
+        assert_eq!(config["advertise_routes"], lan["routes"]);
+        assert_eq!(config["system_interface"], true);
+
+        apply_lan_config(&mut config, None, true);
+        assert_eq!(config["advertise_routes"], serde_json::json!([]));
+        assert_eq!(config["system_interface"], true);
+        apply_lan_config(&mut config, None, false);
+        assert_eq!(config["system_interface"], false);
+        assert_eq!(config["auth_key"], "fixture");
+        assert_eq!(config["state_directory"], "fixture");
+    }
+
+    #[test]
+    fn lan_and_exit_readiness_are_independent() {
+        assert_eq!(
+            forwarding_readiness(true, b"lan=1 exit=0\n", true, true),
+            (true, false)
+        );
+        assert_eq!(
+            forwarding_readiness(true, b"lan=0 exit=1\n", true, true),
+            (false, true)
+        );
+        assert_eq!(
+            forwarding_readiness(true, b"lan=1 exit=1\n", false, true),
+            (false, true)
+        );
+        assert_eq!(
+            forwarding_readiness(true, b"lan=0 exit=0\n", true, true),
+            (false, false)
+        );
+        assert_eq!(
+            forwarding_readiness(true, b"", true, true),
+            (true, true)
+        );
+        assert_eq!(
+            forwarding_readiness(false, b"lan=1 exit=1\n", true, true),
+            (false, false)
+        );
+        assert_eq!(
+            forwarding_readiness(true, b"invalid\n", true, true),
+            (false, false)
+        );
+    }
+
     #[test]
     fn default_route_devices_come_from_both_tables() {
         let ipv4 = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\

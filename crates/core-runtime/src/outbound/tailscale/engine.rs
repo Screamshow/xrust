@@ -32,14 +32,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub enum Cmd {
     UpdateForwardingReady {
-        ready: bool,
+        lan_ready: bool,
+        exit_ready: bool,
     },
     UpdateLocalAddresses {
         addresses: Vec<IpAddr>,
         resp: oneshot::Sender<io::Result<()>>,
     },
     UpdateLanApproval {
-        approved: bool,
+        approved_routes: Vec<IpCidr>,
         exit_approved: bool,
     },
     UpdateAccess {
@@ -90,6 +91,7 @@ pub struct TailscaleShared {
     local_ip: std::sync::RwLock<IpAddr>,
     pub control_connected: std::sync::atomic::AtomicBool,
     pub routes_approved: std::sync::atomic::AtomicBool,
+    pub(crate) approved_lan_routes: RwLock<Vec<IpCidr>>,
     pub exit_approved: std::sync::atomic::AtomicBool,
 }
 
@@ -302,6 +304,7 @@ pub fn spawn_tailscale_engine_with_tun(
         local_ip: std::sync::RwLock::new(local_ip),
         control_connected: std::sync::atomic::AtomicBool::new(false),
         routes_approved: std::sync::atomic::AtomicBool::new(false),
+        approved_lan_routes: RwLock::new(Vec::new()),
         exit_approved: std::sync::atomic::AtomicBool::new(false),
         cmd_tx,
         next_id: AtomicU32::new(1),
@@ -314,9 +317,10 @@ pub fn spawn_tailscale_engine_with_tun(
         let mut tun_reader: Option<super::lan::TunReader> = None;
         let mtu = cfg.system_interface_mtu.unwrap_or(1280).min(1280) as usize;
         let mut lan_rules = vec![];
-        let mut lan_approved = false;
+        let mut approved_lan_routes = Vec::new();
         let mut exit_approved = false;
-        let mut forwarding_ready = tun.is_none();
+        let mut lan_ready = tun.is_none();
+        let mut exit_ready = tun.is_none();
         let mut device = TailscaleDevice::new(mtu);
 
         let local_cidr = match local_ip {
@@ -388,9 +392,16 @@ pub fn spawn_tailscale_engine_with_tun(
                     mesh.finish_udp_tx().await;
                 }
                 match cmd {
-                    Cmd::UpdateForwardingReady { ready } => {
-                        reset_tun_reader |= forwarding_ready != ready;
-                        forwarding_ready = ready;
+                    Cmd::UpdateForwardingReady {
+                        lan_ready: lan,
+                        exit_ready: exit,
+                    } => {
+                        reset_tun_reader |= lan_ready != lan || exit_ready != exit;
+                        lan_ready = lan;
+                        exit_ready = exit;
+                        if let Some(web) = &mut web {
+                            web.set_exit_approved(exit_approved && exit_ready);
+                        }
                     }
                     Cmd::UpdateLocalAddresses { addresses, resp } => {
                         if addresses.is_empty()
@@ -412,7 +423,7 @@ pub fn spawn_tailscale_engine_with_tun(
                         udp_sessions.clear();
                         web = new_web().map(|mut bridge| {
                             bridge.update_rules(lan_rules.clone());
-                            bridge.set_exit_approved(exit_approved);
+                            bridge.set_exit_approved(exit_approved && exit_ready);
                             bridge
                         });
                         sockets = SocketSet::new(vec![]);
@@ -437,14 +448,15 @@ pub fn spawn_tailscale_engine_with_tun(
                         let _ = resp.send(Ok(()));
                     }
                     Cmd::UpdateLanApproval {
-                        approved,
+                        approved_routes,
                         exit_approved: exit,
                     } => {
-                        reset_tun_reader |= lan_approved != approved || exit_approved != exit;
-                        lan_approved = approved;
+                        reset_tun_reader |=
+                            approved_lan_routes != approved_routes || exit_approved != exit;
+                        approved_lan_routes = approved_routes;
                         exit_approved = exit;
                         if let Some(web) = &mut web {
-                            web.set_exit_approved(exit);
+                            web.set_exit_approved(exit && exit_ready);
                         }
                     }
                     Cmd::UpdateAccess { rules } => {
@@ -577,7 +589,7 @@ pub fn spawn_tailscale_engine_with_tun(
                 if let Some(reader) = tun_reader.take() {
                     reader.stop().await;
                 }
-                if forwarding_ready
+                if (lan_ready || exit_ready)
                     && mesh.is_some()
                     && let Some(tun) = &tun
                 {
@@ -631,32 +643,48 @@ pub fn spawn_tailscale_engine_with_tun(
                 if let Ok(packets) = mesh.poll().await {
                     queued_work |= mesh.more_work();
                     for packet in packets {
-                        if forwarding_ready
-                            && let Some(tun) = &tun
-                            && !super::mesh::packet_ips(&packet)
-                                .is_some_and(|(_, dst, _)| mesh.local_ips().contains(&dst))
-                            && ((lan_approved
-                                && super::lan::permitted(
-                                    &packet,
-                                    &cfg.advertise_routes,
-                                    &lan_rules,
-                                ))
-                                || (exit_approved
-                                    && super::lan::exit_permitted(&packet, &lan_rules)))
-                        {
-                            if tun.write(&packet).is_err() {
-                                tun_write_errors += 1;
-                            }
+                        let Some((_, dst, _)) = super::mesh::packet_ips(&packet) else {
+                            continue;
+                        };
+                        if mesh.local_ips().contains(&dst) {
+                            device.rx.push_back(packet);
                             continue;
                         }
-                        if super::mesh::packet_ips(&packet)
-                            .is_some_and(|(_, dst, _)| mesh.local_ips().contains(&dst))
-                        {
-                            device.rx.push_back(packet);
+                        if let Some(tun) = &tun {
+                            let advertised_lan = cfg
+                                .advertise_routes
+                                .iter()
+                                .any(|route| route.contains_addr(&dst.into()));
+                            let permitted = if advertised_lan {
+                                lan_ready
+                                    && super::lan::permitted(
+                                        &packet,
+                                        &cfg.advertise_routes,
+                                        &approved_lan_routes,
+                                        &lan_rules,
+                                    )
+                            } else {
+                                exit_ready
+                                    && exit_approved
+                                    && super::lan::exit_permitted(&packet, &lan_rules)
+                            };
+                            if permitted && tun.write(&packet).is_err() {
+                                tun_write_errors += 1;
+                            }
                         }
                     }
                 }
-                if forwarding_ready && let Some(tun) = &tun {
+                if (lan_ready || exit_ready) && let Some(tun) = &tun {
+                    // Pending replies can outlive readiness and approval changes.
+                    let allow_reply = |packet: &[u8]| {
+                        super::lan::reply_permitted(
+                            packet,
+                            lan_ready,
+                            exit_ready && exit_approved,
+                            &cfg.advertise_routes,
+                            &approved_lan_routes,
+                        )
+                    };
                     if let Some(reader) = &mut tun_reader {
                         // Keep the same 256-packet fairness budget as the inline path.
                         const BATCH_BUDGET: usize = 256 / super::mesh::TUN_TX_BATCH;
@@ -664,7 +692,10 @@ pub fn spawn_tailscale_engine_with_tun(
                             match reader.try_recv() {
                                 Ok(mut batch) => {
                                     tun_read_packets += batch.len() as u64;
-                                    tun_send_errors += mesh.send_batch(&mut batch).await as u64;
+                                    batch.retain(|packet| allow_reply(packet));
+                                    if !batch.is_empty() {
+                                        tun_send_errors += mesh.send_batch(&mut batch).await as u64;
+                                    }
                                     queued_work |= index + 1 == BATCH_BUDGET;
                                 }
                                 Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -689,6 +720,9 @@ pub fn spawn_tailscale_engine_with_tun(
                                     tun_read_packets += 1;
                                     if index == 255 {
                                         queued_work = true;
+                                    }
+                                    if !allow_reply(&packet) {
+                                        continue;
                                     }
                                     tun_tx.push(packet);
                                     if tun_tx.len() == super::mesh::TUN_TX_BATCH {
@@ -812,7 +846,7 @@ pub fn spawn_tailscale_engine_with_tun(
                 let forwarding = async {
                     if let Some(reader) = &mut tun_reader {
                         reader.wait().await;
-                    } else if forwarding_ready
+                    } else if (lan_ready || exit_ready)
                         && tun_read_healthy
                         && let Some(tun) = &tun
                     {
