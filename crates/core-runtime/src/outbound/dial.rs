@@ -553,6 +553,23 @@ pub async fn connect_tcp(host: &str, port: u16, options: &DialOptions) -> io::Re
     // resolution always goes through the dns service when one is installed,
     // options or not: that is the whole point of `route.default_domain_resolver`
     let addrs = resolve_with(host, port, options.domain_strategy).await?;
+    connect_tcp_addresses(host, addrs, options).await
+}
+
+pub(crate) async fn connect_tcp_system(
+    host: &str,
+    port: u16,
+    options: &DialOptions,
+) -> io::Result<TcpStream> {
+    let addrs = tokio::net::lookup_host((host, port)).await?.collect();
+    connect_tcp_addresses(host, addrs, options).await
+}
+
+async fn connect_tcp_addresses(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+    options: &DialOptions,
+) -> io::Result<TcpStream> {
     if addrs.is_empty() {
         return Err(io::Error::other(format!("no address for {host}")));
     }

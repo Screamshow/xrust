@@ -297,3 +297,94 @@ async fn an_instant_answer_is_a_delay_and_not_an_error() {
     instance.shutdown_wait().await;
     task.abort();
 }
+
+#[tokio::test]
+async fn xray_manual_delay_preserves_round_robin_traffic_selection() {
+    let first_hits = Arc::new(AtomicUsize::new(0));
+    let second_hits = Arc::new(AtomicUsize::new(0));
+    let (first, first_task) = proxy(0, first_hits.clone()).await;
+    let (second, second_task) = proxy(0, second_hits.clone()).await;
+    let instance = core_runtime::start(&json!({
+        "experimental":{"clash_api":{"external_controller":"127.0.0.1:0"}},
+        "outbounds":[
+            {"type":"http","tag":"first","server":"127.0.0.1","server_port":first},
+            {"type":"http","tag":"second","server":"127.0.0.1","server_port":second},
+            {"type":"xray_balancer","tag":"provider","outbounds":["second","first"],
+             "strategy":{"type":"roundRobin"}}
+        ],"route":{"final":"provider"}
+    }))
+    .await
+    .unwrap();
+    let addr = instance.clash_api_addr().unwrap();
+    let query = "?timeout=2000&url=http://example.test/";
+    for _ in 0..2 {
+        let (status, body) = api(addr, &format!("/proxies/provider/delay{query}")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body["delay"].as_u64().unwrap() > 0);
+    }
+    assert_eq!(first_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+    let (status, map) = api(addr, &format!("/group/provider/delay{query}")).await;
+    assert_eq!(status, 200, "{map}");
+    assert_eq!(map.as_object().unwrap().len(), 2);
+    assert!(map["first"].as_u64().unwrap() > 0);
+    assert!(map["second"].as_u64().unwrap() > 0);
+    assert_eq!(api(addr, "/proxies/provider").await.1["now"], "");
+    let target = core_runtime::inbound::Target::Domain("example.test".into(), 80);
+    let router = instance.router();
+    let _conn = router.connect(&target).await.unwrap();
+    assert_eq!(api(addr, "/proxies/provider").await.1["now"], "first");
+
+    let first_index = router.index_of("first").unwrap();
+    router.record_delay(first_index, 99_999);
+    let (status, body) = api(addr, &format!("/proxies/provider/delay{query}")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(second_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(router.delay_history(first_index).unwrap().1, 99_999);
+    assert_eq!(api(addr, "/proxies/provider").await.1["now"], "first");
+    let _conn = router.connect(&target).await.unwrap();
+    assert_eq!(api(addr, "/proxies/provider").await.1["now"], "second");
+    instance.shutdown_wait().await;
+    first_task.abort();
+    second_task.abort();
+}
+
+#[tokio::test]
+async fn xray_group_delay_reports_nested_fallback_under_the_member_tag() {
+    let fallback_hits = Arc::new(AtomicUsize::new(0));
+    let member_hits = Arc::new(AtomicUsize::new(0));
+    let (fallback, fallback_task) = proxy(0, fallback_hits.clone()).await;
+    let (member, member_task) = proxy(0, member_hits.clone()).await;
+    let instance = core_runtime::start(&json!({
+        "experimental":{"clash_api":{"external_controller":"127.0.0.1:0"}},
+        "outbounds":[
+            {"type":"http","tag":"backup","server":"127.0.0.1","server_port":fallback},
+            {"type":"http","tag":"member","server":"127.0.0.1","server_port":member},
+            {"type":"xray_balancer","tag":"least","outbounds":["member"],
+             "strategy":{"type":"leastPing"},"fallback":"backup"},
+            {"type":"xray_balancer","tag":"outer","outbounds":["least","member"],
+             "strategy":{"type":"roundRobin"}}
+        ],"route":{"final":"outer"}
+    }))
+    .await
+    .unwrap();
+    let addr = instance.clash_api_addr().unwrap();
+    let query = "?timeout=2000&url=http://example.test/";
+    let (status, delay) = api(addr, &format!("/proxies/outer/delay{query}")).await;
+    assert_eq!(status, 200, "{delay}");
+    assert!(delay["delay"].as_u64().unwrap() > 0);
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(member_hits.load(Ordering::SeqCst), 0);
+
+    let (status, map) = api(addr, &format!("/group/outer/delay{query}")).await;
+    assert_eq!(status, 200, "{map}");
+    assert_eq!(map.as_object().unwrap().len(), 2);
+    assert!(map["least"].as_u64().unwrap() > 0);
+    assert!(map["member"].as_u64().unwrap() > 0);
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(member_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(api(addr, "/proxies/least").await.1["now"], "");
+    instance.shutdown_wait().await;
+    fallback_task.abort();
+    member_task.abort();
+}

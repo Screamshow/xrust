@@ -61,7 +61,7 @@ fn version_line() -> String {
     };
     format!(
         "xrust version {version}\n\
-         Features: transport.xhttp,transport.xhttp.http1,transport.xhttp.http2{xhttp_h3},outbound.trojan,outbound.vless.encryption,sniff.bittorrent-extended,outbound.transport-mark,transport.xhttp.split,transport.grpc.multi,tls.xray-pins,tls.verify-name,transport.finalmask.tlshello,transport.finalmask.tlshello-chain,outbound.socks5\n\
+         Features: transport.xhttp,transport.xhttp.http1,transport.xhttp.http2{xhttp_h3},outbound.trojan,outbound.vless.encryption,sniff.bittorrent-extended,outbound.transport-mark,transport.xhttp.split,transport.grpc.multi,tls.xray-pins,tls.verify-name,transport.finalmask.tlshello,transport.finalmask.tlshello-chain,outbound.socks5,routing.xray-balancer\n\
          Tags: with_utls,with_clash_api{tailscale}\n{edition}"
     )
 }
