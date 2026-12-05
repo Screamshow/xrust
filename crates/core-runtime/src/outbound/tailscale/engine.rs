@@ -941,6 +941,8 @@ mod mesh_tests {
     fn node(secret: &StaticSecret, ip: &str, port: u16) -> PeerObj {
         PeerObj {
             disco_key: None,
+            cap: 0,
+            cap_map: Default::default(),
             is_wireguard_only: false,
             home_derp: None,
             id: 1,

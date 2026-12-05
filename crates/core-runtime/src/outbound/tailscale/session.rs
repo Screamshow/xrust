@@ -14,9 +14,9 @@ use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-// TS2021 netmap dialect of Tailscale v1.104.7. The embedded profile uses direct
+// TS2021 netmap dialect of Tailscale v1.106.4. The embedded profile uses direct
 // UDP and DERP. Optional upstream Peer Relay and C2N features are disabled.
-pub const CAPABILITY_VERSION: u32 = 148;
+pub const CAPABILITY_VERSION: u32 = 152;
 const LIMIT: usize = 1024 * 1024;
 fn map_hostinfo(hostname: &str, routes: &[String], home: Option<u16>) -> serde_json::Value {
     map_network_hostinfo(

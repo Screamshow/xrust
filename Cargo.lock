@@ -400,6 +400,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -1453,6 +1454,7 @@ dependencies = [
  "kem",
  "rand_core 0.6.4",
  "sha3",
+ "zeroize",
 ]
 
 [[package]]

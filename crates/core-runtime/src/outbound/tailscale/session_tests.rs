@@ -15,6 +15,8 @@ async fn client(peer: &fixture::Peer) -> Tailscale {
     .unwrap();
     mesh.update_peers(&[control::PeerObj {
         disco_key: None,
+        cap: 0,
+        cap_map: Default::default(),
         is_wireguard_only: false,
         home_derp: None,
         id: 1,

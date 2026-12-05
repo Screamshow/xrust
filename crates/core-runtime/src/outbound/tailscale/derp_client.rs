@@ -497,6 +497,26 @@ impl RelayManager {
             let _ = task.tx.try_send((destination, packet.to_vec()));
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn test_outbound(
+        private: StaticSecret,
+        region: u16,
+    ) -> (Self, mpsc::Receiver<([u8; 32], Vec<u8>)>) {
+        let mut manager = Self::new(private, DerpMap::default(), None);
+        let (tx, rx) = mpsc::channel(4);
+        let (preferred, _) = watch::channel(false);
+        manager.regions.insert(
+            region,
+            RegionTask {
+                tx,
+                task: tokio::spawn(std::future::pending()),
+                preferred,
+                last_used: std::time::Instant::now(),
+            },
+        );
+        (manager, rx)
+    }
 }
 
 #[cfg(test)]
