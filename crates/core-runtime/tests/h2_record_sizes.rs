@@ -169,16 +169,23 @@ async fn upload_records(transport: Value) -> Vec<usize> {
 }
 
 fn assert_full_records(label: &str, lengths: &[usize]) {
+    const FULL_RECORD: usize = 16401;
     let big: Vec<usize> = lengths.iter().copied().filter(|l| *l >= 1000).collect();
-    let full = big.iter().filter(|l| **l == 16401).count();
+    let full = big.iter().filter(|l| **l == FULL_RECORD).count();
+    // TCP read and H2 flush boundaries can leave a record a few bytes short.
+    // The old split payload record (15386 bytes) remains outside this range.
+    let packed = big
+        .iter()
+        .filter(|len| (FULL_RECORD - 64..=FULL_RECORD).contains(*len))
+        .count();
     assert!(
         !lengths.contains(&1041),
         "{label}: a frame header sealed apart from its payload: {lengths:?}"
     );
-    // 8 MiB is 512 records' worth; flush boundaries cut a few short
+    // 8 MiB is 512 records' worth. Require exact full records for most of it.
     assert!(
-        full >= 400 && full * 10 >= big.len() * 9,
-        "{label}: {full} full records of {} large ones: {lengths:?}",
+        full >= 400 && packed * 10 >= big.len() * 9,
+        "{label}: {full} full and {packed} full or near-full records of {} large ones: {lengths:?}",
         big.len()
     );
 }
