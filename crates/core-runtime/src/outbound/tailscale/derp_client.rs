@@ -501,7 +501,10 @@ impl RelayManager {
     }
 
     #[cfg(test)]
-    pub(super) fn test_outbound(private: StaticSecret, region: u16) -> (Self, mpsc::Receiver<RelaySend>) {
+    pub(super) fn test_outbound(
+        private: StaticSecret,
+        region: u16,
+    ) -> (Self, mpsc::Receiver<RelaySend>) {
         let mut manager = Self::new(private, DerpMap::default(), None);
         let (tx, rx) = mpsc::channel(4);
         let (preferred, _) = watch::channel(false);
