@@ -2,7 +2,10 @@
 use super::access::{Rule, allows_protocol};
 use smoltcp::wire::IpCidr;
 use std::sync::Arc;
-use std::{io, net::IpAddr};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr},
+};
 use tokio::sync::mpsc;
 
 /// Internet forwarding must not implicitly grant access to LAN, router services
@@ -92,8 +95,9 @@ pub(super) fn reply_permitted(
     exit_ready_and_approved: bool,
     advertised_routes: &[IpCidr],
     approved_routes: &[IpCidr],
+    exit_icmp_rules: Option<&[Rule]>,
 ) -> bool {
-    let Some((source, _, _)) = super::mesh::packet_ips(packet) else {
+    let Some((source, destination, length)) = super::mesh::packet_ips(packet) else {
         return false;
     };
     if advertised_routes
@@ -102,8 +106,68 @@ pub(super) fn reply_permitted(
     {
         lan_ready && approved_destination(source, advertised_routes, approved_routes)
     } else {
-        exit_ready_and_approved && internet_destination(source)
+        exit_ready_and_approved
+            && (internet_destination(source)
+                || exit_icmp_rules.is_some_and(|rules| {
+                    exit_icmp_permitted(
+                        &packet[..length],
+                        source,
+                        destination,
+                        advertised_routes,
+                        rules,
+                    )
+                }))
     }
+}
+
+// The helper verifies conntrack association before the packet reaches the TUN.
+// A quote can be truncated to the IP header and eight transport bytes.
+fn exit_icmp_permitted(
+    packet: &[u8],
+    source: IpAddr,
+    destination: IpAddr,
+    advertised_routes: &[IpCidr],
+    rules: &[Rule],
+) -> bool {
+    let IpAddr::V4(source) = source else {
+        return false;
+    };
+    let [first, second, ..] = source.octets();
+    if !(source.is_private() || first == 100 && (64..=127).contains(&second))
+        || packet.len() < 56
+        || packet[0] != 0x45
+        || packet[6] & 0x3f != 0
+        || packet[7] != 0
+        || packet[9] != 1
+        || !matches!((packet[20], packet[21]), (3, 4) | (11, 0))
+    {
+        return false;
+    }
+
+    let original = &packet[28..];
+    if original[0] != 0x45 || original[6] & 0x3f != 0 || original[7] != 0 {
+        return false;
+    }
+    let original_source = Ipv4Addr::new(original[12], original[13], original[14], original[15]);
+    let original_destination: IpAddr =
+        Ipv4Addr::new(original[16], original[17], original[18], original[19]).into();
+    if IpAddr::from(original_source) != destination
+        || !internet_destination(original_destination)
+        || advertised_routes
+            .iter()
+            .any(|route| route.contains_addr(&original_destination.into()))
+    {
+        return false;
+    }
+    let length = u16::from_be_bytes([original[2], original[3]]);
+    let protocol = original[9] as u16;
+    let port = match protocol {
+        6 if length >= 40 => u16::from_be_bytes([original[22], original[23]]),
+        17 if length >= 28 => u16::from_be_bytes([original[22], original[23]]),
+        1 if length >= 28 && original[20..22] == [8, 0] => 0,
+        _ => return false,
+    };
+    allows_protocol(rules, destination, original_destination, port, protocol)
 }
 
 pub fn permitted(
@@ -206,6 +270,14 @@ impl LanTun {
             Err(e) => Err(e),
         }
     }
+    pub(super) fn read_direct(&self) -> io::Result<Option<Vec<u8>>> {
+        // Check the kernel queue even if the async readiness event is still pending.
+        match Self::read_packet(self.fd.get_ref()) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
     pub(super) fn start_reader(self: &Arc<Self>, batch_size: usize) -> Option<TunReader> {
         if tokio::runtime::Handle::current().metrics().num_workers() == 1 {
             return None;
@@ -266,6 +338,9 @@ impl LanTun {
     pub fn read(&self) -> io::Result<Option<Vec<u8>>> {
         Ok(None)
     }
+    pub(super) fn read_direct(&self) -> io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
     pub(super) fn start_reader(self: &Arc<Self>, _: usize) -> Option<TunReader> {
         None
     }
@@ -318,6 +393,9 @@ mod tests {
         let tun = LanTun {
             fd: tokio::io::unix::AsyncFd::new(std::os::fd::OwnedFd::from(left)).unwrap(),
         };
+        right.send(b"already queued").unwrap();
+        assert_eq!(tun.read_direct().unwrap().unwrap(), b"already queued");
+        assert!(tun.read_direct().unwrap().is_none());
         assert!(tun.read().unwrap().is_none());
         right.send(b"packet").unwrap();
         tokio::time::timeout(std::time::Duration::from_millis(100), tun.readable())
@@ -511,36 +589,138 @@ mod tests {
             true,
             false,
             &advertised,
-            &[nested]
+            &[nested],
+            None,
         ));
         assert!(!reply_permitted(
             &packet,
             true,
             false,
             &advertised,
-            &[broad]
+            &[broad],
+            None,
         ));
-        assert!(!reply_permitted(&packet, true, true, &advertised, &[broad]));
+        assert!(!reply_permitted(
+            &packet,
+            true,
+            true,
+            &advertised,
+            &[broad],
+            None
+        ));
         assert!(!reply_permitted(
             &packet,
             false,
             true,
             &advertised,
-            &[nested]
+            &[nested],
+            None,
         ));
 
         packet[12..16].copy_from_slice(&[1, 1, 1, 1]);
-        assert!(!reply_permitted(&packet, true, true, &advertised, &[]));
+        assert!(!reply_permitted(
+            &packet,
+            true,
+            true,
+            &advertised,
+            &[],
+            None
+        ));
         packet[12..16].copy_from_slice(&[8, 8, 8, 8]);
-        assert!(reply_permitted(&packet, false, true, &advertised, &[]));
+        assert!(reply_permitted(
+            &packet,
+            false,
+            true,
+            &advertised,
+            &[],
+            None
+        ));
         assert!(!reply_permitted(
             &packet,
             true,
             false,
             &advertised,
-            &[broad]
+            &[broad],
+            None,
         ));
         packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
-        assert!(!reply_permitted(&packet, true, true, &advertised, &[broad]));
+        assert!(!reply_permitted(
+            &packet,
+            true,
+            true,
+            &advertised,
+            &[broad],
+            None
+        ));
+    }
+
+    #[test]
+    fn exit_icmp_errors_require_the_guard_and_current_exit_grant() {
+        let rules: Vec<Rule> = serde_json::from_value(serde_json::json!([{
+            "SrcIPs": ["100.64.1.2/32"],
+            "IPProto": [17],
+            "DstPorts": [{"IP":"203.0.113.0/24","Ports":{"First":25442,"Last":25442}}]
+        }]))
+        .unwrap();
+        let mut packet = [0; 56];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&56u16.to_be_bytes());
+        packet[9] = 1;
+        packet[12..16].copy_from_slice(&[100, 72, 16, 1]);
+        packet[16..20].copy_from_slice(&[100, 64, 1, 2]);
+        packet[20..22].copy_from_slice(&[3, 4]);
+        packet[28] = 0x45;
+        packet[30..32].copy_from_slice(&1028u16.to_be_bytes());
+        packet[37] = 17;
+        packet[40..44].copy_from_slice(&[100, 64, 1, 2]);
+        packet[44..48].copy_from_slice(&[203, 0, 113, 2]);
+        packet[50..52].copy_from_slice(&25442u16.to_be_bytes());
+        let allowed = |packet: &[u8]| reply_permitted(packet, false, true, &[], &[], Some(&rules));
+        assert!(allowed(&packet));
+        assert!(!reply_permitted(&packet, false, true, &[], &[], None));
+        assert!(!reply_permitted(
+            &packet,
+            false,
+            false,
+            &[],
+            &[],
+            Some(&rules)
+        ));
+        assert!(!reply_permitted(&packet, false, true, &[], &[], Some(&[])));
+
+        let advertised = ["203.0.113.0/24".parse().unwrap()];
+        assert!(!reply_permitted(
+            &packet,
+            true,
+            true,
+            &advertised,
+            &[],
+            Some(&rules)
+        ));
+        let advertised = ["100.72.16.0/24".parse().unwrap()];
+        assert!(!reply_permitted(
+            &packet,
+            true,
+            true,
+            &advertised,
+            &[],
+            Some(&rules)
+        ));
+
+        packet[12..16].copy_from_slice(&[192, 168, 1, 1]);
+        packet[20..22].copy_from_slice(&[11, 0]);
+        assert!(allowed(&packet));
+        assert!(!allowed(&packet[..55]));
+        packet[21] = 1;
+        assert!(!allowed(&packet));
+        packet[21] = 0;
+        packet[43] = 3;
+        assert!(!allowed(&packet));
+        packet[43] = 2;
+        packet[35] = 1;
+        assert!(!allowed(&packet));
+        packet[35] = 0;
+        packet[51] ^= 1;
+        assert!(!allowed(&packet));
     }
 }
