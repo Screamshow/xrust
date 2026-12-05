@@ -49,6 +49,7 @@ struct Peer {
     control_disco: Option<[u8; 32]>,
     tsmp_disco: Option<[u8; 32]>,
     wireguard_only: bool,
+    hybrid: bool,
     addresses: Vec<IpAddr>,
     endpoints: Vec<SocketAddr>,
     active: Option<Path>,
@@ -454,6 +455,7 @@ impl DirectMesh {
                 control_disco: None,
                 tsmp_disco: None,
                 wireguard_only: node.is_wireguard_only,
+                hybrid: false,
                 addresses: vec![],
                 endpoints: vec![],
                 active: None,
@@ -485,6 +487,15 @@ impl DirectMesh {
             peer.name = node.name.clone();
             peer.online = node.online;
             peer.wireguard_only = node.is_wireguard_only;
+            let hybrid = !peer.wireguard_only && node.supports_hybrid();
+            if peer.hybrid != hybrid {
+                // Keep established sessions until rekey, but don't complete an
+                // in-flight handshake using the old mode.
+                peer.hybrid = hybrid;
+                peer.initiation = None;
+                peer.first_attempt = None;
+                peer.last_attempt = None;
+            }
             if peer.wireguard_only {
                 peer.tsmp_disco = None;
             }
@@ -657,14 +668,16 @@ impl DirectMesh {
             // as WireGuard's REKEY_TIMEOUT does: a responder drops a repeated
             // timestamp, so resending the first one could never succeed once
             // its response was lost.
-            let mut handshake = noise::build_initiation(
+            let mut handshake = noise::build_tailscale_initiation(
                 &private.to_bytes(),
                 public,
                 key,
                 None,
                 &noise::tai64n_now(),
-                1,
-            );
+                peer.hybrid,
+                peer.initiation.is_some(),
+            )
+            .map_err(io::Error::other)?;
             let now = Instant::now();
             peer.cookies.retain(|cookie| {
                 cookie.expires > now && cookie.path.is_target(&peer.endpoints, peer.derp_region)
@@ -869,18 +882,24 @@ impl DirectMesh {
             }
             let packet = &bytes[..];
             let length = packet.len();
-            match noise::type_word(packet) {
-                Some(1) if length == noise::INITIATION_LEN => {
+            match noise::tailscale_type_word(packet) {
+                Some(1)
+                    if matches!(length, noise::INITIATION_LEN | noise::HYBRID_INITIATION_LEN) =>
+                {
                     crate::logging::debug(format_args!("tailscale: received WireGuard initiation"));
-                    let Ok(init) =
-                        noise::process_initiation(&self.private.to_bytes(), &self.public, packet)
-                    else {
+                    let Ok(init) = noise::process_tailscale_initiation(
+                        &self.private.to_bytes(),
+                        &self.public,
+                        packet,
+                    ) else {
                         continue;
                     };
                     let Some(peer) = self.peers.get_mut(&init.sender_static_pub) else {
                         continue;
                     };
-                    if relay_source.is_some_and(|source| source != init.sender_static_pub) {
+                    if peer.hybrid != init.is_hybrid()
+                        || relay_source.is_some_and(|source| source != init.sender_static_pub)
+                    {
                         continue;
                     }
                     if peer
@@ -898,8 +917,18 @@ impl DirectMesh {
                         peer.last_attempt = None;
                     }
                     peer.latest_timestamp = Some(init.timestamp);
+                    let retry =
+                        noise::type_word(packet).unwrap_or_default() & noise::TAILSCALE_RETRY_BIT;
                     let (response, session) =
-                        noise::build_response(&init, &self.private.to_bytes(), None, 2);
+                        noise::build_response(&init, &self.private.to_bytes(), None, 2 | retry);
+                    // A direct initiation only proves that UDP works toward us.
+                    // Mirror retry responses so asymmetric loss can fall back to DERP.
+                    if retry != 0
+                        && matches!(endpoint, Path::Udp(_))
+                        && let (Some(relay), Some(region)) = (&mut self.relay, peer.derp_region)
+                    {
+                        relay.send(region, init.sender_static_pub, &response);
+                    }
                     Self::transmit(
                         &self.socket,
                         &mut self.relay,
@@ -913,7 +942,7 @@ impl DirectMesh {
                     peer.note_path(endpoint);
                     peer.confirmed = false;
                 }
-                Some(2) if length == noise::RESPONSE_LEN => {
+                Some(2) if matches!(length, noise::RESPONSE_LEN | noise::HYBRID_RESPONSE_LEN) => {
                     crate::logging::debug(format_args!("tailscale: received WireGuard response"));
                     let index = u32::from_le_bytes(packet[8..12].try_into().unwrap());
                     let Some((key, peer)) = self.peers.iter_mut().find(|(_, p)| {
@@ -1146,6 +1175,8 @@ mod tests {
 
     fn peer(key: [u8; 32], address: &str, port: u16) -> PeerObj {
         PeerObj {
+            cap: 0,
+            cap_map: HashMap::new(),
             disco_key: None,
             is_wireguard_only: false,
             home_derp: None,
@@ -1491,9 +1522,31 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_retry_after_a_lost_response_is_accepted() {
+        retry_after_lost_response(false).await;
+        retry_after_lost_response(true).await;
+    }
+
+    async fn retry_after_lost_response(hybrid: bool) {
         let (mut a, mut b) = pair().await;
+        if hybrid {
+            let mut a_node = peer(a.public, "100.64.0.1", a.local_addr().unwrap().port());
+            let mut b_node = peer(b.public, "100.64.0.2", b.local_addr().unwrap().port());
+            a_node.cap = 152;
+            b_node.cap = 152;
+            a.update_peers(&[b_node]);
+            b.update_peers(&[a_node]);
+        }
         let request = packet([100, 64, 0, 1], [100, 64, 0, 2], 7);
         a.send(request.clone()).await.unwrap();
+        let initiation = a.peers[&b.public].initiation.as_ref().unwrap().initiation();
+        assert_eq!(
+            initiation.len(),
+            if hybrid {
+                noise::HYBRID_INITIATION_LEN
+            } else {
+                noise::INITIATION_LEN
+            }
+        );
         // b answers the first initiation; the answer is lost on the way
         tokio::time::timeout(Duration::from_secs(2), async {
             while b.peers[&a.public].latest_timestamp.is_none() {
@@ -1507,12 +1560,78 @@ mod tests {
         let mut lost = [0; 2048];
         let mut responses = 0;
         while let Ok((length, _)) = a.socket.try_recv_from(&mut lost) {
-            responses += usize::from(noise::type_word(&lost[..length]) == Some(2));
+            if noise::tailscale_type_word(&lost[..length]) == Some(2) {
+                assert_eq!(
+                    length,
+                    if hybrid {
+                        noise::HYBRID_RESPONSE_LEN
+                    } else {
+                        noise::RESPONSE_LEN
+                    }
+                );
+                responses += 1;
+            }
         }
         assert_eq!(responses, 1);
         // a retries after RETRY; b must not take it for a replay
         a.peers.get_mut(&b.public).unwrap().last_attempt = Some(Instant::now() - RETRY);
         assert_eq!(receive(&mut a, &mut b).await, request);
+    }
+
+    #[tokio::test]
+    async fn direct_hybrid_retry_response_is_also_sent_via_derp() {
+        let (a, mut b) = pair().await;
+        let mut a_node = peer(a.public, "100.64.0.1", a.local_addr().unwrap().port());
+        a_node.cap = 152;
+        a_node.home_derp = Some(1);
+        b.update_peers(&[a_node]);
+        let (relay, mut outbound) = RelayManager::test_outbound(b.private.clone(), 1);
+        b.set_relay(relay);
+
+        let handshake = noise::build_tailscale_initiation(
+            &a.private.to_bytes(),
+            &a.public,
+            &b.public,
+            None,
+            &noise::tai64n_now(),
+            true,
+            true,
+        )
+        .unwrap();
+        a.socket
+            .send_to(handshake.initiation(), b.local_addr().unwrap())
+            .await
+            .unwrap();
+        b.socket.readable().await.unwrap();
+        b.poll().await.unwrap();
+
+        // Even if the UDP response is lost, the queued DERP copy can finish
+        // the initiator's handshake with the responder's one installed session.
+        let (destination, response) = outbound.try_recv().unwrap();
+        assert_eq!(destination, a.public);
+        assert_eq!(
+            noise::type_word(&response),
+            Some(2 | noise::TAILSCALE_RETRY_BIT)
+        );
+        let mut session = noise::process_response(&handshake, &response, &a.public, None).unwrap();
+        let payload = b"relay confirmation";
+        let sealed = session.seal(payload).unwrap();
+        let installed = b
+            .peers
+            .get_mut(&a.public)
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap();
+        assert_eq!(&installed.open(&sealed).unwrap()[..payload.len()], payload);
+
+        let mut direct = [0; noise::HYBRID_RESPONSE_LEN];
+        let (length, _) =
+            tokio::time::timeout(Duration::from_secs(2), a.socket.recv_from(&mut direct))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&direct[..length], response);
     }
 
     #[tokio::test]

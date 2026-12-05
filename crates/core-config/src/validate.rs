@@ -11734,6 +11734,20 @@ fn endpoint_initialize(
     result.map_err(|e| format!("initialize endpoint[{i}] {ty}[{tag}]: {e}"))
 }
 
+pub fn check_standalone_tailscale_forwarding(obj: &Map<String, Value>) -> Result<(), String> {
+    let has_routes = match obj.get("advertise_routes") {
+        Some(Value::Array(routes)) => !routes.is_empty(),
+        Some(Value::String(route)) => !route.is_empty(),
+        _ => false,
+    };
+    if obj.get("system_interface") == Some(&Value::Bool(true))
+        && (has_routes || obj.get("advertise_exit_node") == Some(&Value::Bool(true)))
+    {
+        return Err("Tailscale system-interface route advertisement requires the Forkop managed Tailscale service to configure and verify forwarding".into());
+    }
+    Ok(())
+}
+
 fn tailscale_initialize(_i: usize, _tag: &str, obj: &Map<String, Value>) -> Result<(), String> {
     // ssh_server.enabled runs adapter.CheckSecurityFeature — a runtime
     // platform feature check that passes for the reference in check mode.
@@ -11779,7 +11793,7 @@ fn tailscale_initialize(_i: usize, _tag: &str, obj: &Map<String, Value>) -> Resu
             );
         }
     }
-    Ok(())
+    check_standalone_tailscale_forwarding(obj)
 }
 
 // ---------------------------------------------------------------------------

@@ -1,8 +1,7 @@
-//! WireGuard initiator handshake (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`)
-//! and transport packets, verbatim from <https://www.wireguard.com/protocol/>.
+//! WireGuard handshakes and transport packets.
 //!
-//! Pure crypto/state machine: no sockets, no timers — the driver lives in
-//! `mod.rs`. Initiator only; we never answer handshakes.
+//! Tailscale's hybrid extension follows wireguard-go at 5d2f71d36889,
+//! `device/noise-protocol.go` (MIT, WireGuard LLC).
 
 use std::sync::Arc;
 
@@ -12,23 +11,29 @@ use blake2::{Blake2s256, Blake2sMac, Digest};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce};
 use core_crypto::fastchacha::ChaChaPoly;
+use ml_kem::kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey};
+use ml_kem::{Ciphertext, Encoded, EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroize;
 
 const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+const HYBRID_CONSTRUCTION: &[u8] = b"Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s";
 const IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
 const LABEL_MAC1: &[u8] = b"mac1----";
 const LABEL_COOKIE: &[u8] = b"cookie--";
 
 pub const INITIATION_LEN: usize = 148;
 pub const RESPONSE_LEN: usize = 92;
+const KEM_PUBLIC_LEN: usize = 1184;
+const KEM_KEY_FIELD_LEN: usize = KEM_PUBLIC_LEN + 16;
+const KEM_CIPHERTEXT_FIELD_LEN: usize = 1088 + 16;
+pub const HYBRID_INITIATION_LEN: usize = INITIATION_LEN + KEM_KEY_FIELD_LEN;
+pub const HYBRID_RESPONSE_LEN: usize = RESPONSE_LEN + KEM_CIPHERTEXT_FIELD_LEN;
+#[cfg(not(feature = "forkop-client-lite"))]
+pub const TAILSCALE_RETRY_BIT: u32 = 1 << 31;
 pub const COOKIE_REPLY_LEN: usize = 64;
 pub const TRANSPORT_HEADER_LEN: usize = 16;
-/// `offsetof(handshake_initiation, mac1)`.
-const MAC1_OFFSET_INIT: usize = 116;
-/// `offsetof(handshake_initiation, mac2)`.
-const MAC2_OFFSET_INIT: usize = 132;
-/// `offsetof(handshake_response, mac1)`.
-const MAC1_OFFSET_RESP: usize = 60;
+const MAC_LEN: usize = 16;
 
 pub const MSG_INITIATION: u8 = 1;
 pub const MSG_RESPONSE: u8 = 2;
@@ -64,6 +69,15 @@ pub fn type_word(msg: &[u8]) -> Option<u32> {
         return None;
     }
     Some(u32::from_le_bytes(msg[..4].try_into().expect("4 bytes")))
+}
+
+#[cfg(not(feature = "forkop-client-lite"))]
+pub fn tailscale_type_word(msg: &[u8]) -> Option<u32> {
+    let word = type_word(msg)?;
+    match (word & !TAILSCALE_RETRY_BIT, msg.len()) {
+        (1, HYBRID_INITIATION_LEN) | (2, HYBRID_RESPONSE_LEN) => Some(word & !TAILSCALE_RETRY_BIT),
+        _ => Some(word),
+    }
 }
 
 fn hash(data: &[u8]) -> [u8; 32] {
@@ -181,6 +195,44 @@ fn dh(sk_bytes: &[u8; 32], pub_bytes: &[u8; 32]) -> [u8; 32] {
     sk.diffie_hellman(&pk).to_bytes()
 }
 
+fn handshake_dh(
+    sk_bytes: &[u8; 32],
+    pub_bytes: &[u8; 32],
+    hybrid: bool,
+) -> Result<[u8; 32], &'static str> {
+    let shared = StaticSecret::from(*sk_bytes).diffie_hellman(&PublicKey::from(*pub_bytes));
+    if hybrid && !shared.was_contributory() {
+        return Err("non-contributory hybrid handshake public key");
+    }
+    Ok(shared.to_bytes())
+}
+
+fn initial_transcript(peer_public: &[u8; 32], hybrid: bool) -> ([u8; 32], [u8; 32]) {
+    let construction = if hybrid {
+        HYBRID_CONSTRUCTION
+    } else {
+        CONSTRUCTION
+    };
+    let chain_key = hash(construction);
+    let transcript = hash_concat(&hash_concat(&chain_key, IDENTIFIER), peer_public);
+    (chain_key, transcript)
+}
+
+fn decode_kem_key(raw: &[u8]) -> Result<EncapsulationKey<MlKem768Params>, &'static str> {
+    let raw: [u8; KEM_PUBLIC_LEN] = raw.try_into().map_err(|_| "invalid ML-KEM key length")?;
+    // FIPS 203's EncapsulationKey check: all packed coefficients must be canonical.
+    let (coefficients, _) = raw[..KEM_PUBLIC_LEN - 32].as_chunks::<3>();
+    if coefficients.iter().any(|chunk| {
+        let low = u16::from(chunk[0]) | (u16::from(chunk[1] & 15) << 8);
+        let high = u16::from(chunk[1] >> 4) | (u16::from(chunk[2]) << 4);
+        low >= 3329 || high >= 3329
+    }) {
+        return Err("non-canonical ML-KEM public key");
+    }
+    let encoded: Encoded<EncapsulationKey<MlKem768Params>> = raw.into();
+    Ok(EncapsulationKey::from_bytes(&encoded))
+}
+
 fn random_u32_nonzero() -> u32 {
     loop {
         let mut b = [0u8; 4];
@@ -204,6 +256,7 @@ pub struct Handshake {
     h: [u8; 32],
     e_priv: [u8; 32],
     our_static_priv: [u8; 32],
+    kem_private: Option<Box<DecapsulationKey<MlKem768Params>>>,
     pub sender_index: u32,
     /// Built initiation message (mac1 present; mac2 filled after a cookie).
     initiation: Vec<u8>,
@@ -216,15 +269,23 @@ impl Handshake {
 
     /// The mac1 we sent — the AAD for a cookie reply addressed to us.
     pub fn mac1(&self) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&self.initiation[MAC1_OFFSET_INIT..MAC2_OFFSET_INIT]);
-        out
+        let end = self.initiation.len() - MAC_LEN;
+        self.initiation[end - MAC_LEN..end].try_into().unwrap()
     }
 
     /// Fill mac2 into the initiation after a cookie reply arrives.
     pub fn set_cookie(&mut self, cookie: &[u8; 16]) {
-        let m2 = mac(cookie, &self.initiation[..MAC2_OFFSET_INIT]);
-        self.initiation[MAC2_OFFSET_INIT..].copy_from_slice(&m2);
+        let offset = self.initiation.len() - MAC_LEN;
+        let m2 = mac(cookie, &self.initiation[..offset]);
+        self.initiation[offset..].copy_from_slice(&m2);
+    }
+}
+
+impl Drop for Handshake {
+    fn drop(&mut self) {
+        self.ck.zeroize();
+        self.e_priv.zeroize();
+        self.our_static_priv.zeroize();
     }
 }
 
@@ -239,25 +300,64 @@ pub fn build_initiation(
     tai64n: &[u8; 12],
     type_word: u32,
 ) -> Handshake {
+    build_initiation_with_mode(
+        our_static_priv,
+        our_static_pub,
+        peer_static_pub,
+        cookie,
+        tai64n,
+        type_word,
+        false,
+    )
+    .expect("ordinary WireGuard initiation")
+}
+
+#[cfg(not(feature = "forkop-client-lite"))]
+pub fn build_tailscale_initiation(
+    our_static_priv: &[u8; 32],
+    our_static_pub: &[u8; 32],
+    peer_static_pub: &[u8; 32],
+    cookie: Option<&[u8; 16]>,
+    tai64n: &[u8; 12],
+    hybrid: bool,
+    retry: bool,
+) -> Result<Handshake, &'static str> {
+    let mut type_word = u32::from(MSG_INITIATION);
+    if hybrid && retry {
+        type_word |= TAILSCALE_RETRY_BIT;
+    }
+    build_initiation_with_mode(
+        our_static_priv,
+        our_static_pub,
+        peer_static_pub,
+        cookie,
+        tai64n,
+        type_word,
+        hybrid,
+    )
+}
+
+fn build_initiation_with_mode(
+    our_static_priv: &[u8; 32],
+    our_static_pub: &[u8; 32],
+    peer_static_pub: &[u8; 32],
+    cookie: Option<&[u8; 16]>,
+    tai64n: &[u8; 12],
+    type_word: u32,
+    hybrid: bool,
+) -> Result<Handshake, &'static str> {
     let sender_index = random_u32_nonzero();
     let e_priv = random_32();
     let e_pub = PublicKey::from(&StaticSecret::from(e_priv));
 
-    let ck0 = hash(CONSTRUCTION);
-    let mut h = {
-        let inner = {
-            let mut v = Vec::with_capacity(32 + IDENTIFIER.len());
-            v.extend_from_slice(&ck0);
-            v.extend_from_slice(IDENTIFIER);
-            hash(&v)
-        };
-        let mut v = Vec::with_capacity(32 + 32);
-        v.extend_from_slice(&inner);
-        v.extend_from_slice(peer_static_pub);
-        hash(&v)
+    let (ck0, mut h) = initial_transcript(peer_static_pub, hybrid);
+    let expected_len = if hybrid {
+        HYBRID_INITIATION_LEN
+    } else {
+        INITIATION_LEN
     };
 
-    let mut msg = Vec::with_capacity(INITIATION_LEN);
+    let mut msg = Vec::with_capacity(expected_len);
     msg.extend_from_slice(&type_word.to_le_bytes());
     msg.extend_from_slice(&sender_index.to_le_bytes());
     msg.extend_from_slice(e_pub.as_bytes());
@@ -265,15 +365,27 @@ pub fn build_initiation(
 
     // es
     let (_, ck1) = mix_key(&ck0, e_pub.as_bytes());
-    let (temp, ck2) = mix_key(&ck1, &dh(&e_priv, peer_static_pub));
+    let (temp, ck2) = mix_key(&ck1, &handshake_dh(&e_priv, peer_static_pub, hybrid)?);
     let key = key2(&temp, &ck2);
-    let enc_static = aead_seal(&key, 0, our_static_pub, &h);
+    let kem_private = if hybrid {
+        let (decapsulation, encapsulation) = MlKem768::generate(&mut rand_core::OsRng);
+        let sealed = aead_seal(&key, 0, encapsulation.as_bytes().as_slice(), &h);
+        msg.extend_from_slice(&sealed);
+        h = hash_concat(&h, &sealed);
+        Some(Box::new(decapsulation))
+    } else {
+        None
+    };
+    let enc_static = aead_seal(&key, u64::from(hybrid), our_static_pub, &h);
     debug_assert_eq!(enc_static.len(), 48);
     msg.extend_from_slice(&enc_static);
     h = hash_concat(&h, &enc_static);
 
     // ss
-    let (temp, ck3) = mix_key(&ck2, &dh(our_static_priv, peer_static_pub));
+    let (temp, ck3) = mix_key(
+        &ck2,
+        &handshake_dh(our_static_priv, peer_static_pub, hybrid)?,
+    );
     let key = key2(&temp, &ck3);
     let enc_ts = aead_seal(&key, 0, tai64n, &h);
     debug_assert_eq!(enc_ts.len(), 28);
@@ -282,23 +394,24 @@ pub fn build_initiation(
     debug_assert_eq!(h.len(), 32);
 
     // mac1 / mac2
-    let m1 = mac(&mac1_key(peer_static_pub), &msg[..MAC1_OFFSET_INIT]);
+    let m1 = mac(&mac1_key(peer_static_pub), &msg);
     msg.extend_from_slice(&m1);
     let m2 = match cookie {
-        Some(c) => mac(c, &msg[..MAC2_OFFSET_INIT]),
+        Some(c) => mac(c, &msg),
         None => [0u8; 16],
     };
     msg.extend_from_slice(&m2);
-    debug_assert_eq!(msg.len(), INITIATION_LEN);
+    debug_assert_eq!(msg.len(), expected_len);
 
-    Handshake {
+    Ok(Handshake {
         ck: ck3,
         h,
         e_priv,
         our_static_priv: *our_static_priv,
+        kem_private,
         sender_index,
         initiation: msg,
-    }
+    })
 }
 
 /// Process a handshake response; returns the transport session.
@@ -308,8 +421,13 @@ pub fn process_response(
     our_static_pub: &[u8; 32],
     psk: Option<&[u8; 32]>,
 ) -> Result<Session, &'static str> {
-    if msg.len() != RESPONSE_LEN {
-        return Err("short handshake response");
+    let kem_field_len = if hs.kem_private.is_some() {
+        KEM_CIPHERTEXT_FIELD_LEN
+    } else {
+        0
+    };
+    if msg.len() != RESPONSE_LEN + kem_field_len {
+        return Err("invalid handshake response length");
     }
     // The magic-header word was range-validated by the caller's demux.
     // Handshake response layout: [4..8] = responder's sender index,
@@ -319,21 +437,36 @@ pub fn process_response(
         return Err("handshake response receiver index mismatch");
     }
     // mac1 is keyed by the *receiver's* static public — that is ours here.
-    let expect = mac(&mac1_key(our_static_pub), &msg[..MAC1_OFFSET_RESP]);
-    if msg[60..76] != expect {
+    let mac1_offset = msg.len() - 2 * MAC_LEN;
+    let expect = mac(&mac1_key(our_static_pub), &msg[..mac1_offset]);
+    if msg[mac1_offset..mac1_offset + MAC_LEN] != expect {
         return Err("handshake response mac1 mismatch");
     }
 
     let mut e_r = [0u8; 32];
     e_r.copy_from_slice(&msg[12..44]);
-    let enc_nothing = &msg[44..60];
+    let enc_nothing = &msg[44 + kem_field_len..mac1_offset];
 
     let mut h = hash_concat(&hs.h, &e_r);
     let (_, ck1) = mix_key(&hs.ck, &e_r);
     // ee
-    let (_, ck2) = mix_key(&ck1, &dh(&hs.e_priv, &e_r));
+    let hybrid = hs.kem_private.is_some();
+    let (ee_temp, mut ck2) = mix_key(&ck1, &handshake_dh(&hs.e_priv, &e_r, hybrid)?);
+    if let Some(kem_private) = &hs.kem_private {
+        let sealed = &msg[44..44 + kem_field_len];
+        let kem_key = key2(&ee_temp, &ck2);
+        let raw = aead_open(&kem_key, 0, sealed, &h).ok_or("ML-KEM ciphertext decrypt failed")?;
+        let ciphertext = Ciphertext::<MlKem768>::try_from(raw.as_slice())
+            .map_err(|_| "invalid ML-KEM ciphertext length")?;
+        let mut ss = kem_private
+            .decapsulate(&ciphertext)
+            .map_err(|_| "ML-KEM decapsulation failed")?;
+        h = hash_concat(&h, sealed);
+        (_, ck2) = mix_key(&ck2, ss.as_slice());
+        ss.as_mut_slice().zeroize();
+    }
     // se
-    let (_, ck3) = mix_key(&ck2, &dh(&hs.our_static_priv, &e_r));
+    let (_, ck3) = mix_key(&ck2, &handshake_dh(&hs.our_static_priv, &e_r, hybrid)?);
     // psk (all-zero when absent)
     let zero_psk = [0u8; 32];
     let psk = psk.unwrap_or(&zero_psk);
@@ -383,6 +516,14 @@ pub struct InitiationResult {
     pub e_pub: [u8; 32],
     pub ck: [u8; 32],
     pub h: [u8; 32],
+    kem_public: Option<Box<EncapsulationKey<MlKem768Params>>>,
+}
+
+impl InitiationResult {
+    #[cfg(not(feature = "forkop-client-lite"))]
+    pub fn is_hybrid(&self) -> bool {
+        self.kem_public.is_some()
+    }
 }
 
 /// Process an incoming handshake initiation as a responder.
@@ -394,9 +535,38 @@ pub fn process_initiation(
     if msg.len() < INITIATION_LEN {
         return Err("short handshake initiation");
     }
+    process_initiation_with_mode(
+        our_static_priv,
+        our_static_pub,
+        &msg[..INITIATION_LEN],
+        false,
+    )
+}
+
+#[cfg(not(feature = "forkop-client-lite"))]
+pub fn process_tailscale_initiation(
+    our_static_priv: &[u8; 32],
+    our_static_pub: &[u8; 32],
+    msg: &[u8],
+) -> Result<InitiationResult, &'static str> {
+    let hybrid = match msg.len() {
+        INITIATION_LEN => false,
+        HYBRID_INITIATION_LEN => true,
+        _ => return Err("invalid Tailscale initiation length"),
+    };
+    process_initiation_with_mode(our_static_priv, our_static_pub, msg, hybrid)
+}
+
+fn process_initiation_with_mode(
+    our_static_priv: &[u8; 32],
+    our_static_pub: &[u8; 32],
+    msg: &[u8],
+    hybrid: bool,
+) -> Result<InitiationResult, &'static str> {
     // Verify mac1: keyed by our static public key
-    let m1 = mac(&mac1_key(our_static_pub), &msg[..MAC1_OFFSET_INIT]);
-    if msg[MAC1_OFFSET_INIT..MAC2_OFFSET_INIT] != m1 {
+    let mac1_offset = msg.len() - 2 * MAC_LEN;
+    let m1 = mac(&mac1_key(our_static_pub), &msg[..mac1_offset]);
+    if msg[mac1_offset..mac1_offset + MAC_LEN] != m1 {
         return Err("handshake initiation mac1 mismatch");
     }
 
@@ -404,29 +574,27 @@ pub fn process_initiation(
     let mut e_pub = [0u8; 32];
     e_pub.copy_from_slice(&msg[8..40]);
 
-    let ck0 = hash(CONSTRUCTION);
-    let mut h = {
-        let inner = {
-            let mut v = Vec::with_capacity(32 + IDENTIFIER.len());
-            v.extend_from_slice(&ck0);
-            v.extend_from_slice(IDENTIFIER);
-            hash(&v)
-        };
-        let mut v = Vec::with_capacity(32 + 32);
-        v.extend_from_slice(&inner);
-        v.extend_from_slice(our_static_pub);
-        hash(&v)
-    };
-
+    let (ck0, mut h) = initial_transcript(our_static_pub, hybrid);
     h = hash_concat(&h, &e_pub);
     let (_, ck1) = mix_key(&ck0, &e_pub);
 
     // es: DH(our_static_priv, e_pub)
-    let (temp, ck2) = mix_key(&ck1, &dh(our_static_priv, &e_pub));
+    let (temp, ck2) = mix_key(&ck1, &handshake_dh(our_static_priv, &e_pub, hybrid)?);
     let key = key2(&temp, &ck2);
-    let enc_static = &msg[40..88];
-    let plain_static =
-        aead_open(&key, 0, enc_static, &h).ok_or("initiation static decrypt failed")?;
+    let mut static_offset = 40;
+    let kem_public = if hybrid {
+        let sealed = &msg[static_offset..static_offset + KEM_KEY_FIELD_LEN];
+        let raw = aead_open(&key, 0, sealed, &h).ok_or("ML-KEM public key decrypt failed")?;
+        static_offset += KEM_KEY_FIELD_LEN;
+        h = hash_concat(&h, sealed);
+        Some(Box::new(decode_kem_key(&raw)?))
+    } else {
+        None
+    };
+    let timestamp_offset = static_offset + 48;
+    let enc_static = &msg[static_offset..timestamp_offset];
+    let plain_static = aead_open(&key, u64::from(hybrid), enc_static, &h)
+        .ok_or("initiation static decrypt failed")?;
     if plain_static.len() != 32 {
         return Err("invalid decrypted static key length");
     }
@@ -435,9 +603,12 @@ pub fn process_initiation(
     h = hash_concat(&h, enc_static);
 
     // ss: DH(our_static_priv, sender_static_pub)
-    let (temp, ck3) = mix_key(&ck2, &dh(our_static_priv, &sender_static_pub));
+    let (temp, ck3) = mix_key(
+        &ck2,
+        &handshake_dh(our_static_priv, &sender_static_pub, hybrid)?,
+    );
     let key_ts = key2(&temp, &ck3);
-    let enc_ts = &msg[88..116];
+    let enc_ts = &msg[timestamp_offset..mac1_offset];
     let ts = aead_open(&key_ts, 0, enc_ts, &h).ok_or("initiation timestamp decrypt failed")?;
     let timestamp: [u8; 12] = ts.try_into().map_err(|_| "invalid initiation timestamp")?;
     h = hash_concat(&h, enc_ts);
@@ -449,6 +620,7 @@ pub fn process_initiation(
         e_pub,
         ck: ck3,
         h,
+        kem_public,
     })
 }
 
@@ -468,7 +640,28 @@ pub fn build_response(
     let (_, ck1) = mix_key(&init_res.ck, e_pub.as_bytes());
 
     // ee: DH(e_priv, init_res.e_pub)
-    let (_, ck2) = mix_key(&ck1, &dh(&e_priv, &init_res.e_pub));
+    let (ee_temp, mut ck2) = mix_key(&ck1, &dh(&e_priv, &init_res.e_pub));
+    let expected_len = if init_res.kem_public.is_some() {
+        HYBRID_RESPONSE_LEN
+    } else {
+        RESPONSE_LEN
+    };
+    let mut msg = Vec::with_capacity(expected_len);
+    msg.extend_from_slice(&type_word.to_le_bytes());
+    msg.extend_from_slice(&r_sender_index.to_le_bytes());
+    msg.extend_from_slice(&init_res.sender_index.to_le_bytes());
+    msg.extend_from_slice(e_pub.as_bytes());
+    if let Some(kem_public) = &init_res.kem_public {
+        let (ciphertext, mut ss) = kem_public
+            .encapsulate(&mut rand_core::OsRng)
+            .expect("ML-KEM encapsulation");
+        let kem_key = key2(&ee_temp, &ck2);
+        let sealed = aead_seal(&kem_key, 0, ciphertext.as_slice(), &h);
+        msg.extend_from_slice(&sealed);
+        h = hash_concat(&h, &sealed);
+        (_, ck2) = mix_key(&ck2, ss.as_slice());
+        ss.as_mut_slice().zeroize();
+    }
 
     // se: DH(e_priv, init_res.sender_static_pub)
     let (_, ck3) = mix_key(&ck2, &dh(&e_priv, &init_res.sender_static_pub));
@@ -490,22 +683,14 @@ pub fn build_response(
     h = hash_concat(&h, &enc_nothing);
     let _ = h;
 
-    let mut msg = Vec::with_capacity(RESPONSE_LEN);
-    msg.extend_from_slice(&type_word.to_le_bytes());
-    msg.extend_from_slice(&r_sender_index.to_le_bytes());
-    msg.extend_from_slice(&init_res.sender_index.to_le_bytes());
-    msg.extend_from_slice(e_pub.as_bytes());
     msg.extend_from_slice(&enc_nothing);
 
     // mac1: keyed by initiator's static public key
-    let m1 = mac(
-        &mac1_key(&init_res.sender_static_pub),
-        &msg[..MAC1_OFFSET_RESP],
-    );
+    let m1 = mac(&mac1_key(&init_res.sender_static_pub), &msg);
     msg.extend_from_slice(&m1);
     // mac2: 16 bytes of zero
     msg.extend_from_slice(&[0u8; 16]);
-    debug_assert_eq!(msg.len(), RESPONSE_LEN);
+    debug_assert_eq!(msg.len(), expected_len);
 
     // Data keys (responder): sending = temp3', receiving = temp2'.
     let temp1 = hmac(&ck4, &[]);
@@ -847,6 +1032,82 @@ pub fn trim_ip_padding(padded: &[u8]) -> &[u8] {
 mod tests {
     use super::*;
 
+    #[cfg(not(feature = "forkop-client-lite"))]
+    #[test]
+    fn tailscale_hybrid_handshake_authenticates_wire_fields_and_transport() {
+        let initiator_private = [11; 32];
+        let responder_private = [22; 32];
+        let initiator_public = PublicKey::from(&StaticSecret::from(initiator_private)).to_bytes();
+        let responder_public = PublicKey::from(&StaticSecret::from(responder_private)).to_bytes();
+        let timestamp = tai64n_now();
+        let mut initiator = build_tailscale_initiation(
+            &initiator_private,
+            &initiator_public,
+            &responder_public,
+            None,
+            &timestamp,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(initiator.initiation().len(), 1348);
+        assert_eq!(
+            type_word(initiator.initiation()),
+            Some(1 | TAILSCALE_RETRY_BIT)
+        );
+        assert_eq!(tailscale_type_word(initiator.initiation()), Some(1));
+        let cookie = [77; 16];
+        initiator.set_cookie(&cookie);
+        let packet = initiator.initiation();
+        assert_eq!(
+            initiator.mac1(),
+            mac(&mac1_key(&responder_public), &packet[..1316])
+        );
+        assert_eq!(packet[1332..], mac(&cookie, &packet[..1332]));
+
+        let received =
+            process_tailscale_initiation(&responder_private, &responder_public, packet).unwrap();
+        assert!(received.is_hybrid());
+        assert_eq!(received.timestamp, timestamp);
+        assert_eq!(received.sender_static_pub, initiator_public);
+        assert!(process_initiation(&responder_private, &responder_public, packet).is_err());
+        let mut corrupted = packet.to_vec();
+        corrupted[40] ^= 1;
+        // A public-key MAC1 is cheap to recompute. Transcript AEAD must still reject this.
+        let repaired_mac = mac(&mac1_key(&responder_public), &corrupted[..1316]);
+        corrupted[1316..1332].copy_from_slice(&repaired_mac);
+        assert!(
+            process_tailscale_initiation(&responder_private, &responder_public, &corrupted)
+                .is_err()
+        );
+
+        let (response, mut responder_session) =
+            build_response(&received, &responder_private, None, 2 | TAILSCALE_RETRY_BIT);
+        assert_eq!(response.len(), 1196);
+        assert_eq!(tailscale_type_word(&response), Some(2));
+        assert!(
+            process_response(
+                &initiator,
+                &response[..RESPONSE_LEN],
+                &initiator_public,
+                None
+            )
+            .is_err()
+        );
+        let mut corrupted = response.clone();
+        corrupted[44] ^= 1;
+        let repaired_mac = mac(&mac1_key(&initiator_public), &corrupted[..1164]);
+        corrupted[1164..1180].copy_from_slice(&repaired_mac);
+        assert!(process_response(&initiator, &corrupted, &initiator_public, None).is_err());
+
+        let mut initiator_session =
+            process_response(&initiator, &response, &initiator_public, None).unwrap();
+        let packet = initiator_session.seal(b"one").unwrap();
+        assert_eq!(&responder_session.open(&packet).unwrap()[..3], b"one");
+        let packet = responder_session.seal(b"two").unwrap();
+        assert_eq!(&initiator_session.open(&packet).unwrap()[..3], b"two");
+    }
+
     #[test]
     fn initiation_layout() {
         let priv_a = [7u8; 32];
@@ -1131,8 +1392,8 @@ mod tests {
         h = hash_concat(&h, enc_ts);
 
         // mac1 check: keyed by the responder's own static public.
-        let m1 = mac(&mac1_key(pub_b.as_bytes()), &msg[..MAC1_OFFSET_INIT]);
-        assert_eq!(msg[MAC1_OFFSET_INIT..MAC2_OFFSET_INIT], m1);
+        let m1 = mac(&mac1_key(pub_b.as_bytes()), &msg[..116]);
+        assert_eq!(msg[116..132], m1);
 
         // --- CreateMessageResponse (responder side) with a forced ephemeral ---
         let sender_index = 0xDEAD_BEEFu32;
@@ -1330,6 +1591,7 @@ mod tests {
             h: h32,
             e_priv: ep32,
             our_static_priv: priv_a,
+            kem_private: None,
             sender_index,
             initiation: init.clone(),
         };
@@ -1496,5 +1758,85 @@ mod mtu_padding_wire_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, not(feature = "forkop-client-lite")))]
+mod tailscale_go_wire_reference {
+    use super::*;
+
+    struct FixtureRng<'a>(&'a [u8]);
+
+    impl rand_core::RngCore for FixtureRng<'_> {
+        fn next_u32(&mut self) -> u32 {
+            rand_core::impls::next_u32_via_fill(self)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            rand_core::impls::next_u64_via_fill(self)
+        }
+
+        fn fill_bytes(&mut self, out: &mut [u8]) {
+            let (prefix, rest) = self.0.split_at(out.len());
+            out.copy_from_slice(prefix);
+            self.0 = rest;
+        }
+
+        fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), rand_core::Error> {
+            self.fill_bytes(out);
+            Ok(())
+        }
+    }
+
+    impl rand_core::CryptoRng for FixtureRng<'_> {}
+
+    #[test]
+    fn tailscale_go_reference_transcript_and_transport() {
+        // The pinned Go device created and consumed both handshake messages,
+        // then sealed a transport packet with the responder's session key.
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/tailscale_hybrid_reference.json"
+        ))
+        .unwrap();
+        let bytes = |field: &str| {
+            let encoded = fixture[field].as_str().unwrap();
+            (0..encoded.len())
+                .step_by(2)
+                .map(|offset| u8::from_str_radix(&encoded[offset..offset + 2], 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let responder_private: [u8; 32] = bytes("responder_private").try_into().unwrap();
+        let initiator_private: [u8; 32] = bytes("initiator_private").try_into().unwrap();
+        let responder_public = PublicKey::from(&StaticSecret::from(responder_private)).to_bytes();
+        let initiator_public = PublicKey::from(&StaticSecret::from(initiator_private)).to_bytes();
+        let initiation_packet = bytes("initiation");
+        let init =
+            process_tailscale_initiation(&responder_private, &responder_public, &initiation_packet)
+                .unwrap();
+        assert!(init.is_hybrid());
+        assert_eq!(init.sender_static_pub, initiator_public);
+        assert_eq!(init.ck.as_slice(), bytes("initiation_chain"));
+        assert_eq!(init.h.as_slice(), bytes("initiation_hash"));
+
+        let seed = bytes("kem_seed");
+        let mut rng = FixtureRng(&seed);
+        let (kem_private, kem_public) = MlKem768::generate(&mut rng);
+        assert!(rng.0.is_empty());
+        assert_eq!(init.kem_public.unwrap().as_bytes(), kem_public.as_bytes());
+        let handshake = Handshake {
+            ck: init.ck,
+            h: init.h,
+            e_priv: bytes("initiator_ephemeral").try_into().unwrap(),
+            our_static_priv: initiator_private,
+            kem_private: Some(Box::new(kem_private)),
+            sender_index: init.sender_index,
+            initiation: initiation_packet,
+        };
+        let mut session =
+            process_response(&handshake, &bytes("response"), &initiator_public, None).unwrap();
+        assert_eq!(
+            session.open(&bytes("responder_transport")).unwrap(),
+            b"go wire reference"
+        );
     }
 }

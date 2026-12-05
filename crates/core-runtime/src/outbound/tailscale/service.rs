@@ -340,7 +340,7 @@ async fn run_inner() -> Result<RunOutcome, Box<dyn std::error::Error>> {
     let exit_enabled = Path::new("/etc/forkop-tailscale/exit-enabled").exists();
     config["advertise_exit_node"] = exit_enabled.into();
     apply_lan_config(&mut config, lan_config.as_ref(), exit_enabled);
-    let mut endpoint = Tailscale::build(config.as_object().unwrap(), "tailscale")?;
+    let mut endpoint = Tailscale::build_managed(config.as_object().unwrap(), "tailscale")?;
     let mut delay = 2;
     let shared = loop {
         match endpoint.shared().await {
@@ -375,7 +375,7 @@ async fn run_inner() -> Result<RunOutcome, Box<dyn std::error::Error>> {
                 {
                     lan_config = current;
                     apply_lan_config(&mut config, lan_config.as_ref(), exit_enabled);
-                    endpoint = Tailscale::build(config.as_object().unwrap(), "tailscale")?;
+                    endpoint = Tailscale::build_managed(config.as_object().unwrap(), "tailscale")?;
                 }
                 if retry_after.is_none() {
                     delay = (delay * 2).min(30);
@@ -383,14 +383,6 @@ async fn run_inner() -> Result<RunOutcome, Box<dyn std::error::Error>> {
             }
         }
     };
-    let exit_icmp_lan_routes = endpoint
-        .cfg
-        .advertise_routes
-        .iter()
-        .filter(|route| matches!(route, smoltcp::wire::IpCidr::Ipv4(_)))
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
     if routerich {
         std::fs::write(ROUTERICH_REGISTERED, "1")?;
     }
@@ -428,8 +420,8 @@ async fn run_inner() -> Result<RunOutcome, Box<dyn std::error::Error>> {
                 (lan_ready, exit_ready, exit_icmp_ready) =
                     std::process::Command::new("/usr/lib/forkop/tailscale/lan.sh")
                         .arg("setup-status")
-                        .arg("exit-icmp")
-                        .arg(&exit_icmp_lan_routes)
+                        // Older helpers leave the ICMP capability disabled for this request.
+                        .arg("exit-icmp-v2")
                         .stderr(std::process::Stdio::null())
                         .output()
                         .map(|output| {
