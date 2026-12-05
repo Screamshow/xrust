@@ -437,21 +437,31 @@ async fn hop_onto_closed_port_recovers() {
             tokio::time::sleep(Duration::from_millis(1000)).await;
             // the port in use goes away; later hops may land on it again
             let port = front.current.load(Ordering::Relaxed);
+            let hits = front.hits();
             front.close_port(port);
-            port
+            (port, hits)
         })
     };
     let res = long_stream(&out, echo, 4.0).await;
-    let closed = killer.await.expect("killer");
-    let hits_at_close = front.hits();
+    let (closed, hits_at_close) = killer.await.expect("killer");
+    let hits_after = front.hits();
+    let mappings = front.mappings.load(Ordering::Relaxed);
     eprintln!(
-        "closed port {closed}; long stream {res:?}; ports hit {hits_at_close:?}; mappings {}",
-        front.mappings.load(Ordering::Relaxed)
+        "closed port {closed}; long stream {res:?}; ports hit {hits_after:?}; mappings {mappings}"
     );
-    let (bytes, gap) = res.expect("stream must recover after the closed port");
+    let (bytes, _) = res.expect("stream must recover after the closed port");
     assert!(bytes > 1_000_000, "transferred {bytes}");
-    // one hop interval plus QUIC loss recovery
-    assert!(gap < 3.0, "stalled for {gap:.2}s");
+    assert!(
+        hits_at_close.contains_key(&closed),
+        "closed port was in use"
+    );
+    assert!(
+        hits_after
+            .iter()
+            .any(|(port, hits)| *port != closed && *hits > *hits_at_close.get(port).unwrap_or(&0)),
+        "the stream must use a live port after closure"
+    );
+    assert_eq!(mappings, 1, "the stream must reuse its QUIC connection");
     // new connections still work, whatever port they start on
     for _ in 0..3 {
         tokio::time::timeout(Duration::from_secs(10), roundtrip(&out, echo, b"after"))

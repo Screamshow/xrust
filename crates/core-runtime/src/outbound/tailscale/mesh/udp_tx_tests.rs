@@ -18,6 +18,8 @@ const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 fn peer(key: [u8; 32], address: [u8; 4], port: u16) -> PeerObj {
     PeerObj {
         disco_key: None,
+        cap: 0,
+        cap_map: Default::default(),
         is_wireguard_only: true,
         home_derp: None,
         id: 1,

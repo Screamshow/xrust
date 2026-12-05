@@ -56,6 +56,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let peer = |key: [u8; 32], address: &str| PeerObj {
         disco_key: None,
+        cap: 0,
+        cap_map: Default::default(),
         is_wireguard_only: false,
         id: 1,
         home_derp: Some(region.region_id),

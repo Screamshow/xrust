@@ -49,7 +49,8 @@ bytes.workspace = true
 chacha20 = "0.9"
 crypto_box = { version = "0.9", default-features = false, features = ["alloc", "salsa20"] }
 chacha20poly1305.workspace = true
-ml-kem.workspace = true
+ml-kem = { workspace = true, features = ["zeroize"] }
+zeroize = { version = "1.8.1", default-features = false }
 ctr.workspace = true
 rand_core.workspace = true
 getrandom.workspace = true

@@ -100,24 +100,25 @@ pub(super) fn reply_permitted(
     let Some((source, destination, length)) = super::mesh::packet_ips(packet) else {
         return false;
     };
-    if advertised_routes
+    let from_lan = advertised_routes
         .iter()
-        .any(|route| route.contains_addr(&source.into()))
-    {
-        lan_ready && approved_destination(source, advertised_routes, approved_routes)
-    } else {
-        exit_ready_and_approved
-            && (internet_destination(source)
-                || exit_icmp_rules.is_some_and(|rules| {
-                    exit_icmp_permitted(
-                        &packet[..length],
-                        source,
-                        destination,
-                        advertised_routes,
-                        rules,
-                    )
-                }))
+        .any(|route| route.contains_addr(&source.into()));
+    if from_lan && lan_ready && approved_destination(source, advertised_routes, approved_routes) {
+        return true;
     }
+    // A private upstream hop can have an address inside an advertised LAN.
+    // The v2 helper also verifies conntrack for these overlapping sources.
+    exit_ready_and_approved
+        && ((!from_lan && internet_destination(source))
+            || exit_icmp_rules.is_some_and(|rules| {
+                exit_icmp_permitted(
+                    &packet[..length],
+                    source,
+                    destination,
+                    advertised_routes,
+                    rules,
+                )
+            }))
 }
 
 // The helper verifies conntrack association before the packet reaches the TUN.
@@ -698,13 +699,29 @@ mod tests {
             Some(&rules)
         ));
         let advertised = ["100.72.16.0/24".parse().unwrap()];
+        assert!(reply_permitted(
+            &packet,
+            false,
+            true,
+            &advertised,
+            &[],
+            Some(&rules)
+        ));
         assert!(!reply_permitted(
             &packet,
             true,
             true,
             &advertised,
             &[],
-            Some(&rules)
+            None
+        ));
+        assert!(!reply_permitted(
+            &packet,
+            false,
+            true,
+            &advertised,
+            &[],
+            Some(&[])
         ));
 
         packet[12..16].copy_from_slice(&[192, 168, 1, 1]);
