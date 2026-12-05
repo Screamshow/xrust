@@ -112,6 +112,12 @@ impl std::fmt::Debug for Tailscale {
 
 impl Tailscale {
     pub fn build(obj: &Map<String, Value>, at: &str) -> anyhow::Result<Self> {
+        core_config::validate::check_standalone_tailscale_forwarding(obj)
+            .map_err(|error| anyhow::anyhow!("{at}: {error}"))?;
+        Self::build_managed(obj, at)
+    }
+
+    fn build_managed(obj: &Map<String, Value>, at: &str) -> anyhow::Result<Self> {
         let cfg = TailscaleConfig::parse(obj, at)?;
         Ok(Self {
             cfg,
@@ -636,6 +642,34 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn system_interface_forwarding_requires_the_managed_service() {
+        for mut options in [
+            serde_json::json!({"system_interface":true,"advertise_routes":["192.168.1.0/24"]}),
+            serde_json::json!({"system_interface":true,"advertise_exit_node":true}),
+        ] {
+            options["type"] = "tailscale".into();
+            options["tag"] = "ts".into();
+            let config = serde_json::json!({"endpoints":[options]});
+            let error = core_config::validate::validate(&config).unwrap_err();
+            assert!(error.contains("managed Tailscale service"), "{error}");
+            let map = options.as_object().unwrap();
+            assert!(
+                Tailscale::build(map, "test")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("managed Tailscale service")
+            );
+            assert!(Tailscale::build_managed(map, "test").is_ok());
+        }
+        for options in [
+            serde_json::json!({"system_interface":true,"advertise_routes":[]}),
+            serde_json::json!({"advertise_exit_node":true}),
+        ] {
+            assert!(Tailscale::build(options.as_object().unwrap(), "test").is_ok());
+        }
+    }
 
     #[test]
     fn assigned_addresses_normalize_order_and_reject_subnets() {
