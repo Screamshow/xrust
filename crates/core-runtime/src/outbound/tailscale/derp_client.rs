@@ -281,8 +281,10 @@ pub struct RelayHealth {
 /// How long a region other than home stays open without use.
 const REGION_IDLE: Duration = Duration::from_secs(60);
 
+type RelaySend = ([u8; 32], Vec<u8>);
+
 struct RegionTask {
-    tx: mpsc::Sender<([u8; 32], Vec<u8>)>,
+    tx: mpsc::Sender<RelaySend>,
     task: JoinHandle<()>,
     preferred: watch::Sender<bool>,
     last_used: std::time::Instant,
@@ -388,7 +390,7 @@ impl RelayManager {
         let preferred = self.home == Some(region);
         let (preferred_tx, mut preferred_rx) = watch::channel(preferred);
         let health_tx = self.health_tx.clone();
-        let (tx, mut outbound) = mpsc::channel::<([u8; 32], Vec<u8>)>(64);
+        let (tx, mut outbound) = mpsc::channel::<RelaySend>(64);
         let task = tokio::spawn(async move {
             let mut backoff = 1u64;
             loop {
@@ -499,10 +501,7 @@ impl RelayManager {
     }
 
     #[cfg(test)]
-    pub(super) fn test_outbound(
-        private: StaticSecret,
-        region: u16,
-    ) -> (Self, mpsc::Receiver<([u8; 32], Vec<u8>)>) {
+    pub(super) fn test_outbound(private: StaticSecret, region: u16) -> (Self, mpsc::Receiver<RelaySend>) {
         let mut manager = Self::new(private, DerpMap::default(), None);
         let (tx, rx) = mpsc::channel(4);
         let (preferred, _) = watch::channel(false);
