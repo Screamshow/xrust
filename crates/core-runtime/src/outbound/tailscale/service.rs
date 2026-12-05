@@ -155,21 +155,27 @@ fn forwarding_readiness(
     output: &[u8],
     lan_requested: bool,
     exit_requested: bool,
-) -> (bool, bool) {
-    let (lan, exit) = if success {
+) -> (bool, bool, bool) {
+    let (lan, exit, exit_icmp) = if success {
         match output {
-            b"lan=1 exit=1\n" => (true, true),
-            b"lan=1 exit=0\n" => (true, false),
-            b"lan=0 exit=1\n" => (false, true),
+            b"lan=1 exit=1 exit_icmp=1\n" => (true, true, true),
+            b"lan=0 exit=1 exit_icmp=1\n" => (false, true, true),
+            b"lan=1 exit=1\n" => (true, true, false),
+            b"lan=1 exit=0\n" => (true, false, false),
+            b"lan=0 exit=1\n" => (false, true, false),
             // Older packaged helpers treat setup-status as setup and report
             // a single success status without writing to stdout.
-            b"" => (true, true),
-            _ => (false, false),
+            b"" => (true, true, false),
+            _ => (false, false, false),
         }
     } else {
-        (false, false)
+        (false, false, false)
     };
-    (lan_requested && lan, exit_requested && exit)
+    (
+        lan_requested && lan,
+        exit_requested && exit,
+        exit_requested && exit_icmp,
+    )
 }
 
 fn cleanup_network() {
@@ -377,6 +383,14 @@ async fn run_inner() -> Result<RunOutcome, Box<dyn std::error::Error>> {
             }
         }
     };
+    let exit_icmp_lan_routes = endpoint
+        .cfg
+        .advertise_routes
+        .iter()
+        .filter(|route| matches!(route, smoltcp::wire::IpCidr::Ipv4(_)))
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     if routerich {
         std::fs::write(ROUTERICH_REGISTERED, "1")?;
     }
@@ -389,6 +403,7 @@ async fn run_inner() -> Result<RunOutcome, Box<dyn std::error::Error>> {
             .is_ok_and(|s| s.success())
     };
     let (mut udp_ready, mut lan_ready, mut exit_ready) = (false, false, false);
+    let mut exit_icmp_ready = false;
     let mut synced: Option<(String, std::time::Instant)> = None;
     loop {
         if Path::new("/var/run/forkop/ui-state/tailscale-stopping").exists() {
@@ -410,9 +425,11 @@ async fn run_inner() -> Result<RunOutcome, Box<dyn std::error::Error>> {
             }
             udp_ready = helper("/usr/lib/forkop/tailscale/transport.sh");
             if lan_config.is_some() || exit_enabled {
-                (lan_ready, exit_ready) =
+                (lan_ready, exit_ready, exit_icmp_ready) =
                     std::process::Command::new("/usr/lib/forkop/tailscale/lan.sh")
                         .arg("setup-status")
+                        .arg("exit-icmp")
+                        .arg(&exit_icmp_lan_routes)
                         .stderr(std::process::Stdio::null())
                         .output()
                         .map(|output| {
@@ -432,6 +449,7 @@ async fn run_inner() -> Result<RunOutcome, Box<dyn std::error::Error>> {
             .send(super::engine::Cmd::UpdateForwardingReady {
                 lan_ready,
                 exit_ready,
+                exit_icmp_ready,
             })
             .await
             .is_err()
@@ -489,28 +507,43 @@ mod tests {
     fn lan_and_exit_readiness_are_independent() {
         assert_eq!(
             forwarding_readiness(true, b"lan=1 exit=0\n", true, true),
-            (true, false)
+            (true, false, false)
         );
         assert_eq!(
             forwarding_readiness(true, b"lan=0 exit=1\n", true, true),
-            (false, true)
+            (false, true, false)
         );
         assert_eq!(
             forwarding_readiness(true, b"lan=1 exit=1\n", false, true),
-            (false, true)
+            (false, true, false)
         );
         assert_eq!(
             forwarding_readiness(true, b"lan=0 exit=0\n", true, true),
-            (false, false)
+            (false, false, false)
         );
-        assert_eq!(forwarding_readiness(true, b"", true, true), (true, true));
+        assert_eq!(
+            forwarding_readiness(true, b"", true, true),
+            (true, true, false)
+        );
         assert_eq!(
             forwarding_readiness(false, b"lan=1 exit=1\n", true, true),
-            (false, false)
+            (false, false, false)
         );
         assert_eq!(
             forwarding_readiness(true, b"invalid\n", true, true),
-            (false, false)
+            (false, false, false)
+        );
+        assert_eq!(
+            forwarding_readiness(true, b"lan=0 exit=1 exit_icmp=1\n", true, true),
+            (false, true, true)
+        );
+        assert_eq!(
+            forwarding_readiness(true, b"lan=1 exit=1 exit_icmp=1\n", true, false),
+            (true, false, false)
+        );
+        assert_eq!(
+            forwarding_readiness(false, b"lan=1 exit=1 exit_icmp=1\n", true, true),
+            (false, false, false)
         );
     }
 
