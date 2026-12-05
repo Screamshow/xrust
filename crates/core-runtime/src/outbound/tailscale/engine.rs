@@ -34,6 +34,7 @@ pub enum Cmd {
     UpdateForwardingReady {
         lan_ready: bool,
         exit_ready: bool,
+        exit_icmp_ready: bool,
     },
     UpdateLocalAddresses {
         addresses: Vec<IpAddr>,
@@ -321,6 +322,8 @@ pub fn spawn_tailscale_engine_with_tun(
         let mut exit_approved = false;
         let mut lan_ready = tun.is_none();
         let mut exit_ready = tun.is_none();
+        let mut exit_icmp_ready = false;
+        let mut exit_icmp_pending = false;
         let mut device = TailscaleDevice::new(mtu);
 
         let local_cidr = match local_ip {
@@ -395,10 +398,16 @@ pub fn spawn_tailscale_engine_with_tun(
                     Cmd::UpdateForwardingReady {
                         lan_ready: lan,
                         exit_ready: exit,
+                        exit_icmp_ready: exit_icmp,
                     } => {
-                        reset_tun_reader |= lan_ready != lan || exit_ready != exit;
+                        reset_tun_reader |=
+                            lan_ready != lan || exit_ready != exit || exit_icmp_ready != exit_icmp;
                         lan_ready = lan;
                         exit_ready = exit;
+                        if exit_icmp_ready != exit_icmp {
+                            exit_icmp_pending = exit_icmp;
+                        }
+                        exit_icmp_ready = exit_icmp;
                         if let Some(web) = &mut web {
                             web.set_exit_approved(exit_approved && exit_ready);
                         }
@@ -590,6 +599,7 @@ pub fn spawn_tailscale_engine_with_tun(
                     reader.stop().await;
                 }
                 if (lan_ready || exit_ready)
+                    && !exit_icmp_pending
                     && mesh.is_some()
                     && let Some(tun) = &tun
                 {
@@ -685,6 +695,7 @@ pub fn spawn_tailscale_engine_with_tun(
                             exit_ready && exit_approved,
                             &cfg.advertise_routes,
                             &approved_lan_routes,
+                            (exit_icmp_ready && !exit_icmp_pending).then_some(lan_rules.as_slice()),
                         )
                     };
                     if let Some(reader) = &mut tun_reader {
@@ -716,8 +727,14 @@ pub fn spawn_tailscale_engine_with_tun(
                             queued_work = true;
                         }
                     } else {
+                        let mut drained = false;
                         for index in 0..256 {
-                            match tun.read() {
+                            let packet = if exit_icmp_pending {
+                                tun.read_direct()
+                            } else {
+                                tun.read()
+                            };
+                            match packet {
                                 Ok(Some(packet)) => {
                                     tun_read_packets += 1;
                                     if index == 255 {
@@ -732,7 +749,10 @@ pub fn spawn_tailscale_engine_with_tun(
                                             mesh.send_batch(&mut tun_tx).await as u64;
                                     }
                                 }
-                                Ok(None) => break,
+                                Ok(None) => {
+                                    drained = true;
+                                    break;
+                                }
                                 Err(_) => {
                                     tun_read_healthy = false;
                                     break;
@@ -741,6 +761,12 @@ pub fn spawn_tailscale_engine_with_tun(
                         }
                         if !tun_tx.is_empty() {
                             tun_send_errors += mesh.send_batch(&mut tun_tx).await as u64;
+                        }
+                        if exit_icmp_pending && drained {
+                            // Only start accepting exceptions after the kernel
+                            // queue no longer contains packets from before the guard.
+                            exit_icmp_pending = false;
+                            tun_reader = tun.start_reader(super::mesh::TUN_TX_BATCH);
                         }
                     }
                 }
