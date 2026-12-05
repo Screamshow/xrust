@@ -14,7 +14,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::outbound::tailscale::derp::DerpMapUpdate;
 
-pub(crate) const IPN_VERSION: &str = concat!("1.104.7-rustx", env!("CARGO_PKG_VERSION"));
+pub(crate) const IPN_VERSION: &str = concat!("1.106.4-xrust", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hostinfo {
@@ -198,7 +198,10 @@ mod hostinfo_tests {
         assert_eq!(value["DistroVersion"], "25.12.5");
         assert_eq!(value["OS"], std::env::consts::OS);
         assert_eq!(value["OSVersion"], "OpenWrt 25.12.5");
-        assert_eq!(value["IPNVersion"], IPN_VERSION);
+        assert_eq!(
+            value["IPNVersion"],
+            concat!("1.106.4-xrust", env!("CARGO_PKG_VERSION"))
+        );
         assert_eq!(value["RoutableIPs"][0], "192.168.1.0/24");
     }
 }
@@ -323,6 +326,10 @@ pub struct PeerObj {
     pub key: String,
     #[serde(rename = "Name", default)]
     pub name: Option<String>,
+    #[serde(rename = "Cap", default, deserialize_with = "null_default")]
+    pub cap: u32,
+    #[serde(rename = "CapMap", default, deserialize_with = "null_default")]
+    pub cap_map: HashMap<String, Value>,
     #[serde(rename = "Addresses", default, deserialize_with = "null_default")]
     pub addresses: Vec<String>,
     #[serde(rename = "AllowedIPs", default)]
@@ -341,6 +348,13 @@ impl PeerObj {
     pub fn allowed_ips(&self) -> &[String] {
         self.allowed_ips.as_deref().unwrap_or(&self.addresses)
     }
+
+    pub(crate) fn supports_hybrid(&self) -> bool {
+        self.cap >= 152
+            && !self
+                .cap_map
+                .contains_key("https://tailscale.com/cap/disable-hybrid-handshakes")
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -350,6 +364,8 @@ pub struct PeerChange {
     node_id: u64,
     #[serde(rename = "DERPRegion")]
     derp_region: Option<u16>,
+    cap: Option<u32>,
+    cap_map: Option<HashMap<String, Value>>,
     endpoints: Option<Vec<String>>,
     key: Option<String>,
     disco_key: Option<String>,
@@ -426,6 +442,12 @@ impl MapResponse {
             };
             if let Some(region) = change.derp_region.filter(|region| *region != 0) {
                 peer.home_derp = Some(region);
+            }
+            if let Some(cap) = change.cap.filter(|cap| *cap != 0) {
+                peer.cap = cap;
+            }
+            if let Some(cap_map) = change.cap_map {
+                peer.cap_map = cap_map;
             }
             if let Some(endpoints) = change.endpoints {
                 peer.endpoints = Some(endpoints);
@@ -738,6 +760,41 @@ mod tests {
         assert!(formatted.starts_with("nodekey:"));
         let parsed = parse_key_hex(&formatted).unwrap();
         assert_eq!(parsed, pk_bytes);
+    }
+
+    #[test]
+    fn hybrid_handshake_support_follows_full_and_incremental_peer_capabilities() {
+        let parse = |raw: &str| serde_json::from_str::<MapResponse>(raw).unwrap();
+        let mut peers = HashMap::new();
+        parse(
+            r#"{"Peers":[{"ID":1,"Key":"old","Cap":148},
+                         {"ID":2,"Key":"new","Cap":152},
+                         {"ID":3,"Key":"unspecified","CapMap":null},
+                         {"ID":4,"Key":"opted-out","Cap":153,
+                          "CapMap":{"https://tailscale.com/cap/disable-hybrid-handshakes":null}}]}"#,
+        )
+        .update_peers(&mut peers, true);
+        assert!(!peers[&1].supports_hybrid());
+        assert!(peers[&2].supports_hybrid());
+        assert!(!peers[&3].supports_hybrid());
+        assert!(!peers[&4].supports_hybrid());
+
+        parse(
+            r#"{"PeersChangedPatch":[{"NodeID":1,"Cap":152},
+                                    {"NodeID":2,"Cap":148},
+                                    {"NodeID":4,"Cap":0,"CapMap":{}}]}"#,
+        )
+        .update_peers(&mut peers, false);
+        assert!(peers[&1].supports_hybrid());
+        assert!(!peers[&2].supports_hybrid());
+        assert!(peers[&4].supports_hybrid());
+
+        parse(
+            r#"{"PeersChangedPatch":[{"NodeID":1,
+                       "CapMap":{"https://tailscale.com/cap/disable-hybrid-handshakes":[]}}]}"#,
+        )
+        .update_peers(&mut peers, false);
+        assert!(!peers[&1].supports_hybrid());
     }
 
     #[test]
