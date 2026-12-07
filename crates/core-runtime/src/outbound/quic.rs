@@ -159,6 +159,7 @@ use brutal::BrutalConfig;
 #[cfg(test)]
 mod brutal_wire_tests;
 
+#[cfg(not(feature = "forkop-client-lite"))]
 pub(crate) fn xhttp_brutal_controller(
     bytes_per_second: u64,
     compensate_loss: bool,

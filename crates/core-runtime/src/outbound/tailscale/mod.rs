@@ -272,7 +272,6 @@ impl Tailscale {
             let mut stream = None;
             let mut first_map = true;
             let mut peers = std::collections::HashMap::new();
-            let mut rules = vec![];
             let mut named_rules = std::collections::HashMap::new();
             let mut addresses_valid = true;
             let mut approved_lan_routes = Vec::new();
@@ -365,16 +364,14 @@ impl Tailscale {
                                 }
                             }
                         }
-                        rules = named_rules.values().flatten().cloned().collect();
+                        let rules = named_rules.values().flatten().cloned().collect();
                         let derp_update = map.derp_map.take().map(|update| {
                             update.apply(&mut derp_map);
                             derp_map.clone()
                         });
                         if shared
                             .cmd_tx
-                            .send(Cmd::UpdateAccess {
-                                rules: rules.clone(),
-                            })
+                            .send(Cmd::UpdateAccess { rules })
                             .await
                             .is_err()
                         {

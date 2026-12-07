@@ -32,7 +32,7 @@ jobs:
           - name: mipsel-musl
             target: mipsel-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target != 'mipsel-unknown-linux-musl' && matrix.target || '' }}
@@ -62,7 +62,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/xrust" "$name"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.name }}
           path: |
@@ -75,7 +75,7 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true
@@ -84,7 +84,7 @@ jobs:
           cd artifacts
           cat ./*.sha256 > SHA256SUMS
           sha256sum -c SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: SHA256SUMS
           path: artifacts/SHA256SUMS

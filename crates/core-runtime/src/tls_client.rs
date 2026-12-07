@@ -738,6 +738,7 @@ impl TlsOptions {
         self.build_quic_config(default_alpn, false)
     }
 
+    #[cfg(not(feature = "forkop-client-lite"))]
     pub(crate) fn xhttp_quic_config(&self) -> io::Result<core_tls::quic::QuicClientConfig> {
         if self.max_tls12 {
             return Err(io::Error::new(
