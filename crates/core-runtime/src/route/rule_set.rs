@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::RwLock;
 
+use core_config::srs::{self, DecodedRule};
 use serde_json::Value;
 
 use super::rule_set_index::{Fallbacks, RuleSetIndex};
@@ -35,19 +36,49 @@ struct RuleSetBody {
     mmap: Option<Arc<super::mmap_set::MmapRuleSet>>,
 }
 
+/// Both decoded inputs go through the same compiler. TSRS already contains
+/// compiled tables and is handled by the mmap loader.
+pub(crate) enum RuleSetSource {
+    Json(Vec<Value>),
+    Srs(Vec<DecodedRule>),
+}
+
+impl RuleSetSource {
+    pub(crate) fn binary(data: &[u8], compile_to_mmap: bool) -> Result<Self, String> {
+        // The TSRS compiler still consumes the original headless rule values.
+        // A caller that explicitly asks for this conversion gets the same
+        // validation and fallback as before.
+        if compile_to_mmap {
+            srs::read(data).map(Self::Json)
+        } else {
+            srs::read_for_matching(data).map(Self::Srs)
+        }
+    }
+
+    fn compile(self) -> anyhow::Result<RuleSetBody> {
+        let (count, (index, fallbacks)) = match self {
+            Self::Json(rules) => (rules.len(), RuleSetIndex::compile(rules)?),
+            Self::Srs(rules) => (rules.len(), RuleSetIndex::compile_decoded(rules)?),
+        };
+        Ok(RuleSetBody {
+            count,
+            index,
+            fallbacks,
+            mmap: None,
+        })
+    }
+}
+
 impl RuleSet {
     /// Fails when a rule does not compile (a bad `domain_regex`).
     pub fn new(tags: Vec<String>, rules: Vec<Value>) -> anyhow::Result<Self> {
-        let count = rules.len();
-        let (index, fallbacks) = RuleSetIndex::compile(rules)?;
+        Self::from_source(tags, RuleSetSource::Json(rules))
+    }
+
+    pub(crate) fn from_source(tags: Vec<String>, rules: RuleSetSource) -> anyhow::Result<Self> {
         Ok(Self {
             tags,
-            body: RwLock::new(RuleSetBody {
-                index,
-                fallbacks,
-                count,
-                mmap: None,
-            }),
+            body: RwLock::new(rules.compile()?),
         })
     }
 
@@ -57,10 +88,9 @@ impl RuleSet {
         Self {
             tags,
             body: RwLock::new(RuleSetBody {
-                index: RuleSetIndex::default(),
-                fallbacks: Fallbacks::default(),
                 count,
                 mmap: Some(mmap),
+                ..RuleSetBody::default()
             }),
         }
     }
@@ -103,18 +133,11 @@ impl RuleSet {
     /// matching connection behind an HTTP update. On a compile error the
     /// current rules stay in place.
     pub fn replace_rules(&self, rules: Vec<Value>) -> anyhow::Result<()> {
-        let count = rules.len();
-        let (index, fallbacks) = RuleSetIndex::compile(rules)?;
-        let body = RuleSetBody {
-            index,
-            fallbacks,
-            count,
-            mmap: None,
-        };
-        match self.body.write() {
-            Ok(mut current) => *current = body,
-            Err(poisoned) => *poisoned.into_inner() = body,
-        }
+        self.replace_source(RuleSetSource::Json(rules))
+    }
+
+    pub(crate) fn replace_source(&self, rules: RuleSetSource) -> anyhow::Result<()> {
+        self.replace_body(rules.compile()?);
         Ok(())
     }
 
@@ -122,12 +145,14 @@ impl RuleSet {
     /// Zero heap allocation and instantaneous lock transition.
     pub fn replace_mmap(&self, mmap: Arc<super::mmap_set::MmapRuleSet>) {
         let count = mmap.rule_count();
-        let body = RuleSetBody {
-            index: RuleSetIndex::default(),
-            fallbacks: Fallbacks::default(),
+        self.replace_body(RuleSetBody {
             count,
             mmap: Some(mmap),
-        };
+            ..RuleSetBody::default()
+        });
+    }
+
+    fn replace_body(&self, body: RuleSetBody) {
         match self.body.write() {
             Ok(mut current) => *current = body,
             Err(poisoned) => *poisoned.into_inner() = body,
@@ -224,19 +249,32 @@ impl RuleSetOrigin {
     /// `None` when the file cannot be identified: such a set is always rebuilt.
     pub(crate) fn new(entry: &serde_json::Map<String, Value>, file: Option<&str>) -> Option<Self> {
         let file = match file {
-            Some(path) => Some(FileStamp::of(path)?),
+            Some(path) => Some(FileStamp::from_metadata(std::fs::metadata(path).ok()?)?),
             None => None,
         };
         let entry = crate::json_digest(entry).into();
         Some(Self { entry, file })
     }
+
+    pub(crate) fn from_open_file(
+        entry: &serde_json::Map<String, Value>,
+        file: &std::fs::File,
+    ) -> Option<Self> {
+        Some(Self {
+            entry: crate::json_digest(entry).into(),
+            file: Some(FileStamp::from_metadata(file.metadata().ok()?)?),
+        })
+    }
+
+    pub(crate) fn matches_open_file(&self, file: &std::fs::File) -> bool {
+        self.file == file.metadata().ok().and_then(FileStamp::from_metadata)
+    }
 }
 
 impl FileStamp {
     #[cfg(unix)]
-    fn of(path: &str) -> Option<Self> {
+    fn from_metadata(meta: std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path).ok()?;
         Some(Self {
             dev: meta.dev(),
             ino: meta.ino(),
@@ -247,7 +285,7 @@ impl FileStamp {
     }
 
     #[cfg(not(unix))]
-    fn of(_path: &str) -> Option<Self> {
+    fn from_metadata(_meta: std::fs::Metadata) -> Option<Self> {
         None
     }
 }
@@ -277,12 +315,13 @@ impl RuleSetRegistry {
     }
 
     /// The `path` values of local entries in `root` that this registry has
-    /// already loaded from the same declaration and the same file.
+    /// already loaded from the same declarations and file. A path shared by
+    /// multiple entries is exempt only if every one of them is unchanged.
     pub fn unchanged_local_paths(&self, root: &Value) -> std::collections::HashSet<String> {
-        let mut paths = std::collections::HashSet::new();
         if self.origins.is_empty() {
-            return paths;
+            return std::collections::HashSet::new();
         }
+        let mut paths = HashMap::new();
         let entries = root
             .get("route")
             .and_then(|route| route.get("rule_set"))
@@ -298,12 +337,15 @@ impl RuleSetRegistry {
             if path.contains("{tag}") {
                 continue;
             }
-            if RuleSetOrigin::new(entry, Some(path)).is_some_and(|o| self.origins.contains_key(&o))
-            {
-                paths.insert(path.to_string());
-            }
+            let unchanged = RuleSetOrigin::new(entry, Some(path))
+                .is_some_and(|o| self.origins.contains_key(&o));
+            *paths.entry(path).or_insert(true) &= unchanged;
         }
         paths
+            .into_iter()
+            .filter(|(_, unchanged)| *unchanged)
+            .map(|(path, _)| path.to_string())
+            .collect()
     }
 
     pub fn get(&self, tag: &str) -> Option<&Arc<RuleSet>> {

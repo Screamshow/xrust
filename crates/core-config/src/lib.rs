@@ -68,7 +68,10 @@ pub fn check_str(raw: &str) -> Result<(), String> {
 /// one must still open, but its body is left to the core that loads it. For a
 /// planner beside a running core, which checks every changed file itself.
 pub fn check_value_without_rule_set_payloads(value: &Value) -> Result<(), String> {
-    validate::without_rule_set_payloads(|| validate::validate_with_warnings(value)).map(|_| ())
+    validate::with_rule_set_payload_check(validate::RuleSetPayloadCheck::OpenOnly, || {
+        validate::validate_with_warnings(value)
+    })
+    .map(|_| ())
 }
 
 /// `check` of a parsed document whose local rule-set files named in `loaded`
@@ -81,6 +84,17 @@ pub fn check_value_with_loaded_rule_sets(
 ) -> Result<(), String> {
     validate::with_loaded_rule_set_files(loaded, || validate::validate_with_warnings(value))
         .map(|_| ())
+}
+
+/// Check a live reload. The router validates eligible local SRS payloads from
+/// the same bytes it uses to build the candidate routing tables.
+pub fn check_value_for_hot_reload(
+    value: &Value,
+    loaded: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    validate::with_rule_set_payload_check(validate::RuleSetPayloadCheck::DeferCompactSrs, || {
+        check_value_with_loaded_rule_sets(value, loaded)
+    })
 }
 
 #[cfg(test)]

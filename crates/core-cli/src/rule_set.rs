@@ -355,30 +355,56 @@ fn cmd_rule_set_match(args: &[String]) -> Result<(), String> {
         .format
         .as_deref()
         .map_or(data.starts_with(b"SRS"), |f| f == "binary");
-    let rules = if binary {
-        core_config::srs::read(&data)?
+    let domain = parsed.domain.as_deref();
+    let ip = parsed.ip.as_deref();
+    if binary {
+        let rules = core_config::srs::read_for_matching(&data)?;
+        print_matches(
+            rules
+                .iter()
+                .map(|rule| decoded_rule_matches(rule, domain, ip)),
+        );
     } else {
         let text =
             String::from_utf8(data).map_err(|_| "rule-set: source is not utf-8".to_string())?;
         let value: Value =
             serde_json::from_str(&text).map_err(|e| format!("rule-set: parse source: {e}"))?;
-        value
+        let rules = value
             .get("rules")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
-    let mut hits = 0usize;
-    for (index, rule) in rules.iter().enumerate() {
-        if rule_matches(rule, parsed.domain.as_deref(), parsed.ip.as_deref()) {
-            println!("[{index}] match");
-            hits += 1;
-        }
-    }
-    if hits == 0 {
-        println!("no match");
+            .map_or(&[][..], Vec::as_slice);
+        print_matches(rules.iter().map(|rule| rule_matches(rule, domain, ip)));
     }
     Ok(())
+}
+
+fn print_matches(matches: impl Iterator<Item = bool>) {
+    let mut found = false;
+    for (index, matched) in matches.enumerate() {
+        if matched {
+            println!("[{index}] match");
+            found = true;
+        }
+    }
+    if !found {
+        println!("no match");
+    }
+}
+
+fn decoded_rule_matches(
+    rule: &core_config::srs::DecodedRule,
+    domain: Option<&str>,
+    ip: Option<&str>,
+) -> bool {
+    if let Some(children) = &rule.children {
+        return logical_rule_matches(
+            rule.fields.get("mode").and_then(Value::as_str),
+            children
+                .iter()
+                .map(|sub| decoded_rule_matches(sub, domain, ip)),
+        );
+    }
+    plain_rule_matches(&rule.fields, rule.domains.as_deref(), domain, ip)
 }
 
 fn rule_matches(rule: &Value, domain: Option<&str>, ip: Option<&str>) -> bool {
@@ -386,18 +412,35 @@ fn rule_matches(rule: &Value, domain: Option<&str>, ip: Option<&str>) -> bool {
         return false;
     };
     if rule.get("type").and_then(Value::as_str) == Some("logical") {
-        let mode = rule.get("mode").and_then(Value::as_str).unwrap_or("and");
-        let rules: Vec<Value> = rule
+        let rules = rule
             .get("rules")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        return match mode {
-            "or" => rules.iter().any(|sub| rule_matches(sub, domain, ip)),
-            _ => rules.iter().all(|sub| rule_matches(sub, domain, ip)),
-        };
+            .map_or(&[][..], Vec::as_slice);
+        return logical_rule_matches(
+            rule.get("mode").and_then(Value::as_str),
+            rules.iter().map(|sub| rule_matches(sub, domain, ip)),
+        );
     }
-    let mut matched = false;
+    plain_rule_matches(rule, None, domain, ip)
+}
+
+fn logical_rule_matches(mode: Option<&str>, mut matches: impl Iterator<Item = bool>) -> bool {
+    if mode == Some("or") {
+        matches.any(|matched| matched)
+    } else {
+        matches.all(|matched| matched)
+    }
+}
+
+fn plain_rule_matches(
+    rule: &Map<String, Value>,
+    compact: Option<&core_config::srs::CompactDomainRules>,
+    domain: Option<&str>,
+    ip: Option<&str>,
+) -> bool {
+    let mut matched = domain
+        .zip(compact)
+        .is_some_and(|(host, domains)| domains.matches_cli(host));
     if let Some(domain) = domain {
         for value in listable(rule.get("domain")) {
             if domain == value {

@@ -818,6 +818,18 @@ async fn reload_check_skips_only_files_the_router_loaded_unchanged() {
     other["route"]["rule_set"][0]["format"] = json!("binary");
     assert!(rule_sets.unchanged_local_paths(&other).is_empty());
 
+    // Sharing a path cannot exempt a new declaration with a different format.
+    let mut shared_path = root.clone();
+    let mut second_entry = other["route"]["rule_set"][0].clone();
+    second_entry["tag"] = json!("other");
+    shared_path["route"]["rule_set"]
+        .as_array_mut()
+        .unwrap()
+        .push(second_entry);
+    let loaded = rule_sets.unchanged_local_paths(&shared_path);
+    assert!(loaded.is_empty());
+    assert!(core_config::check_value_with_loaded_rule_sets(&shared_path, &loaded).is_err());
+
     // a rewritten file is checked again, and a broken one is refused
     std::fs::write(dir.join("broken.tmp"), "{broken").unwrap();
     std::fs::rename(dir.join("broken.tmp"), &path).unwrap();

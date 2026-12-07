@@ -3117,7 +3117,13 @@ fn validate_rule_sets(route: &Map<String, Value>) -> Result<(), String> {
                 if loaded_rule_set_file(path) {
                     continue;
                 }
-                if skipping_rule_set_payloads() {
+                let payloads = RULE_SET_PAYLOAD_CHECK.get();
+                if payloads == RuleSetPayloadCheck::DeferCompactSrs
+                    && can_defer_local_srs_payload(entry)
+                {
+                    continue;
+                }
+                if payloads == RuleSetPayloadCheck::OpenOnly {
                     // the file must still open; its body is checked by the core
                     std::fs::File::open(path).map_err(|err| {
                         format!("{at_init}: {}", go_path_error("open", &absolute, &err))
@@ -3199,17 +3205,22 @@ fn headless_rule_is_valid(rule: &Value) -> bool {
 
 /// `NewHeadlessRule`: every `domain_regex` of a rule-set rule must compile,
 /// including those inside logical rules.
+fn check_headless_rule_regex(rule: &Map<String, Value>, at: &str) -> Result<(), String> {
+    if let Some(value) = rule
+        .get("domain_regex")
+        .filter(|value| !prunes_value(value))
+    {
+        check_regex_listable(value, &format!("{at}: domain_regex"), true)?;
+    }
+    Ok(())
+}
+
 fn check_headless_rules_regex(rules: &[Value], at: &str) -> Result<(), String> {
     fn check(rule: &Value, at: &str) -> Result<(), String> {
         let Some(rule) = rule.as_object() else {
             return Ok(());
         };
-        if let Some(value) = rule
-            .get("domain_regex")
-            .filter(|value| !prunes_value(value))
-        {
-            check_regex_listable(value, &format!("{at}: domain_regex"), true)?;
-        }
+        check_headless_rule_regex(rule, at)?;
         if rule.get("type").and_then(Value::as_str) == Some("logical")
             && let Some(Value::Array(subs)) = rule.get("rules")
         {
@@ -3225,6 +3236,39 @@ fn check_headless_rules_regex(rules: &[Value], at: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn check_decoded_rules_regex(rules: &[crate::srs::DecodedRule], at: &str) -> Result<(), String> {
+    fn check(rule: &crate::srs::DecodedRule, at: &str) -> Result<(), String> {
+        check_headless_rule_regex(&rule.fields, at)?;
+        if let Some(children) = &rule.children {
+            for (index, child) in children.iter().enumerate() {
+                check(child, &format!("{at}: sub rule[{index}]"))?;
+            }
+        }
+        Ok(())
+    }
+    for (index, rule) in rules.iter().enumerate() {
+        check(rule, &format!("{at}: parse rule_set.rules.[{index}]"))?;
+    }
+    Ok(())
+}
+
+/// Local SRS entries the live router can decode directly during preparation.
+/// Explicit mmap conversion and tag-substituted paths keep their usual check.
+pub fn can_defer_local_srs_payload(entry: &Map<String, Value>) -> bool {
+    let path = entry.get("path").and_then(Value::as_str).unwrap_or("");
+    let format = entry.get("format").and_then(Value::as_str).unwrap_or("");
+    !path.contains(RULE_SET_TAG_PLACEHOLDER)
+        && (format == "binary" || (format.is_empty() && path.ends_with(".srs")))
+        && entry.get("mmap").and_then(Value::as_bool) != Some(true)
+}
+
+/// Validate a binary rule set, retaining the validated rules for its matcher.
+pub fn read_checked_srs(data: &[u8], at: &str) -> Result<Vec<crate::srs::DecodedRule>, String> {
+    let rules = crate::srs::read_for_matching(data).map_err(|error| format!("{at}: {error}"))?;
+    check_decoded_rules_regex(&rules, at)?;
+    Ok(rules)
+}
+
 /// The payload of a local rule set: source JSON or the binary SRS container.
 fn check_rule_set_payload(data: &[u8], entry: &Map<String, Value>, at: &str) -> Result<(), String> {
     let format = rule_set_payload_format(entry);
@@ -3232,10 +3276,7 @@ fn check_rule_set_payload(data: &[u8], entry: &Map<String, Value>, at: &str) -> 
         return Ok(());
     }
     if format == "binary" {
-        return match crate::srs::read(data) {
-            Ok(rules) => check_headless_rules_regex(&rules, at),
-            Err(message) => Err(format!("{at}: {message}")),
-        };
+        return read_checked_srs(data, at).map(|_| ());
     }
     let text = match std::str::from_utf8(data) {
         Ok(text) => text,
@@ -12567,25 +12608,30 @@ fn loaded_rule_set_file(path: &str) -> bool {
     LOADED_RULE_SET_FILES.with(|slot| slot.borrow().contains(path))
 }
 
-thread_local! {
-    static SKIP_RULE_SET_PAYLOADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleSetPayloadCheck {
+    Full,
+    OpenOnly,
+    DeferCompactSrs,
 }
 
-/// Run `check` without decoding the payload of any local rule-set file.
-pub(crate) fn without_rule_set_payloads<T>(check: impl FnOnce() -> T) -> T {
-    struct Reset;
+thread_local! {
+    static RULE_SET_PAYLOAD_CHECK: std::cell::Cell<RuleSetPayloadCheck> =
+        const { std::cell::Cell::new(RuleSetPayloadCheck::Full) };
+}
+
+pub(crate) fn with_rule_set_payload_check<T>(
+    payloads: RuleSetPayloadCheck,
+    check: impl FnOnce() -> T,
+) -> T {
+    struct Reset(RuleSetPayloadCheck);
     impl Drop for Reset {
         fn drop(&mut self) {
-            SKIP_RULE_SET_PAYLOADS.with(|slot| slot.set(false));
+            RULE_SET_PAYLOAD_CHECK.set(self.0);
         }
     }
-    SKIP_RULE_SET_PAYLOADS.with(|slot| slot.set(true));
-    let _reset = Reset;
+    let _reset = Reset(RULE_SET_PAYLOAD_CHECK.replace(payloads));
     check()
-}
-
-fn skipping_rule_set_payloads() -> bool {
-    SKIP_RULE_SET_PAYLOADS.with(std::cell::Cell::get)
 }
 
 /// Drain the warnings collected by the last `validate()` call.

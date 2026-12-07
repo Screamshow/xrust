@@ -472,7 +472,7 @@ pub(crate) fn build_rule_sets(
     route: &serde_json::Map<String, Value>,
     clients: &crate::http_client::Registry,
 ) -> anyhow::Result<rule_set::RuleSetRegistry> {
-    build_rule_sets_reusing(route, clients, None)
+    build_rule_sets_reusing(route, clients, None, false)
 }
 
 /// Build `route.rule_set`, sharing inline and local sets that `previous`
@@ -481,6 +481,7 @@ pub(crate) fn build_rule_sets_reusing(
     route: &serde_json::Map<String, Value>,
     clients: &crate::http_client::Registry,
     previous: Option<&rule_set::RuleSetRegistry>,
+    check_deferred_srs: bool,
 ) -> anyhow::Result<rule_set::RuleSetRegistry> {
     let mut registry = rule_set::RuleSetRegistry::new();
     let mut remotes = rule_set_remote::RemoteRegistry::new();
@@ -568,6 +569,15 @@ pub(crate) fn build_rule_sets_reusing(
                 use std::io::{Read, Seek};
                 let read_error = |err| anyhow::anyhow!("{at}: read {path}: {err}");
                 let mut file = std::fs::File::open(&resolved_path).map_err(read_error)?;
+                let deferred =
+                    check_deferred_srs && core_config::validate::can_defer_local_srs_payload(entry);
+                let origin = if deferred {
+                    // Attribute this candidate to the file descriptor we read,
+                    // even if a writer has replaced the path since the first stat.
+                    rule_set::RuleSetOrigin::from_open_file(entry, &file)
+                } else {
+                    origin
+                };
                 let mut data = Vec::with_capacity(4);
                 (&mut file)
                     .take(4)
@@ -591,13 +601,29 @@ pub(crate) fn build_rule_sets_reusing(
                     );
                 } else {
                     file.read_to_end(&mut data).map_err(read_error)?;
+                    if deferred
+                        && let Some(origin) = &origin
+                        && !origin.matches_open_file(&file)
+                    {
+                        anyhow::bail!("{at}: rule-set file changed while reading");
+                    }
                     drop(file);
-                    let rules = parse_rule_set_payload(&data, entry, &at)?;
+                    let rules = if deferred {
+                        rule_set::RuleSetSource::Srs(
+                            core_config::validate::read_checked_srs(&data, &at)
+                                .map_err(anyhow::Error::msg)?,
+                        )
+                    } else {
+                        parse_rule_set_payload(&data, entry, &at, use_mmap)?
+                    };
                     // the file is not needed once decoded
                     drop(data);
-                    if use_mmap && mmap_keeps(&rules, &tags) {
+                    if use_mmap
+                        && let rule_set::RuleSetSource::Json(rules) = &rules
+                        && mmap_keeps(rules, &tags)
+                    {
                         let mut compiler = mmap_set::RuleSetCompiler::new();
-                        let tsrs_bytes = compiler.compile(&rules)?;
+                        let tsrs_bytes = compiler.compile(rules)?;
                         let cache_file = entry.get("cache_file").and_then(Value::as_str);
                         let target_path = if let Some(cf) = cache_file {
                             std::path::PathBuf::from(cf)
@@ -622,7 +648,7 @@ pub(crate) fn build_rule_sets_reusing(
                             origin.clone(),
                         );
                     } else {
-                        let set = rule_set::RuleSet::new(tags, rules)
+                        let set = rule_set::RuleSet::from_source(tags, rules)
                             .map_err(|err| anyhow::anyhow!("{at}: {err}"))?;
                         logging::info(format_args!("loaded rule-set {}", set.tags().join(",")));
                         registry.insert_built(std::sync::Arc::new(set), origin.clone());
@@ -746,30 +772,35 @@ fn resolve_rule_set_path(path: &str, tags: &[String]) -> String {
     path.replace("{tag}", &tags[0])
 }
 
-/// The payload of a local rule set: the binary container or the source JSON.
-fn parse_rule_set_payload(
-    data: &[u8],
-    entry: &serde_json::Map<String, Value>,
-    at: &str,
-) -> anyhow::Result<Vec<Value>> {
+fn is_srs_payload(data: &[u8], entry: &serde_json::Map<String, Value>) -> bool {
     let format = entry.get("format").and_then(Value::as_str).unwrap_or("");
-    if format == "tsrs" || data.starts_with(b"TSRS") {
-        return Ok(Vec::new());
-    }
-    let binary = format == "binary"
+    format == "binary"
         || (format.is_empty() && data.starts_with(b"SRS"))
         || (format.is_empty()
             && entry
                 .get("path")
                 .and_then(Value::as_str)
-                .is_some_and(|path| path.ends_with(".srs")));
-    if binary {
-        return core_config::srs::read(data).map_err(|err| anyhow::anyhow!("{at}: {err}"));
+                .is_some_and(|path| path.ends_with(".srs")))
+}
+
+/// The payload of a local rule set: the binary container or the source JSON.
+fn parse_rule_set_payload(
+    data: &[u8],
+    entry: &serde_json::Map<String, Value>,
+    at: &str,
+    use_mmap: bool,
+) -> anyhow::Result<rule_set::RuleSetSource> {
+    use rule_set::RuleSetSource;
+    if entry.get("format").and_then(Value::as_str) == Some("tsrs") || data.starts_with(b"TSRS") {
+        return Ok(RuleSetSource::Json(Vec::new()));
+    }
+    if is_srs_payload(data, entry) {
+        return RuleSetSource::binary(data, use_mmap).map_err(|err| anyhow::anyhow!("{at}: {err}"));
     }
     let text = std::str::from_utf8(data).map_err(|_| anyhow::anyhow!("{at}: not utf-8"))?;
     let value: Value =
         serde_json::from_str(text).map_err(|err| anyhow::anyhow!("{at}: parse source: {err}"))?;
-    Ok(rule_set::source_rules(value))
+    Ok(RuleSetSource::Json(rule_set::source_rules(value)))
 }
 
 const ROUTE_UNIMPL_FIELDS: &[&str] = &[
@@ -1080,7 +1111,7 @@ impl RouterInner {
     }
 
     pub(crate) fn build(root: &Value) -> anyhow::Result<Self> {
-        Self::build_reusing(root, None)
+        Self::build_reusing(root, None, false)
     }
 
     /// Build without touching process-wide state; `publish` installs that
@@ -1088,6 +1119,7 @@ impl RouterInner {
     pub(crate) fn build_reusing(
         root: &Value,
         previous: Option<&RouterInner>,
+        check_deferred_srs: bool,
     ) -> anyhow::Result<Self> {
         if let Some(root) = root.as_object() {
             core_config::xray_balancer::validate_references(root).map_err(anyhow::Error::msg)?;
@@ -1203,6 +1235,7 @@ impl RouterInner {
                 map,
                 &crate::http_client::Registry::from_config(root)?,
                 previous.and_then(|old| old.rule_sets.as_deref()),
+                check_deferred_srs,
             )?;
             if let Some(list) = map.get("rules").and_then(Value::as_array) {
                 for (i, obj) in list.iter().enumerate() {
@@ -1512,9 +1545,13 @@ impl RouterInner {
 impl Router {
     /// A router for a hot reload: built beside the running `previous` and
     /// sharing its unchanged inline and local rule sets.
-    pub(crate) fn prepare(root: &Value, previous: &Router) -> anyhow::Result<Arc<Self>> {
+    pub(crate) fn prepare(
+        root: &Value,
+        previous: &Router,
+        check_deferred_srs: bool,
+    ) -> anyhow::Result<Arc<Self>> {
         let previous = previous.inner();
-        let inner = RouterInner::build_reusing(root, Some(&previous))?;
+        let inner = RouterInner::build_reusing(root, Some(&previous), check_deferred_srs)?;
         Ok(Arc::new(Self {
             inner: std::sync::RwLock::new(Arc::new(inner)),
             bittorrent_peers: Default::default(),
@@ -1916,7 +1953,7 @@ impl Router {
     }
 
     pub async fn reload(self: &Arc<Self>, root: &Value) -> anyhow::Result<()> {
-        let new_inner = RouterInner::build_reusing(root, Some(&self.inner()))?;
+        let new_inner = RouterInner::build_reusing(root, Some(&self.inner()), false)?;
         self.apply_inner(new_inner).await
     }
 }

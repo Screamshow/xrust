@@ -75,6 +75,9 @@
 //! prefix of length zero now masks to zero, which is what it means.
 
 use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
+
+use core_config::srs::{CompactDomainRules, DecodedRule};
 use std::net::IpAddr;
 
 use aho_corasick::AhoCorasick;
@@ -186,6 +189,8 @@ impl PortRanges {
 /// The compiled form of every simple rule in one set.
 #[derive(Debug, Default, Clone)]
 pub struct RuleSetIndex {
+    compact_domains: Option<Arc<CompactDomainRules>>,
+    compact_domain_counts: OnceLock<(usize, usize)>,
     domains: HashSet<Box<str>>,
     /// Label-boundary suffixes: the host equals the suffix, or ends with `.` plus
     /// it. Reached by walking the host's labels, so no allocation.
@@ -269,18 +274,29 @@ enum FallbackRule {
 }
 
 impl FallbackRule {
-    fn compile(mut object: serde_json::Map<String, Value>) -> anyhow::Result<Self> {
+    fn compile(rule: DecodedRule) -> anyhow::Result<Self> {
+        let DecodedRule {
+            fields: mut object,
+            domains,
+            children,
+        } = rule;
         if object.get("type").and_then(Value::as_str) == Some("logical") {
             let mut subs = Vec::new();
-            if let Some(Value::Array(rules)) = object.remove("rules") {
-                for (at, sub) in rules.into_iter().enumerate() {
-                    subs.push(match sub {
-                        Value::Object(object) => FallbackRule::compile(object)
-                            .map_err(|err| anyhow::anyhow!("sub rule[{at}]: {err}"))?,
-                        // Preserve match_rule's rejection of non-objects.
-                        _ => FallbackRule::Never,
-                    });
-                }
+            let children = match children {
+                Some(rules) => rules.into_iter().map(Some).collect(),
+                None => match object.remove("rules") {
+                    Some(Value::Array(rules)) => rules.into_iter().map(source_rule).collect(),
+                    _ => Vec::new(),
+                },
+            };
+            for (at, sub) in children.into_iter().enumerate() {
+                // Preserve match_rule's rejection of non-objects.
+                let sub = sub
+                    .map(FallbackRule::compile)
+                    .transpose()
+                    .map_err(|err| anyhow::anyhow!("sub rule[{at}]: {err}"))?
+                    .unwrap_or(FallbackRule::Never);
+                subs.push(sub);
             }
             return Ok(FallbackRule::Logical {
                 all: object.get("mode").and_then(Value::as_str) != Some("or"),
@@ -288,7 +304,9 @@ impl FallbackRule {
                 rules: subs,
             });
         }
-        Ok(FallbackRule::Plain(Box::new(PlainRule::compile(object)?)))
+        Ok(FallbackRule::Plain(Box::new(PlainRule::compile(
+            object, domains,
+        )?)))
     }
 
     fn matches(&self, ctx: &ConnContext) -> bool {
@@ -324,6 +342,7 @@ struct PlainRule {
     has_source_ports: bool,
     has_network: bool,
     query_types: Vec<u16>,
+    compact_domains: Option<Arc<CompactDomainRules>>,
     domains: HashSet<Box<str>>,
     /// Kept as a list and tested with the interpreter's own
     /// `domain_suffix_match`: the label boundary, the leading-dot form and
@@ -345,10 +364,14 @@ struct PlainRule {
 
 impl PlainRule {
     /// Takes the rule by value: its strings move into the rule, not copied.
-    fn compile(mut object: serde_json::Map<String, Value>) -> anyhow::Result<Self> {
+    fn compile(
+        mut object: serde_json::Map<String, Value>,
+        compact_domains: Option<Box<CompactDomainRules>>,
+    ) -> anyhow::Result<Self> {
         let mut rule = PlainRule {
             inverted: object.get("invert") == Some(&Value::Bool(true)),
-            has_domains: object.contains_key("domain")
+            has_domains: compact_domains.is_some()
+                || object.contains_key("domain")
                 || object.contains_key("domain_suffix")
                 || object.contains_key("domain_keyword")
                 || object.contains_key("domain_regex"),
@@ -364,6 +387,7 @@ impl PlainRule {
                 .transpose()
                 .map_err(anyhow::Error::msg)?
                 .unwrap_or_default(),
+            compact_domains: compact_domains.map(Arc::from),
             ..PlainRule::default()
         };
         for entry in take_list(object.remove("domain")) {
@@ -420,19 +444,23 @@ impl PlainRule {
             return self.inverted;
         }
         if self.has_domains || self.has_dest_ip {
-            let mut dest_matched = false;
-            for host in domain_hosts(ctx).filter(|_| self.has_domains) {
-                dest_matched |= self.domains.contains(host.as_ref())
-                    || self
-                        .suffixes
-                        .iter()
-                        .any(|entry| domain_suffix_match(&host, entry))
-                    || self
-                        .keywords
-                        .iter()
-                        .any(|entry| host.contains(entry.as_ref()))
-                    || self.regexes.iter().any(|re| re.is_match(&host));
-            }
+            let mut dest_matched = self.has_domains
+                && domain_hosts(ctx).any(|host| {
+                    self.domains.contains(host.as_ref())
+                        || self
+                            .compact_domains
+                            .as_ref()
+                            .is_some_and(|domains| domains.matches(&host))
+                        || self
+                            .suffixes
+                            .iter()
+                            .any(|entry| domain_suffix_match(&host, entry))
+                        || self
+                            .keywords
+                            .iter()
+                            .any(|entry| host.contains(entry.as_ref()))
+                        || self.regexes.iter().any(|re| re.is_match(&host))
+                });
             if !dest_matched
                 && self.has_dest_ip
                 && let Target::Ip(addr) = &ctx.destination
@@ -493,8 +521,8 @@ impl PlainRule {
 /// and only both, and that conjunction survives nowhere but the fallback
 /// tree. A rule with no constraint at all is not a rule the pools can
 /// express -- it matches everything, and only the plain fallback says so.
-fn poolable(object: &serde_json::Map<String, Value>) -> bool {
-    if object.contains_key("query_type") {
+fn poolable(rule: &DecodedRule) -> bool {
+    if rule.fields.contains_key("query_type") {
         return false;
     }
     const GROUPS: [&[&str]; 5] = [
@@ -512,9 +540,24 @@ fn poolable(object: &serde_json::Map<String, Value>) -> bool {
     ];
     GROUPS
         .iter()
-        .filter(|group| group.iter().any(|key| object.contains_key(*key)))
+        .enumerate()
+        .filter(|(index, group)| {
+            (*index == 0 && rule.domains.is_some())
+                || group.iter().any(|key| rule.fields.contains_key(*key))
+        })
         .count()
         == 1
+}
+
+fn source_rule(rule: Value) -> Option<DecodedRule> {
+    let Value::Object(fields) = rule else {
+        return None;
+    };
+    Some(DecodedRule {
+        fields,
+        domains: None,
+        children: None,
+    })
 }
 
 impl RuleSetIndex {
@@ -532,28 +575,64 @@ impl RuleSetIndex {
     /// Fails on a `domain_regex` that does not compile, like the reference's
     /// `NewHeadlessRule`.
     pub fn compile(rules: Vec<Value>) -> anyhow::Result<(Self, Fallbacks)> {
+        Self::compile_rules(rules.into_iter().map(source_rule))
+    }
+
+    pub(crate) fn compile_decoded(rules: Vec<DecodedRule>) -> anyhow::Result<(Self, Fallbacks)> {
+        Self::compile_rules(rules.into_iter().map(Some))
+    }
+
+    fn compile_rules(
+        rules: impl Iterator<Item = Option<DecodedRule>>,
+    ) -> anyhow::Result<(Self, Fallbacks)> {
         let mut index = RuleSetIndex::default();
         let mut fallbacks = Fallbacks::default();
+        let mut compact_pool = None;
 
-        for (at, rule) in rules.into_iter().enumerate() {
-            let Value::Object(object) = rule else {
+        for (at, rule) in rules.enumerate() {
+            let Some(rule) = rule else {
                 // `match_rule` returned false for a non-object; dropping it is
                 // the same answer without evaluating it again.
                 continue;
             };
-            let inverted = object.get("invert") == Some(&Value::Bool(true));
-            let logical = object.get("type").and_then(Value::as_str) == Some("logical");
-            let compiled = if inverted || logical || !poolable(&object) {
-                FallbackRule::compile(object).map(|rule| fallbacks.rules.push(rule))
+            let inverted = rule.fields.get("invert") == Some(&Value::Bool(true));
+            let logical = rule.fields.get("type").and_then(Value::as_str) == Some("logical");
+            let compiled = if inverted || logical || !poolable(&rule) {
+                FallbackRule::compile(rule).map(|rule| fallbacks.rules.push(rule))
             } else {
-                index.add_rule(object)
+                index.add_pooled(rule, &mut compact_pool)
             };
             compiled.map_err(|err| anyhow::anyhow!("parse rule_set.rules.[{at}]: {err}"))?;
         }
 
+        index.compact_domains = compact_pool.map(Arc::from);
         index.build();
-        index.empty = index.is_void();
+        index.empty = index.is_empty();
         Ok((index, fallbacks))
+    }
+
+    fn add_pooled(
+        &mut self,
+        rule: DecodedRule,
+        compact_pool: &mut Option<Box<CompactDomainRules>>,
+    ) -> anyhow::Result<()> {
+        if let Some(domains) = rule.domains {
+            // Bound per-host work when a binary file contains many separate
+            // domain rules. Keep the largest trie packed and merge the rest
+            // into the same shared index used for source rules.
+            let unpack = if compact_pool
+                .as_ref()
+                .is_none_or(|kept| kept.entry_count() < domains.entry_count())
+            {
+                compact_pool.replace(domains)
+            } else {
+                Some(domains)
+            };
+            if let Some(unpack) = unpack {
+                self.add_rule(unpack.into_fields().map_err(anyhow::Error::msg)?)?;
+            }
+        }
+        self.add_rule(rule.fields)
     }
 
     /// `match_default`, with every list folded into a shared pool.
@@ -615,19 +694,18 @@ impl RuleSetIndex {
         }
     }
 
-    /// True when no pool can ever match: an empty set, or one whose every entry
-    /// was unparsable.
-    fn is_void(&self) -> bool {
-        self.is_empty()
-    }
-
     /// The pooled part of the set.
     pub fn matches(&self, ctx: &ConnContext) -> bool {
         if self.empty {
             return false;
         }
         for host in domain_hosts(ctx) {
-            if self.domains.contains(host.as_ref()) {
+            if self.domains.contains(host.as_ref())
+                || self
+                    .compact_domains
+                    .as_ref()
+                    .is_some_and(|domains| domains.matches(&host))
+            {
                 return true;
             }
             if self.suffix_hit(&host) {
@@ -699,10 +777,17 @@ impl RuleSetIndex {
 
     /// How many entries the index holds.
     pub fn len(&self) -> usize {
-        self.domains.len()
+        let (compact_exact, compact_suffixes) = self.compact_domain_counts();
+        compact_exact
+            + compact_suffixes
+            + self.domains.len()
             + self.suffixes.len()
             + self.dot_suffixes.len()
-            + self.keyword_count()
+            + self.other_entry_count()
+    }
+
+    fn other_entry_count(&self) -> usize {
+        self.keyword_count()
             + self.regexes.len()
             + self.dest_v4.len()
             + self.dest_v6.len()
@@ -716,19 +801,55 @@ impl RuleSetIndex {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.compact_domains.is_none()
+            && self.domains.is_empty()
+            && self.suffixes.is_empty()
+            && self.dot_suffixes.is_empty()
+            && self.other_entry_count() == 0
     }
 
+    /// How many distinct exact domains the index holds.
     pub fn domain_count(&self) -> usize {
-        self.domains.len()
+        self.domains.len() + self.compact_domain_counts().0
+    }
+
+    fn compact_domain_counts(&self) -> (usize, usize) {
+        let Some(compact) = &self.compact_domains else {
+            return (0, 0);
+        };
+        // Only the statistics accessors need to walk the packed trie.
+        *self.compact_domain_counts.get_or_init(|| {
+            let (exact, suffixes) = compact.domain_counts();
+            let matching_exact = self
+                .domains
+                .iter()
+                .filter(|domain| compact.has_domain(domain))
+                .count();
+            let matching_suffixes = self
+                .suffixes
+                .iter()
+                .filter(|suffix| compact.has_suffix(suffix))
+                .count();
+            // Exact and regular suffix pools remember unique entries. Leading-dot
+            // suffixes live in a list and still count once per decoded occurrence.
+            (exact - matching_exact, suffixes - matching_suffixes)
+        })
     }
 
     pub fn has_domain(&self, domain: &str) -> bool {
         self.domains.contains(domain)
+            || self
+                .compact_domains
+                .as_ref()
+                .is_some_and(|domains| domains.has_domain(domain))
     }
 
     pub fn has_suffix(&self, suffix: &str) -> bool {
         self.suffixes.contains(suffix)
+            || self
+                .compact_domains
+                .as_ref()
+                .is_some_and(|domains| domains.has_suffix(suffix))
             || self
                 .dot_suffixes
                 .iter()

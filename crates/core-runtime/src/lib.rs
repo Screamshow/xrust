@@ -131,6 +131,15 @@ impl BoxInstance {
 
     /// Perform in-place hot reload without stopping inbounds or dropping connections.
     pub async fn reload_in_place(&mut self, new_root: &Value) -> anyhow::Result<()> {
+        self.reload_in_place_with_payload_check(new_root, false)
+            .await
+    }
+
+    async fn reload_in_place_with_payload_check(
+        &mut self,
+        new_root: &Value,
+        check_deferred_srs: bool,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             can_reload_in_place(&self.reload_boundary, new_root),
             "configuration changes listeners or other restart-only settings"
@@ -149,7 +158,7 @@ impl BoxInstance {
         let log = LogSettings::read(new_root)?;
 
         // 1. Build and validate new router inner BEFORE mutating anything running
-        let prepared = Router::prepare(new_root, &self.router)?;
+        let prepared = Router::prepare(new_root, &self.router, check_deferred_srs)?;
         let new_inner = prepared.inner();
 
         // 2. Build and validate new DNS service BEFORE mutating anything running
@@ -502,20 +511,51 @@ fn checked_config(input: ConfigInput) -> anyhow::Result<Value> {
     Ok(value)
 }
 
-/// The full check of a reloaded file, except that local rule-set files the
-/// running router loaded from the same entry and the same file are not
-/// decoded a second time. A rejection keeps the parsed value, when there is
-/// one, so the status can name the configuration it rejected.
+#[derive(Debug, PartialEq, Eq)]
+enum ReloadMode {
+    Cold,
+    InPlace,
+    InPlaceDeferredSrs,
+}
+
+fn may_write_local_mmap_cache(root: &Value) -> bool {
+    root["route"]["rule_set"].as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry["mmap"].as_bool() == Some(true)
+                && matches!(
+                    entry["type"].as_str().unwrap_or("inline"),
+                    "inline" | "local"
+                )
+        })
+    })
+}
+
+/// Check a reloaded file, sharing unchanged rule sets with the running core.
+/// A cold reload or a candidate that can write a TSRS cache checks all changed
+/// payloads here. A cache write during router construction must not replace a
+/// later input or survive a rejection due to that input.
 fn checked_reload_config(
     input: ConfigInput,
-    running: &Router,
-) -> Result<Value, (Option<Value>, anyhow::Error)> {
+    running: &BoxInstance,
+) -> Result<(Value, ReloadMode), (Option<Value>, anyhow::Error)> {
     let value = input
         .into_value()
         .map_err(|error| (None, anyhow::Error::new(error).context("decode config")))?;
-    let unchanged = running.rule_sets().unchanged_local_paths(&value);
-    match core_config::check_value_with_loaded_rule_sets(&value, &unchanged) {
-        Ok(()) => Ok(value),
+    let unchanged = running.router.rule_sets().unchanged_local_paths(&value);
+    let mode = if !can_reload_in_place(&running.reload_boundary, &value) {
+        ReloadMode::Cold
+    } else if may_write_local_mmap_cache(&value) {
+        ReloadMode::InPlace
+    } else {
+        ReloadMode::InPlaceDeferredSrs
+    };
+    let check = if mode == ReloadMode::InPlaceDeferredSrs {
+        core_config::check_value_for_hot_reload
+    } else {
+        core_config::check_value_with_loaded_rule_sets
+    };
+    match check(&value, &unchanged) {
+        Ok(()) => Ok((value, mode)),
         Err(error) => Err((Some(value), anyhow::Error::msg(error))),
     }
 }
@@ -674,8 +714,8 @@ pub async fn run_with_config_loader(
         }
         let checked = load()
             .map_err(|error| (None, error))
-            .and_then(|input| checked_reload_config(input, &instance.router()));
-        let next = match checked {
+            .and_then(|input| checked_reload_config(input, &instance));
+        let (next, mode) = match checked {
             Ok(next) => next,
             Err((parsed, error)) => {
                 logging::warn(format_args!(
@@ -685,8 +725,11 @@ pub async fn run_with_config_loader(
                 continue;
             }
         };
-        if can_reload_in_place(&instance.reload_boundary, &next) {
-            match instance.reload_in_place(&next).await {
+        if mode != ReloadMode::Cold {
+            match instance
+                .reload_in_place_with_payload_check(&next, mode == ReloadMode::InPlaceDeferredSrs)
+                .await
+            {
                 Ok(()) => applied_json = next.to_string().into_boxed_str(),
                 Err(error) => {
                     logging::warn(format_args!("hot reload failed: {error:#}"));
@@ -841,6 +884,181 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn hot_reload_validates_the_new_srs_before_publishing_it() {
+        let dir = std::env::temp_dir().join(format!("xrust-reload-srs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("domains.srs");
+        let mut next = json!({
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": "direct", "rule_set": [
+                {"type": "local", "tag": "domains", "path": path}
+            ]}
+        });
+        let mut original = next.clone();
+        original["route"]
+            .as_object_mut()
+            .unwrap()
+            .remove("rule_set");
+        let mut instance = start(&original).await.unwrap();
+        let router = instance.router();
+        let before = router.applied_config();
+
+        let invalid = core_config::srs::compile(
+            &json!({"rules": [{"type": "logical", "mode": "and", "rules": [
+                {"domain_suffix": ["new.example"]},
+                {"domain_regex": ["["]}
+            ]}]}),
+            3,
+        )
+        .unwrap();
+        std::fs::write(&path, invalid).unwrap();
+
+        // Full validation and a SIGHUP that needs new listeners still reject
+        // the invalid payload before a new router is built.
+        assert!(checked_config(ConfigInput::Parsed(next.clone())).is_err());
+        let mut cold = next.clone();
+        cold["inbounds"] = json!([{"type": "mixed", "listen": "127.0.0.1", "listen_port": 0}]);
+        let (_, error) = checked_reload_config(ConfigInput::Parsed(cold), &instance).unwrap_err();
+        assert!(error.to_string().contains("domain_regex"));
+        let mut mmap = next.clone();
+        mmap["route"]["rule_set"][0]["mmap"] = json!(true);
+        assert!(checked_reload_config(ConfigInput::Parsed(mmap), &instance).is_err());
+        let mut bad_format = next.clone();
+        bad_format["route"]["rule_set"][0]["format"] = json!("BINARY");
+        let (_, error) =
+            checked_reload_config(ConfigInput::Parsed(bad_format), &instance).unwrap_err();
+        assert!(error.to_string().contains("unknown rule-set format"));
+
+        let (candidate, mode) =
+            checked_reload_config(ConfigInput::Parsed(next.clone()), &instance).unwrap();
+        assert_eq!(mode, ReloadMode::InPlaceDeferredSrs);
+        let error = instance
+            .reload_in_place_with_payload_check(&candidate, true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("domain_regex"));
+        assert_eq!(router.applied_config(), before);
+        assert!(router.rule_sets().get("domains").is_none());
+
+        let valid =
+            core_config::srs::compile(&json!({"rules": [{"domain_suffix": ["new.example"]}]}), 3)
+                .unwrap();
+        std::fs::write(&path, valid).unwrap();
+        next["route"]["rule_set"][0]["format"] = json!("binary");
+        let (candidate, mode) =
+            checked_reload_config(ConfigInput::Parsed(next.clone()), &instance).unwrap();
+        assert_eq!(mode, ReloadMode::InPlaceDeferredSrs);
+        instance
+            .reload_in_place_with_payload_check(&candidate, true)
+            .await
+            .unwrap();
+        let after = router.applied_config();
+        assert_eq!(after["generation"], 2);
+        let context = route::ConnContext::new(
+            "in",
+            "127.0.0.1:1".parse().unwrap(),
+            inbound::Target::Domain("sub.new.example".into(), 443),
+            "tcp",
+        );
+        assert!(router.rule_sets().get("domains").unwrap().matches(&context));
+
+        std::fs::write(&path, b"SRS\x03invalid").unwrap();
+        let (candidate, mode) =
+            checked_reload_config(ConfigInput::Parsed(next), &instance).unwrap();
+        assert_eq!(mode, ReloadMode::InPlaceDeferredSrs);
+        assert!(
+            instance
+                .reload_in_place_with_payload_check(&candidate, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(router.applied_config(), after);
+        assert!(router.rule_sets().get("domains").unwrap().matches(&context));
+        instance.shutdown_wait().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hot_reload_checks_srs_before_writing_mmap_caches() {
+        let tag = format!("xrust-reload-mmap-{}", std::process::id());
+        let dir = std::env::temp_dir().join(&tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = route::rule_set_remote::default_tsrs_cache_path(&tag);
+        let old_source = dir.join("old.json");
+        let new_source = dir.join("new.json");
+        let input = dir.join("input.srs");
+        std::fs::write(
+            &old_source,
+            br#"{"version":3,"rules":[{"domain_suffix":["old.example"]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &new_source,
+            br#"{"version":3,"rules":[{"domain_suffix":["new.example"]}]}"#,
+        )
+        .unwrap();
+        let original = json!({
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": "direct", "rule_set": [{
+                "type": "local", "tag": tag, "mmap": true, "path": old_source
+            }]}
+        });
+        checked_config(ConfigInput::Parsed(original.clone())).unwrap();
+        let mut instance = start(&original).await.unwrap();
+        let router = instance.router();
+        let before = router.applied_config();
+        let cached_bytes = std::fs::read(&cache).unwrap();
+        assert!(cached_bytes.starts_with(b"TSRS"));
+        let invalid = b"SRS\x03invalid";
+        std::fs::write(&input, invalid).unwrap();
+
+        let mut next = original;
+        next["route"]["rule_set"][0]["path"] = json!(new_source);
+        next["route"]["rule_set"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "type": "local", "tag": "later", "format": "binary", "path": input
+            }));
+        let (_, error) =
+            checked_reload_config(ConfigInput::Parsed(next.clone()), &instance).unwrap_err();
+        assert!(error.to_string().contains("parse rule-set[1]"), "{error:#}");
+        assert_eq!(router.applied_config(), before);
+        assert_eq!(std::fs::read(&cache).unwrap(), cached_bytes);
+
+        // Make the later SRS path alias the earlier entry's implicit TSRS
+        // cache, leaving the old mapped inode intact.
+        let replacement = cache.with_extension("tmp");
+        std::fs::write(&replacement, invalid).unwrap();
+        std::fs::rename(&replacement, &cache).unwrap();
+        next["route"]["rule_set"][1]["path"] = json!(cache);
+        let (_, error) =
+            checked_reload_config(ConfigInput::Parsed(next.clone()), &instance).unwrap_err();
+        assert!(error.to_string().contains("parse rule-set[1]"), "{error:#}");
+        assert_eq!(router.applied_config(), before);
+        assert_eq!(std::fs::read(&cache).unwrap().as_slice(), invalid);
+
+        // A valid candidate may still use mmap and reload without a restart.
+        let valid =
+            core_config::srs::compile(&json!({"rules": [{"domain_suffix": ["later.example"]}]}), 3)
+                .unwrap();
+        std::fs::write(&input, valid).unwrap();
+        next["route"]["rule_set"][1]["path"] = json!(input);
+        let (candidate, mode) =
+            checked_reload_config(ConfigInput::Parsed(next), &instance).unwrap();
+        assert_eq!(mode, ReloadMode::InPlace);
+        instance.reload_in_place(&candidate).await.unwrap();
+        assert_eq!(router.applied_config()["generation"], 2);
+        let new_cache = std::fs::read(&cache).unwrap();
+        assert!(new_cache.starts_with(b"TSRS"));
+        assert_ne!(new_cache, cached_bytes);
+
+        instance.shutdown_wait().await;
+        std::fs::remove_file(cache).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
