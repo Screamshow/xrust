@@ -1,6 +1,22 @@
 use crate::codec::UserError;
 use crate::codec::UserError::*;
 use crate::codec::INITIAL_BUFFER_CAPACITY;
+#[cfg(feature = "xrust-test-util")]
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+#[cfg(feature = "xrust-test-util")]
+static RELEASED_WRITE_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "xrust-test-util")]
+static RESTORED_WRITE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns released and restored writer bytes for an isolated test process.
+#[cfg(feature = "xrust-test-util")]
+pub fn idle_write_buffer_activity() -> (usize, usize) {
+    (
+        RELEASED_WRITE_BYTES.load(Relaxed),
+        RESTORED_WRITE_BYTES.load(Relaxed),
+    )
+}
 use crate::frame::{self, Frame, FrameSize};
 use crate::hpack;
 
@@ -38,6 +54,9 @@ struct Encoder<B> {
     ///
     /// TODO: Should this be a ring buffer?
     buf: Cursor<BytesMut>,
+
+    /// Capacity to restore on the next encode after releasing the dormant buffer.
+    dormant_capacity: usize,
 
     /// Next frame to encode
     next: Option<Next<B>>,
@@ -106,6 +125,7 @@ where
             encoder: Encoder {
                 hpack: hpack::Encoder::default(),
                 buf: Cursor::new(BytesMut::with_capacity(INITIAL_BUFFER_CAPACITY)),
+                dormant_capacity: 0,
                 next: None,
                 last_data_frame: None,
                 max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
@@ -122,6 +142,25 @@ where
         self.encoder.next.is_none()
             && self.encoder.buf.get_ref().is_empty()
             && self.encoder.buf.get_ref().capacity() > INITIAL_BUFFER_CAPACITY
+    }
+
+    pub(crate) fn can_release_buffer(&self) -> bool {
+        self.encoder.next.is_none()
+            && self.encoder.buf.get_ref().is_empty()
+            && self.encoder.buf.get_ref().capacity() != 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_write_capacity(&self) -> usize {
+        self.encoder.buf.get_ref().capacity()
+    }
+
+    pub(crate) fn release_buffer(&mut self) {
+        debug_assert!(self.can_release_buffer());
+        self.encoder.dormant_capacity = self.encoder.buf.get_ref().capacity();
+        #[cfg(feature = "xrust-test-util")]
+        RELEASED_WRITE_BYTES.fetch_add(self.encoder.dormant_capacity, Relaxed);
+        self.encoder.buf = Cursor::new(BytesMut::new());
     }
 
     pub(crate) fn trim_buffer(&mut self) {
@@ -178,7 +217,10 @@ where
     /// xrust: buffer bytes that are not a frame -- the client connection
     /// preface -- ahead of the frames that follow, so they share a write.
     pub(crate) fn buffer_raw(&mut self, data: &[u8]) {
-        self.encoder.buf.get_mut().extend_from_slice(data);
+        if !data.is_empty() {
+            self.encoder.restore_write_buffer();
+            self.encoder.buf.get_mut().extend_from_slice(data);
+        }
     }
 
     /// Buffer a frame.
@@ -279,6 +321,7 @@ where
     fn buffer(&mut self, item: Frame<B>) -> Result<(), UserError> {
         // Ensure that we have enough capacity to accept the write.
         assert!(self.has_capacity());
+        self.restore_write_buffer();
         let span = tracing::trace_span!("FramedWrite::buffer", frame = ?item);
         let _e = span.enter();
 
@@ -366,6 +409,16 @@ where
         Ok(())
     }
 
+    fn restore_write_buffer(&mut self) {
+        let capacity = std::mem::take(&mut self.dormant_capacity);
+        if capacity != 0 {
+            debug_assert!(self.buf.get_ref().is_empty());
+            self.buf = Cursor::new(BytesMut::with_capacity(capacity));
+            #[cfg(feature = "xrust-test-util")]
+            RESTORED_WRITE_BYTES.fetch_add(capacity, Relaxed);
+        }
+    }
+
     fn has_capacity(&self) -> bool {
         if self.exact_credit_boundary {
             return false;
@@ -375,7 +428,12 @@ where
         }
         let buf = self.buf.get_ref();
         self.next.is_none()
-            && buf.capacity().max(BULK_WRITE_CAPACITY) - buf.len() >= self.min_buffer_capacity
+            && buf
+                .capacity()
+                .max(self.dormant_capacity)
+                .max(BULK_WRITE_CAPACITY)
+                - buf.len()
+                >= self.min_buffer_capacity
     }
 
     fn is_empty(&self) -> bool {
