@@ -93,7 +93,51 @@ pub fn read(data: &[u8]) -> Result<Vec<Value>, String> {
     read_limited(data, DEFAULT_LIMITS)
 }
 
+/// One headless rule with its individual domain index and logical children.
+/// The remaining fields keep their decoded SRS names and types.
+#[derive(Debug)]
+pub struct DecodedRule {
+    pub fields: Map<String, Value>,
+    pub domains: Option<Box<CompactDomainRules>>,
+    pub children: Option<Vec<DecodedRule>>,
+}
+
+impl DecodedRule {
+    /// Expand the indexes for consumers that need the rule's source shape.
+    pub fn into_value(self) -> Result<Value, String> {
+        let Self {
+            mut fields,
+            domains,
+            children,
+        } = self;
+        if let Some(domains) = domains {
+            fields.extend(domains.into_fields()?);
+        }
+        if let Some(children) = children {
+            let rules = children
+                .into_iter()
+                .map(Self::into_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            fields.insert("rules".into(), Value::Array(rules));
+        }
+        Ok(Value::Object(fields))
+    }
+}
+
+/// Keep each supported domain predicate packed, including in logical rules.
+pub fn read_for_matching(data: &[u8]) -> Result<Vec<DecodedRule>, String> {
+    let payload = read_payload(data, DEFAULT_LIMITS)?;
+    read_rules(&payload, DEFAULT_LIMITS.decoded, true, |rule| rule)
+}
+
 fn read_limited(data: &[u8], limits: Limits) -> Result<Vec<Value>, String> {
+    let payload = read_payload(data, limits)?;
+    read_rules(&payload, limits.decoded, false, |rule| {
+        Value::Object(rule.fields)
+    })
+}
+
+fn read_payload(data: &[u8], limits: Limits) -> Result<Vec<u8>, String> {
     if data.len() < 4 || data[..3] != MAGIC {
         return Err("invalid sing-box rule-set file".to_string());
     }
@@ -101,16 +145,23 @@ fn read_limited(data: &[u8], limits: Limits) -> Result<Vec<Value>, String> {
     if version > VERSION_CURRENT {
         return Err(format!("unsupported version: {version}"));
     }
-    let payload = inflate(&data[4..], limits.payload)?;
-    let mut reader = Reader::new(&payload, limits.decoded);
+    inflate(&data[4..], limits.payload)
+}
+
+fn read_rules<T>(
+    payload: &[u8],
+    decoded_limit: usize,
+    keep_compact: bool,
+    convert: impl Fn(DecodedRule) -> T,
+) -> Result<Vec<T>, String> {
+    let mut reader = Reader::new(payload, decoded_limit);
     let count = reader.count(MIN_RULE_SIZE)?;
     let mut rules = Vec::with_capacity(count.min(MAX_PREALLOC));
     for index in 0..count {
         reader.budget.charge(0)?;
-        rules.push(
-            read_rule(&mut reader, version, 0)
-                .map_err(|err| format!("read rule[{index}]: {err}"))?,
-        );
+        let rule = read_rule(&mut reader, 0, keep_compact)
+            .map_err(|err| format!("read rule[{index}]: {err}"))?;
+        rules.push(convert(rule));
     }
     Ok(rules)
 }
@@ -151,15 +202,24 @@ pub fn read_with_version(data: &[u8]) -> Result<(u8, Vec<Value>), String> {
     Ok((data[3], read(data)?))
 }
 
-fn read_rule(reader: &mut Reader<'_>, version: u8, depth: usize) -> Result<Value, String> {
+fn read_rule(
+    reader: &mut Reader<'_>,
+    depth: usize,
+    keep_compact: bool,
+) -> Result<DecodedRule, String> {
     if depth > MAX_LOGICAL_DEPTH {
         return Err("logical rule nested too deep".to_string());
     }
     let rule_type = reader.u8()?;
-    let mut rule = Map::new();
+    let mut decoded = DecodedRule {
+        fields: Map::new(),
+        domains: None,
+        children: None,
+    };
+    let rule = &mut decoded.fields;
     match rule_type {
         0 => {
-            read_default_rule(reader, version, &mut rule)?;
+            read_default_rule(reader, rule, &mut decoded.domains, keep_compact)?;
         }
         1 => {
             rule.insert("type".into(), Value::String("logical".into()));
@@ -173,28 +233,39 @@ fn read_rule(reader: &mut Reader<'_>, version: u8, depth: usize) -> Result<Value
                 }),
             );
             let count = reader.count(MIN_RULE_SIZE)?;
-            let mut rules = Vec::with_capacity(count.min(MAX_PREALLOC));
-            for index in 0..count {
-                reader.budget.charge(0)?;
-                rules.push(read_rule(reader, version, depth + 1)?);
-                let _ = index;
+            if keep_compact {
+                let mut rules = Vec::with_capacity(count.min(MAX_PREALLOC));
+                for _ in 0..count {
+                    reader.budget.charge(0)?;
+                    rules.push(read_rule(reader, depth + 1, keep_compact)?);
+                }
+                decoded.children = Some(rules);
+            } else {
+                let mut rules = Vec::with_capacity(count.min(MAX_PREALLOC));
+                for _ in 0..count {
+                    reader.budget.charge(0)?;
+                    let child = read_rule(reader, depth + 1, keep_compact)?;
+                    rules.push(Value::Object(child.fields));
+                }
+                rule.insert("rules".into(), Value::Array(rules));
             }
-            rule.insert("rules".into(), Value::Array(rules));
             if reader.u8()? != 0 {
                 rule.insert("invert".into(), Value::Bool(true));
             }
         }
         other => return Err(format!("unknown rule type: {other}")),
     }
-    Ok(Value::Object(rule))
+    Ok(decoded)
 }
 
 fn read_default_rule(
     reader: &mut Reader<'_>,
-    version: u8,
     rule: &mut Map<String, Value>,
+    compact_domains: &mut Option<Box<CompactDomainRules>>,
+    keep_compact: bool,
 ) -> Result<(), String> {
     let mut last_item = 0u8;
+    let mut saw_domains = false;
     loop {
         let item = reader.u8()?;
         match item {
@@ -213,13 +284,18 @@ fn read_default_rule(
                 rule.insert("network".into(), Value::Array(reader.str_values()?));
             }
             ITEM_DOMAIN => {
-                let (domains, suffixes) = read_domain_matcher(reader, version == 1)?;
-                if !domains.is_empty() {
-                    rule.insert("domain".into(), Value::Array(domains));
+                // Duplicate wire items overwrite the exact and suffix fields independently.
+                // Expand this rule only so that a later empty field keeps the earlier value.
+                if let Some(previous) = compact_domains.take() {
+                    rule.extend(previous.into_fields()?);
                 }
-                if !suffixes.is_empty() {
-                    rule.insert("domain_suffix".into(), Value::Array(suffixes));
+                match read_domain_matcher(reader, keep_compact && !saw_domains)? {
+                    DomainItem::Compact(domains) => *compact_domains = Some(domains),
+                    DomainItem::Lists(exact, suffixes) => {
+                        insert_domain_fields(rule, exact, suffixes);
+                    }
                 }
+                saw_domains = true;
             }
             ITEM_DOMAIN_KEYWORD => {
                 rule.insert("domain_keyword".into(), Value::Array(reader.str_values()?));
@@ -581,6 +657,279 @@ fn write_default_rule(
 
 // ------------------------------------------------------------- domain trie
 
+/// One domain predicate, stored in the packed index provided by the SRS file.
+pub struct CompactDomainRules {
+    leaves: Vec<u64>,
+    label_bitmap: Vec<u64>,
+    labels: Vec<u8>,
+    // Bit position of every 32nd node delimiter in the LOUDS bitmap.
+    select_samples: Vec<u32>,
+    entry_count: usize,
+}
+
+const SELECT_SAMPLE_STRIDE: usize = 32;
+
+impl std::fmt::Debug for CompactDomainRules {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CompactDomainRules")
+            .field("label_count", &self.labels.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompactDomainRules {
+    /// Number of terminal keys, before folding a legacy exact/suffix pair.
+    pub fn entry_count(&self) -> usize {
+        self.entry_count
+    }
+
+    /// Counts unique exact domains and suffixes as exposed by the decoded index.
+    pub fn domain_counts(&self) -> (usize, usize) {
+        let mut exact = 0;
+        let mut suffixes = 0;
+        let mut duplicate_suffixes = 0;
+        let mut cursor = self.select_samples[0] as usize + 1;
+        for (edge, label) in self.labels.iter().copied().enumerate() {
+            let node = edge + 1;
+            if get_bit(&self.leaves, node) != 0 {
+                match label {
+                    ROOT_LABEL | PREFIX_LABEL => suffixes += 1,
+                    _ if !self.dotted_suffix_at(node, cursor) => exact += 1,
+                    _ if self.starts_with_marker(node, cursor, ROOT_LABEL) => {
+                        // The folded exact key plus a prefix marker denotes the same
+                        // suffix as the root marker on this node.
+                        duplicate_suffixes += 1;
+                    }
+                    _ => {}
+                }
+            }
+            while get_bit(&self.label_bitmap, cursor) == 0 {
+                cursor += 1;
+            }
+            cursor += 1;
+        }
+        (exact, suffixes - duplicate_suffixes)
+    }
+
+    pub fn into_fields(self) -> Result<Map<String, Value>, String> {
+        drop(self.select_samples);
+        let (exact, suffixes) = decode_domain_matcher(
+            self.leaves,
+            self.label_bitmap,
+            self.labels,
+            // These keys have already been charged against the file's budget.
+            &mut Budget(usize::MAX),
+        )?;
+        let mut fields = Map::new();
+        insert_domain_fields(&mut fields, exact, suffixes);
+        Ok(fields)
+    }
+
+    /// Membership as returned by the existing SRS decoder.
+    pub fn has_domain(&self, domain: &str) -> bool {
+        self.domain_node(domain).is_some_and(|(node, cursor)| {
+            get_bit(&self.leaves, node) != 0 && !self.dotted_suffix_at(node, cursor)
+        })
+    }
+
+    /// Membership of the suffix itself, without testing subdomains.
+    pub fn has_suffix(&self, suffix: &str) -> bool {
+        let Some((node, cursor)) = self.domain_node(suffix) else {
+            return false;
+        };
+        if let Some(apex) = suffix.strip_prefix('.') {
+            return self.starts_with_marker(node, cursor, PREFIX_LABEL)
+                && !self
+                    .domain_node(apex)
+                    .is_some_and(|(apex_node, _)| get_bit(&self.leaves, apex_node) != 0);
+        }
+        self.starts_with_marker(node, cursor, ROOT_LABEL)
+            || (get_bit(&self.leaves, node) != 0 && self.dotted_suffix_at(node, cursor))
+    }
+
+    fn domain_node(&self, domain: &str) -> Option<(usize, usize)> {
+        domain
+            .bytes()
+            .rev()
+            .try_fold((0, 0), |(node, cursor), label| {
+                if matches!(label, ROOT_LABEL | PREFIX_LABEL) {
+                    return None;
+                }
+                self.child(node, cursor, label)
+            })
+    }
+
+    fn starts_with_marker(&self, node: usize, cursor: usize, marker: u8) -> bool {
+        get_bit(&self.label_bitmap, cursor) == 0 && self.labels[cursor - node] == marker
+    }
+
+    fn dotted_suffix_at(&self, node: usize, cursor: usize) -> bool {
+        self.child(node, cursor, b'.')
+            .is_some_and(|(child, start)| self.starts_with_marker(child, start, PREFIX_LABEL))
+    }
+
+    /// The caller applies its normal host canonicalization before lookup.
+    pub fn matches(&self, host: &str) -> bool {
+        self.matches_inner(host, false)
+    }
+
+    /// The CLI historically includes the apex for an explicit leading-dot suffix.
+    pub fn matches_cli(&self, host: &str) -> bool {
+        self.matches_inner(host, true)
+    }
+
+    fn matches_inner(&self, host: &str, include_dotted_apex: bool) -> bool {
+        let mut node = 0;
+        let mut cursor = 0;
+        let mut remaining = host.bytes().rev();
+        loop {
+            let next = remaining.next();
+            if get_bit(&self.label_bitmap, cursor) == 0 {
+                match self.labels[cursor - node] {
+                    ROOT_LABEL if next.is_none() || next == Some(b'.') => return true,
+                    ROOT_LABEL => cursor += 1,
+                    PREFIX_LABEL => return true,
+                    _ => {}
+                }
+            }
+            let Some(label) = next else {
+                if get_bit(&self.leaves, node) != 0 {
+                    return true;
+                }
+                return include_dotted_apex && self.dotted_suffix_at(node, cursor);
+            };
+            let Some(next_node) = self.child(node, cursor, label) else {
+                return false;
+            };
+            (node, cursor) = next_node;
+        }
+    }
+
+    /// The next node and its bitmap block for a sorted child of this node.
+    fn child(&self, node: usize, mut cursor: usize, label: u8) -> Option<(usize, usize)> {
+        while get_bit(&self.label_bitmap, cursor) == 0 {
+            let edge = cursor - node;
+            let candidate = self.labels[edge];
+            if candidate == label {
+                let start = self.select_ith_one(edge)? + 1;
+                return Some((edge + 1, start));
+            }
+            if candidate > label {
+                break;
+            }
+            cursor += 1;
+        }
+        None
+    }
+
+    fn select_ith_one(&self, index: usize) -> Option<usize> {
+        let sample = *self.select_samples.get(index / SELECT_SAMPLE_STRIDE)? as usize;
+        let mut rest = index % SELECT_SAMPLE_STRIDE;
+        if rest == 0 {
+            return Some(sample);
+        }
+        rest -= 1;
+        let start = sample + 1;
+        let mut word = start >> 6;
+        let mut bits = *self.label_bitmap.get(word)? & (u64::MAX << (start & 63));
+        loop {
+            let count = bits.count_ones() as usize;
+            if count > rest {
+                for _ in 0..rest {
+                    bits &= bits - 1;
+                }
+                return Some((word << 6) + bits.trailing_zeros() as usize);
+            }
+            rest -= count;
+            word += 1;
+            bits = *self.label_bitmap.get(word)?;
+        }
+    }
+}
+
+// Walk the LOUDS nodes in breadth-first order, validating the backing slices
+// without expanding individual keys. Each block contains sorted children
+// (zero bits) followed by a one bit, and every child has its own block.
+fn validate_compact_trie(
+    leaves: &[u64],
+    bitmap: &[u64],
+    labels: &[u8],
+    budget: &mut Budget,
+) -> Result<Option<(Vec<u32>, usize)>, String> {
+    // Each edge contributes a label and a zero bit, and each node has a delimiter.
+    // The historical decoder ignores unused words. Keep them out of the resident index.
+    let node_count = labels.len() + 1;
+    if leaves.len() > node_count.div_ceil(64)
+        || bitmap.len() != (labels.len() + node_count).div_ceil(64)
+    {
+        return Ok(None);
+    }
+    let mut cursor = 0;
+    let mut edges = 0;
+    let mut depth = 0;
+    let mut layer_end = 1;
+    let mut entry_count = 0;
+    let bit_limit = bitmap.len() * 64;
+    let mut samples = Vec::with_capacity(node_count.div_ceil(SELECT_SAMPLE_STRIDE));
+
+    for node in 0..=labels.len() {
+        if node > edges || depth > MAX_DOMAIN_KEY_LEN {
+            return Ok(None);
+        }
+        let incoming = node.checked_sub(1).map(|id| labels[id]);
+        let leaf = get_bit(leaves, node) != 0;
+        if matches!(incoming, Some(ROOT_LABEL | PREFIX_LABEL))
+            && (!leaf || get_bit(bitmap, cursor) == 0)
+        {
+            return Ok(None);
+        }
+        if leaf {
+            if node == 0 {
+                return Ok(None);
+            }
+            budget.charge(depth)?;
+            entry_count += 1;
+        }
+        let block_start = cursor;
+        let mut previous = 0;
+        while cursor < bit_limit && get_bit(bitmap, cursor) == 0 {
+            let Some(&label) = labels.get(edges) else {
+                return Ok(None);
+            };
+            let valid = match label {
+                ROOT_LABEL => incoming.is_some_and(|value| value != b'.'),
+                PREFIX_LABEL => incoming == Some(b'.') && depth > 1,
+                // In the legacy decoder, an exact key can be folded together
+                // with a dotted suffix. Repeated dots need its full semantics.
+                b'.' => incoming != Some(b'.'),
+                b'-' | b'_' => true,
+                value => value.is_ascii_alphanumeric(),
+            };
+            if !valid || label <= previous {
+                return Ok(None);
+            }
+            previous = label;
+            edges += 1;
+            cursor += 1;
+        }
+        // Every finite branch must end in a terminal key to justify retaining its labels.
+        if cursor == bit_limit || (cursor == block_start && !leaf) {
+            return Ok(None);
+        }
+        if node.is_multiple_of(SELECT_SAMPLE_STRIDE) {
+            // MAX_PAYLOAD_SIZE bounds the total number of bitmap bits below u32::MAX.
+            samples.push(cursor as u32);
+        }
+        cursor += 1;
+        if node + 1 == layer_end {
+            layer_end = edges + 1;
+            depth += 1;
+        }
+    }
+    Ok((entry_count > 0 && edges == labels.len()).then_some((samples, entry_count)))
+}
+
 /// `domain.NewMatcher(...).Write`: the succinct set of reversed domain keys.
 fn write_domain_matcher(
     writer: &mut Writer,
@@ -622,15 +971,53 @@ fn write_domain_matcher(
     Ok(())
 }
 
-/// `domain.Matcher.Dump()`: un-reverse every key and split it by its label.
-fn read_domain_matcher(
-    reader: &mut Reader<'_>,
-    _legacy: bool,
-) -> Result<(Vec<Value>, Vec<Value>), String> {
-    let _version = reader.u8()?;
+enum DomainItem {
+    Compact(Box<CompactDomainRules>),
+    Lists(Vec<Value>, Vec<Value>),
+}
+
+fn read_domain_matcher(reader: &mut Reader<'_>, keep_compact: bool) -> Result<DomainItem, String> {
+    let version = reader.u8()?;
     let leaves = reader.u64_slice()?;
     let label_bitmap = reader.u64_slice()?;
     let labels = reader.bytes()?;
+    if keep_compact && version == 0 {
+        // Unsupported trie encodings must use the historical decoder's own budget.
+        let mut budget = Budget(reader.budget.0);
+        if let Some((select_samples, entry_count)) =
+            validate_compact_trie(&leaves, &label_bitmap, &labels, &mut budget)?
+        {
+            reader.budget = budget;
+            return Ok(DomainItem::Compact(Box::new(CompactDomainRules {
+                leaves,
+                label_bitmap,
+                labels,
+                select_samples,
+                entry_count,
+            })));
+        }
+    }
+    let (exact, suffixes) =
+        decode_domain_matcher(leaves, label_bitmap, labels, &mut reader.budget)?;
+    Ok(DomainItem::Lists(exact, suffixes))
+}
+
+fn insert_domain_fields(fields: &mut Map<String, Value>, exact: Vec<Value>, suffixes: Vec<Value>) {
+    if !exact.is_empty() {
+        fields.insert("domain".into(), Value::Array(exact));
+    }
+    if !suffixes.is_empty() {
+        fields.insert("domain_suffix".into(), Value::Array(suffixes));
+    }
+}
+
+/// `domain.Matcher.Dump()`: un-reverse every key and split it by its label.
+fn decode_domain_matcher(
+    leaves: Vec<u64>,
+    label_bitmap: Vec<u64>,
+    labels: Vec<u8>,
+    budget: &mut Budget,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
     let ranks = index_ranks(&label_bitmap);
     let set = SuccinctSet {
         leaves,
@@ -641,7 +1028,7 @@ fn read_domain_matcher(
     let mut domains: Vec<String> = Vec::new();
     let mut prefixes: Vec<String> = Vec::new();
     // each key is classified as the walk yields it; the keys are not collected first
-    set.keys(&mut reader.budget, |key| {
+    set.keys(budget, |key| {
         let key = reverse_domain(key);
         let Some(label) = key.as_bytes().first().copied() else {
             return;
@@ -1436,6 +1823,185 @@ mod tests {
     }
 
     #[test]
+    fn compact_domain_matcher_preserves_apex_and_label_boundaries() {
+        let source = json!({"rules": [{
+            "domain": ["exact.test", "Upper.test"],
+            "domain_suffix": ["suffix.test", ".dotted.test", "xn--bcher-kva.example"]
+        }]});
+        for version in [1, 2, VERSION_CURRENT] {
+            let file = compile(&source, version).expect("compile");
+            let rules = read_for_matching(&file).expect("read");
+            let domains = rules[0].domains.as_ref().expect("compact domain predicate");
+            assert_eq!(domains.domain_counts(), (2, 3), "v{version}");
+            assert!(domains.has_suffix("suffix.test"));
+            assert!(!domains.has_domain("suffix.test"));
+            assert!(!domains.has_suffix(".suffix.test"));
+            for (host, expected) in [
+                ("exact.test", true),
+                ("extra.exact.test", false),
+                ("Upper.test", true),
+                ("upper.test", false),
+                ("suffix.test", true),
+                ("子.suffix.test", true),
+                ("badsuffix.test", false),
+                ("suffix.test.", false),
+                ("dotted.test", false),
+                ("sub.dotted.test", true),
+                ("baddotted.test", false),
+                ("xn--bcher-kva.example", true),
+                ("bücher.example", false),
+                ("", false),
+            ] {
+                assert_eq!(domains.matches(host), expected, "{host} v{version}");
+                assert_eq!(
+                    domains.matches_cli(host),
+                    expected || host == "dotted.test",
+                    "{host} v{version} in CLI"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_reader_falls_back_to_lists_for_unsupported_domain_items() {
+        for rules in [
+            json!([{"domain_suffix": ["bücher.example"]}]),
+            json!([{"domain_suffix": ["..weird.example"], "domain": [".weird.example"]}]),
+            json!([{"domain_suffix": ["."], "domain": ["a.test"]}]),
+        ] {
+            let file = compile(&json!({"rules": rules}), 2).expect("compile");
+            let rules = read_for_matching(&file).expect("read");
+            assert!(rules[0].domains.is_none());
+            assert_eq!(
+                rules[0].fields,
+                *read(&file).unwrap()[0].as_object().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn compact_reader_falls_back_for_unused_words_and_dead_branches() {
+        for (leaves, bitmap, labels) in [
+            (&[0b10, 0][..], &[0b110][..], &b"a"[..]),
+            (&[0b10][..], &[0b110, 0][..], &b"a"[..]),
+            // The root has children 'a' and 'b'. Only 'a' is terminal,
+            // and 'b' has a child 'c' that is also nonterminal.
+            (&[0b10][..], &[0b1101100][..], &b"abc"[..]),
+        ] {
+            let file = domain_fixture(leaves, bitmap, labels);
+            let rules = read_for_matching(&file).unwrap();
+            assert!(rules[0].domains.is_none());
+            assert_eq!(rules[0].fields["domain"], json!(["a"]));
+            assert_eq!(
+                rules.into_iter().next().unwrap().into_value().unwrap(),
+                read(&file).unwrap()[0]
+            );
+        }
+    }
+
+    #[test]
+    fn compact_counts_fold_legacy_pairs_with_a_redundant_root_marker() {
+        let mut keys = [
+            "example".to_string(),
+            format!("{}example", ROOT_LABEL as char),
+            format!("{}.example", PREFIX_LABEL as char),
+            format!("{}.dotted", PREFIX_LABEL as char),
+            "exact".to_string(),
+        ]
+        .into_iter()
+        .map(|key| reverse_domain(&key))
+        .collect::<Vec<_>>();
+        keys.sort();
+        let trie = SuccinctSet::build(&keys);
+        let file = domain_fixture(&trie.leaves, &trie.label_bitmap, &trie.labels);
+        let rules = read_for_matching(&file).unwrap();
+        let domains = rules[0].domains.as_ref().unwrap();
+        assert_eq!(domains.entry_count(), 5);
+        assert_eq!(domains.domain_counts(), (1, 2));
+        let legacy = read(&file).unwrap();
+        assert_eq!(legacy[0]["domain"], json!(["exact"]));
+        assert_eq!(
+            legacy[0]["domain_suffix"],
+            json!([".dotted", "example", "example"])
+        );
+    }
+
+    #[test]
+    fn matching_reader_preserves_compound_rules_and_falls_back_per_domain_item() {
+        let source = json!({"rules": [
+            {"domain_suffix": ["example.org"], "port": [443]},
+            {"type": "logical", "mode": "and", "invert": true, "rules": [
+                {"domain": ["choice.test"], "ip_cidr": ["192.0.2.0/24"]},
+                {"type": "logical", "mode": "or", "rules": [
+                    {"domain_suffix": [".dotted.test"]},
+                    {"domain": ["bücher.example"]},
+                ]}
+            ]},
+        ]});
+        for version in [1, 2, VERSION_CURRENT] {
+            let file = compile(&source, version).expect("compile");
+            let rules = read_for_matching(&file).expect("read for matching");
+            assert_eq!(rules[0].fields["port"], json!([443]));
+            let indexed = rules[0].domains.as_ref().unwrap();
+            assert!(indexed.has_suffix("example.org"));
+            assert!(!indexed.has_domain("example.org"));
+            assert!(!indexed.has_suffix(".example.org"));
+            let children = rules[1].children.as_ref().unwrap();
+            assert_eq!(rules[1].fields["invert"], true);
+            assert!(
+                children[0]
+                    .domains
+                    .as_ref()
+                    .unwrap()
+                    .has_domain("choice.test")
+            );
+            let branches = children[1].children.as_ref().unwrap();
+            let dotted = branches[0].domains.as_ref().unwrap();
+            assert!(!dotted.matches("dotted.test"));
+            assert!(dotted.matches_cli("dotted.test"));
+            assert!(dotted.has_suffix(".dotted.test"));
+            assert!(!dotted.has_suffix("dotted.test"));
+            assert_eq!(branches[1].fields["domain"], json!(["bücher.example"]));
+            assert!(branches[1].domains.is_none());
+            assert_eq!(
+                rules
+                    .into_iter()
+                    .map(DecodedRule::into_value)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+                read(&file).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_wire_domain_items_overwrite_only_nonempty_fields() {
+        let mut writer = Writer {
+            out: vec![1, 0, ITEM_DOMAIN],
+        };
+        write_domain_matcher(
+            &mut writer,
+            &["old.test".into()],
+            &["kept.test".into()],
+            false,
+        )
+        .unwrap();
+        writer.u8(ITEM_DOMAIN);
+        write_domain_matcher(&mut writer, &["new.test".into()], &[], false).unwrap();
+        writer.u8(ITEM_FINAL);
+        writer.u8(0);
+        let file = container(&writer.out, 2);
+        let rules = read_for_matching(&file).unwrap();
+        assert!(rules[0].domains.is_none());
+        assert_eq!(rules[0].fields["domain"], json!(["new.test"]));
+        assert_eq!(rules[0].fields["domain_suffix"], json!(["kept.test"]));
+        assert_eq!(
+            rules.into_iter().next().unwrap().into_value().unwrap(),
+            read(&file).unwrap()[0]
+        );
+    }
+
+    #[test]
     fn ip_and_port_items() {
         let source = json!({
             "rules": [
@@ -1637,6 +2203,14 @@ mod tests {
         payload.extend_from_slice(body);
         payload.extend_from_slice(&[ITEM_FINAL, 0]);
         payload
+    }
+
+    fn domain_fixture(leaves: &[u64], bitmap: &[u64], labels: &[u8]) -> Vec<u8> {
+        let mut writer = Writer { out: vec![0] };
+        writer.u64_slice(leaves);
+        writer.u64_slice(bitmap);
+        writer.bytes(labels);
+        container(&one_item(ITEM_DOMAIN, &writer.out), 2)
     }
 
     fn read_err(payload: &[u8]) -> String {
@@ -1893,6 +2467,10 @@ mod tests {
             json!({"rules": [{
                 "domain": ["a.com", "b.org", "cc.net"],
                 "domain_suffix": ["x.com", ".y.com"],
+            }]}),
+            json!({"rules": [{
+                "domain": ["a.com", "b.org", "cc.net"],
+                "domain_suffix": ["x.com", ".y.com"],
                 "domain_keyword": ["k"],
                 "ip_cidr": ["1.2.3.0/24", "::1/128"],
                 "port": [80, 443],
@@ -1934,7 +2512,25 @@ mod tests {
                 let position = 4 + (next() as usize) % (data.len() - 4);
                 data[position] ^= next() as u8 | 1;
             }
-            let _ = read(&data);
+            let historical = read(&data);
+            let matching = read_for_matching(&data);
+            assert_eq!(matching.is_ok(), historical.is_ok());
+            if let Ok(rules) = matching {
+                for compact in rules.iter().filter_map(|rule| rule.domains.as_ref()) {
+                    for host in ["a.com", "sub.x.com", "y.com", "sub.y.com", "z.org"] {
+                        compact.matches(host);
+                        compact.matches_cli(host);
+                    }
+                }
+                assert_eq!(
+                    rules
+                        .into_iter()
+                        .map(DecodedRule::into_value)
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap(),
+                    historical.unwrap()
+                );
+            }
         }
     }
 }

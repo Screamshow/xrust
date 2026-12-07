@@ -12,7 +12,7 @@ use serde_json::Value;
 use super::super::cache_file::{BUCKET_RULE_SET, SharedCacheFile, saved_binary};
 use super::super::http_client::HttpClient;
 use super::super::logging;
-use super::rule_set::RuleSet;
+use super::rule_set::{RuleSet, RuleSetSource};
 use crate::route::Router;
 
 /// `sha256` over the (tag-expanded) URL, as the reference keys the cache.
@@ -297,15 +297,15 @@ impl RemoteRuleSet {
                                 )),
                             }
                         } else {
-                            let parsed = parse_payload(&data, self.spec.format.as_deref());
+                            let parsed =
+                                parse_rule_set_input(&data, self.spec.format.as_deref(), use_mmap);
                             // the file is not needed once decoded
                             drop(data);
                             match parsed {
                                 Ok(rules) => {
                                     let mut leaves_mmap = false;
-                                    #[allow(clippy::collapsible_if)]
-                                    if use_mmap {
-                                        match self.compile_and_cache_mmap(&rules, &tsrs_path, false)
+                                    if use_mmap && let RuleSetSource::Json(rules) = &rules {
+                                        match self.compile_and_cache_mmap(rules, &tsrs_path, false)
                                         {
                                             Ok(Some(mmap_set)) => {
                                                 self.set.replace_mmap(Arc::new(mmap_set));
@@ -321,7 +321,7 @@ impl RemoteRuleSet {
                                         }
                                     }
                                     if !loaded {
-                                        match self.set.replace_rules(rules) {
+                                        match self.set.replace_source(rules) {
                                             Ok(()) => {
                                                 if leaves_mmap {
                                                     self.remove_stale_tsrs(&tsrs_path);
@@ -387,9 +387,9 @@ impl RemoteRuleSet {
             let set = self.publish_mmap(&self.tsrs_cache_path(), &content, true)?;
             self.set.replace_mmap(Arc::new(set));
         } else {
-            let rules = parse_payload(&content, self.spec.format.as_deref())?;
+            let rules = parse_rule_set_input(&content, self.spec.format.as_deref(), false)?;
             drop(content);
-            self.set.replace_rules(rules).map_err(io::Error::other)?;
+            self.set.replace_source(rules).map_err(io::Error::other)?;
         }
         self.etag = if saved.last_etag.is_empty() {
             None
@@ -526,33 +526,34 @@ impl RemoteRuleSet {
                 self.tag()
             ));
         } else {
-            let rules = parse_payload(&response.body, self.spec.format.as_deref())?;
-            if use_mmap {
-                match self.compile_and_cache_mmap(&rules, &tsrs_path, true) {
+            let rules =
+                parse_rule_set_input(&response.body, self.spec.format.as_deref(), use_mmap)?;
+            if use_mmap && let RuleSetSource::Json(source) = &rules {
+                match self.compile_and_cache_mmap(source, &tsrs_path, true) {
                     Ok(Some(mmap_set)) => {
                         self.set.replace_mmap(Arc::new(mmap_set));
                         logging::info(format_args!(
                             "compiled and mmapped rule-set {} ({} rules)",
                             self.tag(),
-                            rules.len()
+                            source.len()
                         ));
                     }
                     Ok(None) => {
                         // compile the memory rules first: a failed update keeps
                         // the current rules and the working TSRS file
-                        self.set.replace_rules(rules).map_err(io::Error::other)?;
+                        self.set.replace_source(rules).map_err(io::Error::other)?;
                         self.remove_stale_tsrs(&tsrs_path);
                     }
                     Err(e) => {
                         logging::warn(format_args!(
                             "failed to compile mmap: {e}, falling back to memory rules"
                         ));
-                        self.set.replace_rules(rules).map_err(io::Error::other)?;
+                        self.set.replace_source(rules).map_err(io::Error::other)?;
                     }
                 }
             } else {
                 // a set that does not compile keeps the current rules
-                self.set.replace_rules(rules).map_err(io::Error::other)?;
+                self.set.replace_source(rules).map_err(io::Error::other)?;
             }
         }
 
@@ -693,6 +694,19 @@ fn spawn_recovery(
             set.lock().await.tag()
         ));
     })
+}
+
+fn parse_rule_set_input(
+    data: &[u8],
+    format: Option<&str>,
+    compile_to_mmap: bool,
+) -> io::Result<RuleSetSource> {
+    if format == Some("binary") || (format.is_none() && data.starts_with(b"SRS")) {
+        RuleSetSource::binary(data, compile_to_mmap)
+            .map_err(|error| io::Error::other(format!("read rule-set: {error}")))
+    } else {
+        parse_payload(data, format).map(RuleSetSource::Json)
+    }
 }
 
 /// `ruleSet.Read` for a downloaded payload: the pinned `format` wins, then the

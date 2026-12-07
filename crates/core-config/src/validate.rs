@@ -3199,22 +3199,43 @@ fn headless_rule_is_valid(rule: &Value) -> bool {
 
 /// `NewHeadlessRule`: every `domain_regex` of a rule-set rule must compile,
 /// including those inside logical rules.
+fn check_headless_rule_regex(rule: &Map<String, Value>, at: &str) -> Result<(), String> {
+    if let Some(value) = rule
+        .get("domain_regex")
+        .filter(|value| !prunes_value(value))
+    {
+        check_regex_listable(value, &format!("{at}: domain_regex"), true)?;
+    }
+    Ok(())
+}
+
 fn check_headless_rules_regex(rules: &[Value], at: &str) -> Result<(), String> {
     fn check(rule: &Value, at: &str) -> Result<(), String> {
         let Some(rule) = rule.as_object() else {
             return Ok(());
         };
-        if let Some(value) = rule
-            .get("domain_regex")
-            .filter(|value| !prunes_value(value))
-        {
-            check_regex_listable(value, &format!("{at}: domain_regex"), true)?;
-        }
+        check_headless_rule_regex(rule, at)?;
         if rule.get("type").and_then(Value::as_str) == Some("logical")
             && let Some(Value::Array(subs)) = rule.get("rules")
         {
             for (index, sub) in subs.iter().enumerate() {
                 check(sub, &format!("{at}: sub rule[{index}]"))?;
+            }
+        }
+        Ok(())
+    }
+    for (index, rule) in rules.iter().enumerate() {
+        check(rule, &format!("{at}: parse rule_set.rules.[{index}]"))?;
+    }
+    Ok(())
+}
+
+fn check_decoded_rules_regex(rules: &[crate::srs::DecodedRule], at: &str) -> Result<(), String> {
+    fn check(rule: &crate::srs::DecodedRule, at: &str) -> Result<(), String> {
+        check_headless_rule_regex(&rule.fields, at)?;
+        if let Some(children) = &rule.children {
+            for (index, child) in children.iter().enumerate() {
+                check(child, &format!("{at}: sub rule[{index}]"))?;
             }
         }
         Ok(())
@@ -3232,8 +3253,8 @@ fn check_rule_set_payload(data: &[u8], entry: &Map<String, Value>, at: &str) -> 
         return Ok(());
     }
     if format == "binary" {
-        return match crate::srs::read(data) {
-            Ok(rules) => check_headless_rules_regex(&rules, at),
+        return match crate::srs::read_for_matching(data) {
+            Ok(rules) => check_decoded_rules_regex(&rules, at),
             Err(message) => Err(format!("{at}: {message}")),
         };
     }

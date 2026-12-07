@@ -592,12 +592,15 @@ pub(crate) fn build_rule_sets_reusing(
                 } else {
                     file.read_to_end(&mut data).map_err(read_error)?;
                     drop(file);
-                    let rules = parse_rule_set_payload(&data, entry, &at)?;
+                    let rules = parse_rule_set_payload(&data, entry, &at, use_mmap)?;
                     // the file is not needed once decoded
                     drop(data);
-                    if use_mmap && mmap_keeps(&rules, &tags) {
+                    if use_mmap
+                        && let rule_set::RuleSetSource::Json(rules) = &rules
+                        && mmap_keeps(rules, &tags)
+                    {
                         let mut compiler = mmap_set::RuleSetCompiler::new();
-                        let tsrs_bytes = compiler.compile(&rules)?;
+                        let tsrs_bytes = compiler.compile(rules)?;
                         let cache_file = entry.get("cache_file").and_then(Value::as_str);
                         let target_path = if let Some(cf) = cache_file {
                             std::path::PathBuf::from(cf)
@@ -622,7 +625,7 @@ pub(crate) fn build_rule_sets_reusing(
                             origin.clone(),
                         );
                     } else {
-                        let set = rule_set::RuleSet::new(tags, rules)
+                        let set = rule_set::RuleSet::from_source(tags, rules)
                             .map_err(|err| anyhow::anyhow!("{at}: {err}"))?;
                         logging::info(format_args!("loaded rule-set {}", set.tags().join(",")));
                         registry.insert_built(std::sync::Arc::new(set), origin.clone());
@@ -746,30 +749,35 @@ fn resolve_rule_set_path(path: &str, tags: &[String]) -> String {
     path.replace("{tag}", &tags[0])
 }
 
-/// The payload of a local rule set: the binary container or the source JSON.
-fn parse_rule_set_payload(
-    data: &[u8],
-    entry: &serde_json::Map<String, Value>,
-    at: &str,
-) -> anyhow::Result<Vec<Value>> {
+fn is_srs_payload(data: &[u8], entry: &serde_json::Map<String, Value>) -> bool {
     let format = entry.get("format").and_then(Value::as_str).unwrap_or("");
-    if format == "tsrs" || data.starts_with(b"TSRS") {
-        return Ok(Vec::new());
-    }
-    let binary = format == "binary"
+    format == "binary"
         || (format.is_empty() && data.starts_with(b"SRS"))
         || (format.is_empty()
             && entry
                 .get("path")
                 .and_then(Value::as_str)
-                .is_some_and(|path| path.ends_with(".srs")));
-    if binary {
-        return core_config::srs::read(data).map_err(|err| anyhow::anyhow!("{at}: {err}"));
+                .is_some_and(|path| path.ends_with(".srs")))
+}
+
+/// The payload of a local rule set: the binary container or the source JSON.
+fn parse_rule_set_payload(
+    data: &[u8],
+    entry: &serde_json::Map<String, Value>,
+    at: &str,
+    use_mmap: bool,
+) -> anyhow::Result<rule_set::RuleSetSource> {
+    use rule_set::RuleSetSource;
+    if entry.get("format").and_then(Value::as_str) == Some("tsrs") || data.starts_with(b"TSRS") {
+        return Ok(RuleSetSource::Json(Vec::new()));
+    }
+    if is_srs_payload(data, entry) {
+        return RuleSetSource::binary(data, use_mmap).map_err(|err| anyhow::anyhow!("{at}: {err}"));
     }
     let text = std::str::from_utf8(data).map_err(|_| anyhow::anyhow!("{at}: not utf-8"))?;
     let value: Value =
         serde_json::from_str(text).map_err(|err| anyhow::anyhow!("{at}: parse source: {err}"))?;
-    Ok(rule_set::source_rules(value))
+    Ok(RuleSetSource::Json(rule_set::source_rules(value)))
 }
 
 const ROUTE_UNIMPL_FIELDS: &[&str] = &[
