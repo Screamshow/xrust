@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::RwLock;
 
+use core_config::srs::{self, DecodedRule};
 use serde_json::Value;
 
 use super::rule_set_index::{Fallbacks, RuleSetIndex};
@@ -35,19 +36,49 @@ struct RuleSetBody {
     mmap: Option<Arc<super::mmap_set::MmapRuleSet>>,
 }
 
+/// Both decoded inputs go through the same compiler. TSRS already contains
+/// compiled tables and is handled by the mmap loader.
+pub(crate) enum RuleSetSource {
+    Json(Vec<Value>),
+    Srs(Vec<DecodedRule>),
+}
+
+impl RuleSetSource {
+    pub(crate) fn binary(data: &[u8], compile_to_mmap: bool) -> Result<Self, String> {
+        // The TSRS compiler still consumes the original headless rule values.
+        // A caller that explicitly asks for this conversion gets the same
+        // validation and fallback as before.
+        if compile_to_mmap {
+            srs::read(data).map(Self::Json)
+        } else {
+            srs::read_for_matching(data).map(Self::Srs)
+        }
+    }
+
+    fn compile(self) -> anyhow::Result<RuleSetBody> {
+        let (count, (index, fallbacks)) = match self {
+            Self::Json(rules) => (rules.len(), RuleSetIndex::compile(rules)?),
+            Self::Srs(rules) => (rules.len(), RuleSetIndex::compile_decoded(rules)?),
+        };
+        Ok(RuleSetBody {
+            count,
+            index,
+            fallbacks,
+            mmap: None,
+        })
+    }
+}
+
 impl RuleSet {
     /// Fails when a rule does not compile (a bad `domain_regex`).
     pub fn new(tags: Vec<String>, rules: Vec<Value>) -> anyhow::Result<Self> {
-        let count = rules.len();
-        let (index, fallbacks) = RuleSetIndex::compile(rules)?;
+        Self::from_source(tags, RuleSetSource::Json(rules))
+    }
+
+    pub(crate) fn from_source(tags: Vec<String>, rules: RuleSetSource) -> anyhow::Result<Self> {
         Ok(Self {
             tags,
-            body: RwLock::new(RuleSetBody {
-                index,
-                fallbacks,
-                count,
-                mmap: None,
-            }),
+            body: RwLock::new(rules.compile()?),
         })
     }
 
@@ -57,10 +88,9 @@ impl RuleSet {
         Self {
             tags,
             body: RwLock::new(RuleSetBody {
-                index: RuleSetIndex::default(),
-                fallbacks: Fallbacks::default(),
                 count,
                 mmap: Some(mmap),
+                ..RuleSetBody::default()
             }),
         }
     }
@@ -103,18 +133,11 @@ impl RuleSet {
     /// matching connection behind an HTTP update. On a compile error the
     /// current rules stay in place.
     pub fn replace_rules(&self, rules: Vec<Value>) -> anyhow::Result<()> {
-        let count = rules.len();
-        let (index, fallbacks) = RuleSetIndex::compile(rules)?;
-        let body = RuleSetBody {
-            index,
-            fallbacks,
-            count,
-            mmap: None,
-        };
-        match self.body.write() {
-            Ok(mut current) => *current = body,
-            Err(poisoned) => *poisoned.into_inner() = body,
-        }
+        self.replace_source(RuleSetSource::Json(rules))
+    }
+
+    pub(crate) fn replace_source(&self, rules: RuleSetSource) -> anyhow::Result<()> {
+        self.replace_body(rules.compile()?);
         Ok(())
     }
 
@@ -122,12 +145,14 @@ impl RuleSet {
     /// Zero heap allocation and instantaneous lock transition.
     pub fn replace_mmap(&self, mmap: Arc<super::mmap_set::MmapRuleSet>) {
         let count = mmap.rule_count();
-        let body = RuleSetBody {
-            index: RuleSetIndex::default(),
-            fallbacks: Fallbacks::default(),
+        self.replace_body(RuleSetBody {
             count,
             mmap: Some(mmap),
-        };
+            ..RuleSetBody::default()
+        });
+    }
+
+    fn replace_body(&self, body: RuleSetBody) {
         match self.body.write() {
             Ok(mut current) => *current = body,
             Err(poisoned) => *poisoned.into_inner() = body,
