@@ -17,7 +17,7 @@ PUBLIC_KEY = '/srv/mirror/public/forkop/forkop-apk.pem'
 
 
 def run(*args, capture=False):
-    return subprocess.check_output(args, text=True) if capture else subprocess.check_call(args)
+    return subprocess.check_output(args, encoding='utf-8') if capture else subprocess.check_call(args)
 
 
 def validate(directory, version, signed=False):
