@@ -7,7 +7,9 @@ use std::task::{Context, Poll, ready};
 use bytes::{Buf, Bytes};
 use flate2::{Crc, Decompress, FlushDecompress, Status};
 use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, RANGE};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, ReadBuf};
+#[cfg(any(test, not(feature = "forkop-client-lite")))]
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 const CHUNK: usize = 8192;
 
@@ -292,6 +294,7 @@ impl Decoder {
         Poll::Pending
     }
 
+    #[cfg(any(test, not(feature = "forkop-client-lite")))]
     pub(crate) async fn write_chunk(
         &mut self,
         input: Bytes,
@@ -301,6 +304,7 @@ impl Decoder {
         self.copy_to(sink).await
     }
 
+    #[cfg(any(test, not(feature = "forkop-client-lite")))]
     pub(crate) async fn finish_to(
         &mut self,
         sink: &mut (impl AsyncWrite + Unpin),
@@ -309,6 +313,7 @@ impl Decoder {
         self.copy_to(sink).await
     }
 
+    #[cfg(any(test, not(feature = "forkop-client-lite")))]
     async fn copy_to(&mut self, sink: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
         let mut out = [0; CHUNK];
         loop {

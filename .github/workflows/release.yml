@@ -30,7 +30,7 @@ jobs:
       lite: ${{ steps.version.outputs.lite }}
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag || github.ref }}
       - name: Read the version the binaries will report
@@ -67,18 +67,19 @@ jobs:
           - name: armv7
             target: arm-unknown-linux-musleabihf
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - name: Toolchain (prebuilt std)
+      - name: Toolchain and target sysroot
         if: ${{ matrix.name != 'mipsel' }}
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
+          components: ${{ matrix.name == 'armv7' && 'rust-src' || '' }}
 
-      - name: MIPS Rust sources and OpenWrt toolchain
+      - name: Rust sources for OpenWrt MIPS
         if: ${{ matrix.name == 'mipsel' }}
         uses: dtolnay/rust-toolchain@master
         with:
@@ -153,7 +154,7 @@ jobs:
           tar -czf "${name}.tar.gz" "./${name}"
           shasum -a 256 "${name}.tar.gz" > "${name}.sha256"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: release-${{ matrix.name }}
           path: |
@@ -171,7 +172,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@master
@@ -202,6 +203,7 @@ jobs:
         run: |
           config="$RUNNER_TEMP/xrust-lite-smoke.json"
           log="$RUNNER_TEMP/xrust-lite-smoke.log"
+          curl_log="$RUNNER_TEMP/xrust-lite-curl.log"
           cat > "$config" <<'JSON'
           {
             "log": {"level": "error"},
@@ -218,8 +220,8 @@ jobs:
             pid=$!
             trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
             if ! curl --fail --silent --show-error --noproxy '*' --max-time 5 \
-              --retry 5 --retry-delay 1 --retry-connrefused http://127.0.0.1:19090/connections; then
-              cat "$log"
+              --retry 5 --retry-delay 1 --retry-connrefused http://127.0.0.1:19090/connections 2>"$curl_log"; then
+              cat "$curl_log" "$log" >&2
               exit 1
             fi
           )
@@ -239,7 +241,7 @@ jobs:
             --upx "$XRUST_UPX" --binaries lite-binaries --output openwrt-lite --apk-tool "$APK_TOOL" \
             --version "$VERSION" --source-commit "$(git rev-parse HEAD)"
           (cd openwrt-lite && sha256sum --check OPENWRT-SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: xrust-lite-openwrt-${{ needs.check-version.outputs.version }}
           path: openwrt-lite/
@@ -253,10 +255,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: release-*
           path: artifacts
@@ -296,7 +298,7 @@ jobs:
           fi
           cat notes.md
       - name: Publish
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: Xrust ${{ steps.notes.outputs.version }}

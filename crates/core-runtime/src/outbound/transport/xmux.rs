@@ -424,6 +424,7 @@ impl Pool {
         }
     }
 
+    #[cfg(not(feature = "forkop-client-lite"))]
     pub(crate) fn h3_keep_alive(&self) -> Option<Duration> {
         match self.config.keep_alive_period {
             0 => Some(Duration::from_secs(10)),
@@ -432,6 +433,7 @@ impl Pool {
         }
     }
 
+    #[cfg(not(feature = "forkop-client-lite"))]
     pub(crate) fn lifetime(&self) -> Lifetime {
         self.config.lifetime()
     }
