@@ -249,19 +249,32 @@ impl RuleSetOrigin {
     /// `None` when the file cannot be identified: such a set is always rebuilt.
     pub(crate) fn new(entry: &serde_json::Map<String, Value>, file: Option<&str>) -> Option<Self> {
         let file = match file {
-            Some(path) => Some(FileStamp::of(path)?),
+            Some(path) => Some(FileStamp::from_metadata(std::fs::metadata(path).ok()?)?),
             None => None,
         };
         let entry = crate::json_digest(entry).into();
         Some(Self { entry, file })
     }
+
+    pub(crate) fn from_open_file(
+        entry: &serde_json::Map<String, Value>,
+        file: &std::fs::File,
+    ) -> Option<Self> {
+        Some(Self {
+            entry: crate::json_digest(entry).into(),
+            file: Some(FileStamp::from_metadata(file.metadata().ok()?)?),
+        })
+    }
+
+    pub(crate) fn matches_open_file(&self, file: &std::fs::File) -> bool {
+        self.file == file.metadata().ok().and_then(FileStamp::from_metadata)
+    }
 }
 
 impl FileStamp {
     #[cfg(unix)]
-    fn of(path: &str) -> Option<Self> {
+    fn from_metadata(meta: std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path).ok()?;
         Some(Self {
             dev: meta.dev(),
             ino: meta.ino(),
@@ -272,7 +285,7 @@ impl FileStamp {
     }
 
     #[cfg(not(unix))]
-    fn of(_path: &str) -> Option<Self> {
+    fn from_metadata(_meta: std::fs::Metadata) -> Option<Self> {
         None
     }
 }
@@ -302,12 +315,13 @@ impl RuleSetRegistry {
     }
 
     /// The `path` values of local entries in `root` that this registry has
-    /// already loaded from the same declaration and the same file.
+    /// already loaded from the same declarations and file. A path shared by
+    /// multiple entries is exempt only if every one of them is unchanged.
     pub fn unchanged_local_paths(&self, root: &Value) -> std::collections::HashSet<String> {
-        let mut paths = std::collections::HashSet::new();
         if self.origins.is_empty() {
-            return paths;
+            return std::collections::HashSet::new();
         }
+        let mut paths = HashMap::new();
         let entries = root
             .get("route")
             .and_then(|route| route.get("rule_set"))
@@ -323,12 +337,15 @@ impl RuleSetRegistry {
             if path.contains("{tag}") {
                 continue;
             }
-            if RuleSetOrigin::new(entry, Some(path)).is_some_and(|o| self.origins.contains_key(&o))
-            {
-                paths.insert(path.to_string());
-            }
+            let unchanged = RuleSetOrigin::new(entry, Some(path))
+                .is_some_and(|o| self.origins.contains_key(&o));
+            *paths.entry(path).or_insert(true) &= unchanged;
         }
         paths
+            .into_iter()
+            .filter(|(_, unchanged)| *unchanged)
+            .map(|(path, _)| path.to_string())
+            .collect()
     }
 
     pub fn get(&self, tag: &str) -> Option<&Arc<RuleSet>> {
