@@ -50,6 +50,7 @@ features = ["stream"]
 [features]
 stream = []
 unstable = []
+xrust-test-util = []
 
 [lib]
 name = "h2"

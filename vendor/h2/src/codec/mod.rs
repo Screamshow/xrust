@@ -25,6 +25,9 @@ use tokio_util::codec::FramedRead as InnerFramedRead;
 
 use std::io;
 
+#[cfg(feature = "xrust-test-util")]
+pub use framed_write::idle_write_buffer_activity;
+
 const INITIAL_BUFFER_CAPACITY: usize = 32 * 1024;
 const BUFFER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -33,6 +36,8 @@ pub struct Codec<T, B> {
     inner: FramedRead<FramedWrite<T, B>>,
     buffer_idle: Option<Pin<Box<Sleep>>>,
     trim_quiet_open_streams: bool,
+    release_idle_write_buffer: bool,
+    idle_write: Option<Pin<Box<Sleep>>>,
 }
 
 impl<T, B> Codec<T, B>
@@ -69,6 +74,8 @@ where
             inner,
             buffer_idle: None,
             trim_quiet_open_streams: false,
+            release_idle_write_buffer: false,
+            idle_write: None,
         }
     }
 }
@@ -76,6 +83,10 @@ where
 impl<T, B> Codec<T, B> {
     pub(crate) fn set_recycle_data(&mut self, enabled: bool) {
         self.inner.set_recycle_data(enabled);
+    }
+
+    pub(crate) fn set_release_idle_write_buffer(&mut self, enabled: bool) {
+        self.release_idle_write_buffer = enabled;
     }
 
     pub(crate) fn set_trim_quiet_open_streams(&mut self, enabled: bool) {
@@ -158,26 +169,42 @@ where
     pub(crate) fn poll_idle_buffers(
         &mut self,
         cx: &mut Context<'_>,
-        has_streams: impl FnOnce() -> bool,
+        has_streams: impl Fn() -> bool,
     ) {
         let trim_read = self.inner.can_trim_buffer();
         let trim_write = self.framed_write().can_trim_buffer();
         if !(trim_read || trim_write) || (!self.trim_quiet_open_streams && has_streams()) {
             self.buffer_idle = None;
-            return;
+        } else {
+            let timer = self
+                .buffer_idle
+                .get_or_insert_with(|| Box::pin(time::sleep(BUFFER_IDLE_TIMEOUT)));
+            if timer.as_mut().poll(cx).is_ready() {
+                if trim_read {
+                    self.inner.trim_buffer();
+                }
+                if trim_write {
+                    self.framed_write().trim_buffer();
+                }
+                self.buffer_idle = None;
+            }
         }
 
-        let timer = self
-            .buffer_idle
-            .get_or_insert_with(|| Box::pin(time::sleep(BUFFER_IDLE_TIMEOUT)));
-        if timer.as_mut().poll(cx).is_ready() {
-            if trim_read {
-                self.inner.trim_buffer();
+        // The connection calls here only after its complete flush returns Ready.
+        // Unlike the existing large-buffer trim, full release requires no streams.
+        if !self.release_idle_write_buffer
+            || !self.framed_write().can_release_buffer()
+            || has_streams()
+        {
+            self.idle_write = None;
+        } else {
+            let timer = self
+                .idle_write
+                .get_or_insert_with(|| Box::pin(time::sleep(BUFFER_IDLE_TIMEOUT)));
+            if timer.as_mut().poll(cx).is_ready() {
+                self.framed_write().release_buffer();
+                self.idle_write = None;
             }
-            if trim_write {
-                self.framed_write().trim_buffer();
-            }
-            self.buffer_idle = None;
         }
     }
 
@@ -207,6 +234,9 @@ where
 
     /// xrust: see `FramedWrite::buffer_raw`.
     pub(crate) fn buffer_raw(&mut self, data: &[u8]) {
+        if !data.is_empty() {
+            self.idle_write = None;
+        }
         self.framed_write().buffer_raw(data)
     }
 
@@ -225,6 +255,7 @@ where
         {
             self.buffer_idle = None;
         }
+        self.idle_write = None;
         self.framed_write().buffer(item)
     }
 
@@ -305,6 +336,120 @@ mod tests {
     use std::future::poll_fn;
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
+    #[derive(Debug, Default, PartialEq)]
+    struct RecordingIo {
+        writes: Vec<Vec<u8>>,
+        flushes: usize,
+    }
+
+    impl AsyncRead for RecordingIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for RecordingIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes.push(bytes.to_vec());
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_idle_write_release_preserves_encoding_and_batches() {
+        for frame_per_write in [false, true] {
+            let mut reference = Codec::<_, Bytes>::new(RecordingIo::default());
+            let mut candidate = Codec::<_, Bytes>::new(RecordingIo::default());
+            for codec in [&mut reference, &mut candidate] {
+                codec.set_frame_per_write(frame_per_write);
+                codec.set_max_send_frame_size(64 * 1024);
+            }
+            candidate.set_release_idle_write_buffer(true);
+
+            poll_fn(|cx| {
+                candidate.poll_idle_buffers(cx, || true);
+                assert!(candidate.idle_write.is_none());
+                candidate.poll_idle_buffers(cx, || false);
+                assert!(candidate.idle_write.is_some());
+                Poll::Ready(())
+            })
+            .await;
+            let deadline = time::Instant::now() - BUFFER_IDLE_TIMEOUT;
+            candidate
+                .idle_write
+                .as_mut()
+                .unwrap()
+                .as_mut()
+                .reset(deadline);
+            poll_fn(|cx| {
+                candidate.poll_idle_buffers(cx, || false);
+                if candidate.idle_write.is_none() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            assert_eq!(candidate.framed_write().test_write_capacity(), 0);
+            assert!(candidate.has_send_capacity());
+            poll_fn(|cx| candidate.poll_ready(cx)).await.unwrap();
+            poll_fn(|cx| candidate.flush(cx)).await.unwrap();
+            assert_eq!(candidate.framed_write().test_write_capacity(), 0);
+            assert!(candidate.get_mut().writes.is_empty());
+            *candidate.get_mut() = RecordingIo::default();
+
+            let stream = frame::StreamId::from(1);
+            let payload = Bytes::from(vec![0xa3; 40 * 1024]);
+            for codec in [&mut reference, &mut candidate] {
+                assert!(codec.prepare_credit_pair());
+                codec
+                    .buffer(frame::WindowUpdate::new(frame::StreamId::from(0), 4096).into())
+                    .unwrap();
+                codec
+                    .buffer(frame::WindowUpdate::new(stream, 4096).into())
+                    .unwrap();
+                codec.finish_credit_pair();
+                assert!(!codec.has_send_capacity());
+                for size in [
+                    16 * 1024,
+                    16 * 1024,
+                    16 * 1024,
+                    16 * 1024,
+                    16 * 1024,
+                    40 * 1024,
+                ] {
+                    poll_fn(|cx| codec.poll_ready(cx)).await.unwrap();
+                    codec
+                        .buffer(Frame::Data(Data::new(stream, payload.slice(..size))))
+                        .unwrap();
+                }
+                poll_fn(|cx| codec.flush(cx)).await.unwrap();
+            }
+            assert_eq!(candidate.get_mut(), reference.get_mut());
+            assert_eq!(
+                candidate.framed_write().test_write_capacity(),
+                reference.framed_write().test_write_capacity()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn idle_buffer_trim_preserves_partial_frame_and_write_batching() {
         let (io, mut peer) = duplex(256 * 1024);
@@ -372,7 +517,10 @@ mod tests {
         let frame = poll_fn(|cx| Pin::new(&mut codec).poll_next(cx)).await;
         assert!(matches!(frame, Some(Ok(Frame::Data(data))) if data.payload() == &[1, 2, 3][..]));
         codec
-            .buffer(Frame::Data(Data::new(stream, Bytes::from_static(&[4, 5, 6]))))
+            .buffer(Frame::Data(Data::new(
+                stream,
+                Bytes::from_static(&[4, 5, 6]),
+            )))
             .unwrap();
         poll_fn(|cx| codec.flush(cx)).await.unwrap();
         let mut written = vec![0; 6 * (16 * 1024 + frame::HEADER_LEN) + 12];
