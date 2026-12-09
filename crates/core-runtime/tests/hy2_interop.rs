@@ -5,6 +5,8 @@
 
 use std::net::SocketAddr;
 use std::process::{Child, Command};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -344,6 +346,7 @@ async fn loopback_hy2_server(listen: &str, obfs: bool) -> SocketAddr {
 fn loopback_hy2_client(
     server: SocketAddr,
     obfs: bool,
+    initial_packet_size: Option<u16>,
 ) -> core_runtime::outbound::hysteria2::Hysteria2 {
     let mut cfg = json!({
         "type": "hysteria2", "tag": "hy2-out", "server": server.ip().to_string(),
@@ -352,6 +355,9 @@ fn loopback_hy2_client(
     });
     if obfs {
         cfg["obfs"] = json!({"type": "salamander", "password": "loopback-fixture"});
+    }
+    if let Some(size) = initial_packet_size {
+        cfg["initial_packet_size"] = json!(size);
     }
     core_runtime::outbound::hysteria2::Hysteria2::build(cfg.as_object().unwrap(), "test").unwrap()
 }
@@ -385,7 +391,7 @@ async fn loopback_hy2_inbound_sends_fragmented_udp_replies() {
     use core_runtime::inbound::Target;
 
     let server = loopback_hy2_server("127.0.0.1", false).await;
-    let client = loopback_hy2_client(server, false);
+    let client = loopback_hy2_client(server, false, None);
     let target = Target::Ip(loopback_hy2_udp_echo().await);
     let flow = client.connect_udp(&target).await.unwrap();
     loopback_hy2_exchange(&flow, b"plain short").await;
@@ -399,8 +405,8 @@ async fn loopback_hy2_salamander_clients(listen: &str) {
     use core_runtime::inbound::Target;
 
     let server = loopback_hy2_server(listen, true).await;
-    let a = loopback_hy2_client(server, true);
-    let b = loopback_hy2_client(server, true);
+    let a = loopback_hy2_client(server, true, None);
+    let b = loopback_hy2_client(server, true, None);
     let target = Target::Ip(loopback_hy2_udp_echo().await);
     let (flow_a, flow_b) = tokio::try_join!(a.connect_udp(&target), b.connect_udp(&target))
         .expect("both concurrent Salamander clients connect");
@@ -433,6 +439,148 @@ async fn loopback_hy2_salamander_inbound_keeps_ipv4_clients_distinct() {
 #[tokio::test]
 async fn loopback_hy2_salamander_inbound_keeps_ipv6_clients_distinct() {
     loopback_hy2_salamander_clients("::1").await;
+}
+
+async fn limit_hy2_datagrams(
+    server: SocketAddr,
+    max_payload: Arc<AtomicUsize>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let front = socket.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut client = None;
+        let mut packet = vec![0; 65_535];
+        loop {
+            let (len, source) = socket.recv_from(&mut packet).await.unwrap();
+            let destination = if source == server {
+                client
+            } else {
+                assert_eq!(
+                    *client.get_or_insert(source),
+                    source,
+                    "the HTTP requests must exercise the same QUIC connection"
+                );
+                Some(server)
+            };
+            if len <= max_payload.load(Ordering::Relaxed)
+                && let Some(destination) = destination
+            {
+                socket.send_to(&packet[..len], destination).await.unwrap();
+            }
+        }
+    });
+    (front, task)
+}
+
+#[tokio::test]
+async fn hy2_carries_a_slow_https_response_at_the_quic_minimum() {
+    use core_runtime::inbound::Target;
+    use core_tls::rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::ServerName};
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    core_tls::install_default_provider();
+    let certs = rustls_pemfile::certs(&mut CERT_PEM.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = rustls_pemfile::private_key(&mut KEY_PEM.as_bytes())
+        .unwrap()
+        .unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(certs[0].clone()).unwrap();
+    let tls_client = TlsConnector::from(Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let tls_server = TlsAcceptor::from(Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+    ));
+    let payload: Vec<u8> = (0..32 * 1024).map(|i| (i % 251) as u8).collect();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+
+    for (obfs, max_payload) in [(false, 1200), (true, 1208)] {
+        let server = loopback_hy2_server("127.0.0.1", obfs).await;
+        for shrink_path in [false, true] {
+            let cap = Arc::new(AtomicUsize::new(if shrink_path {
+                1472
+            } else {
+                max_payload
+            }));
+            let (front, relay) = limit_hy2_datagrams(server, Arc::clone(&cap)).await;
+            let client = loopback_hy2_client(front, obfs, (!shrink_path).then_some(1200));
+            let requests: &[&str] = if shrink_path {
+                &["HEAD", "HEAD", "GET"]
+            } else {
+                &["HEAD", "GET"]
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = Target::Ip(listener.local_addr().unwrap());
+            let origin = tokio::spawn({
+                let tls_server = tls_server.clone();
+                let head = head.clone();
+                let payload = payload.clone();
+                async move {
+                    for &method in requests {
+                        let (socket, _) = listener.accept().await.unwrap();
+                        let mut stream = tls_server.accept(socket).await.unwrap();
+                        let request = format!("{method} / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                        let mut bytes = vec![0; request.len()];
+                        stream.read_exact(&mut bytes).await.unwrap();
+                        assert_eq!(bytes, request.as_bytes());
+                        if method == "GET" {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        stream.write_all(head.as_bytes()).await.unwrap();
+                        stream.flush().await.unwrap();
+                        if method == "GET" {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            stream.write_all(&payload).await.unwrap();
+                        }
+                        stream.shutdown().await.unwrap();
+                    }
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(12), async {
+                for (index, &method) in requests.iter().enumerate() {
+                    if shrink_path && index == 1 {
+                        // Keep the QUIC connection and its discovered MTU when the link shrinks.
+                        cap.store(max_payload, Ordering::Relaxed);
+                    }
+                    let tunnel = client.connect(&target).await.unwrap();
+                    let mut stream = tls_client
+                        .connect(ServerName::try_from("localhost").unwrap(), tunnel)
+                        .await
+                        .unwrap();
+                    let request = format!("{method} / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                    stream.write_all(request.as_bytes()).await.unwrap();
+                    stream.flush().await.unwrap();
+                    let mut actual_head = vec![0; head.len()];
+                    stream.read_exact(&mut actual_head).await.unwrap();
+                    assert_eq!(actual_head, head.as_bytes());
+                    if method == "GET" {
+                        let mut body = vec![0; payload.len()];
+                        stream.read_exact(&mut body).await.unwrap();
+                        assert_eq!(body, payload);
+                    }
+                }
+                origin.await.unwrap();
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "HTTPS over HY2 timed out at UDP payload cap {max_payload} (shrink_path={shrink_path})"
+                )
+            });
+            relay.abort();
+        }
+    }
 }
 
 #[tokio::test]
