@@ -784,13 +784,14 @@ where
                 }
             }
             drop(prefix);
-            match tracker {
-                Some(tracker) => {
-                    relay_tracked(&mut client, &mut upstream, tracker, half).await?;
-                }
-                None => {
-                    copy_bidirectional_pooled(&mut client, &mut upstream, half).await?;
-                }
+            if let Some(tracker) = tracker {
+                let mut counted = Counted {
+                    inner: &mut client,
+                    tracker: Some(tracker),
+                };
+                copy_bidirectional_pooled(&mut counted, &mut upstream, half).await?;
+            } else {
+                copy_bidirectional_pooled(&mut client, &mut upstream, half).await?;
             }
             Ok(())
         }
@@ -1669,36 +1670,6 @@ where
         Poll::Ready(Ok((amt_a, amt_b)))
     })
     .await
-}
-
-/// Counted bidirectional relay that aborts when the API closes the entry.
-///
-/// Both directions are driven by one poll-based copy, so a write that cannot
-/// finish yet never holds up the other direction.
-async fn relay_tracked<S, U>(
-    client: &mut S,
-    upstream: &mut U,
-    tracker: &clash_state::ConnHandle,
-    half: &HalfOpen,
-) -> io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-    U: AsyncRead + AsyncWrite + Unpin,
-{
-    let signal = tracker.close_signal();
-    let mut counted = Counted {
-        inner: client,
-        tracker: Some(tracker),
-    };
-    tokio::select! {
-        biased;
-        result = copy_bidirectional_pooled(
-            &mut counted,
-            upstream,
-            half,
-        ) => result.map(|_| ()),
-        _ = signal.wait() => Err(closed_by_api()),
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
