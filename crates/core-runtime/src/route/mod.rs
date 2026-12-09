@@ -937,6 +937,118 @@ pub struct Router {
     inner: std::sync::RwLock<Arc<RouterInner>>,
     applied_config: std::sync::Mutex<Value>,
     selection_cache: std::sync::RwLock<Option<crate::cache_file::SharedCacheFile>>,
+    reload_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Default)]
+struct EndpointChanges {
+    started: Vec<Arc<WireGuard>>,
+    displaced: Vec<Arc<WireGuard>>,
+}
+
+impl EndpointChanges {
+    async fn rollback(&mut self) -> anyhow::Result<()> {
+        for endpoint in &self.started {
+            endpoint.suspend_listener().await;
+        }
+        self.started.clear();
+
+        let mut errors = Vec::new();
+        for endpoint in &self.displaced {
+            if let Err(error) = endpoint.restore_listener().await {
+                errors.push(error.to_string());
+            }
+        }
+        self.displaced.clear();
+        anyhow::ensure!(
+            errors.is_empty(),
+            "restore WireGuard listeners: {}",
+            errors.join("; ")
+        );
+        Ok(())
+    }
+}
+
+pub(crate) struct EndpointReload {
+    changes: EndpointChanges,
+    lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl EndpointReload {
+    pub(crate) async fn start(&mut self, old: &RouterInner, new: &RouterInner) -> io::Result<()> {
+        let listeners = |inner: &RouterInner| {
+            inner
+                .outbounds
+                .iter()
+                .filter_map(|outbound| match outbound {
+                    Outbound::WireGuard(endpoint) if endpoint.listen_port() != 0 => {
+                        Some((endpoint.listen_port(), Arc::clone(endpoint)))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let old = listeners(old).into_iter().collect::<HashMap<_, _>>();
+        let mut ports = HashSet::new();
+        let new = listeners(new);
+        for (port, _) in &new {
+            if !ports.insert(*port) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("multiple WireGuard endpoints listen on UDP port {port}"),
+                ));
+            }
+        }
+
+        let mut replacements = Vec::new();
+        for (port, endpoint) in new {
+            if let Some(previous) = old.get(&port) {
+                if !Arc::ptr_eq(previous, &endpoint) {
+                    replacements.push((Arc::clone(previous), endpoint));
+                }
+            } else {
+                self.changes.started.push(Arc::clone(&endpoint));
+                endpoint.start_listen().await?;
+            }
+        }
+        // Check all unrelated listeners before interrupting an active endpoint.
+        for (previous, endpoint) in replacements {
+            self.changes.displaced.push(Arc::clone(&previous));
+            previous.suspend_listener().await;
+            self.changes.started.push(Arc::clone(&endpoint));
+            endpoint.start_listen().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn rollback(&mut self, error: anyhow::Error) -> anyhow::Error {
+        match self.changes.rollback().await {
+            Ok(()) => error,
+            Err(restore_error) => error.context(restore_error),
+        }
+    }
+
+    pub(crate) fn commit(&mut self) {
+        self.changes = EndpointChanges::default();
+    }
+}
+
+impl Drop for EndpointReload {
+    fn drop(&mut self) {
+        if self.changes.started.is_empty() && self.changes.displaced.is_empty() {
+            return;
+        }
+        // Cancellation must still restore the running generation before a
+        // subsequent reload can try to bind any of these ports.
+        let mut changes = std::mem::take(&mut self.changes);
+        let lock = self.lock.take();
+        tokio::spawn(async move {
+            let _lock = lock;
+            if let Err(error) = changes.rollback().await {
+                logging::error(format_args!("{error:#}"));
+            }
+        });
+    }
 }
 
 fn xhttp_reload_key(outbound: &Value, resolver_policy: &[u8; 32]) -> Option<[u8; 32]> {
@@ -1558,6 +1670,7 @@ impl Router {
             connection_scope: Arc::new(()),
             applied_config: std::sync::Mutex::new(serde_json::json!({"generation": 0})),
             selection_cache: std::sync::RwLock::new(None),
+            reload_lock: Default::default(),
         }))
     }
 
@@ -1570,6 +1683,7 @@ impl Router {
             connection_scope: Arc::new(()),
             applied_config: std::sync::Mutex::new(serde_json::json!({"generation": 0})),
             selection_cache: std::sync::RwLock::new(None),
+            reload_lock: Default::default(),
         });
         router.start_probes(&router.inner());
         Ok(router)
@@ -1588,7 +1702,15 @@ impl Router {
             connection_scope: Arc::clone(&self.connection_scope),
             applied_config: std::sync::Mutex::new(Value::Null),
             selection_cache: std::sync::RwLock::new(None),
+            reload_lock: Default::default(),
         })
+    }
+
+    pub(crate) async fn prepare_endpoint_reload(&self) -> EndpointReload {
+        EndpointReload {
+            changes: EndpointChanges::default(),
+            lock: Some(Arc::clone(&self.reload_lock).lock_owned().await),
+        }
     }
 
     fn start_probes(self: &Arc<Self>, inner: &Arc<RouterInner>) {
@@ -1953,8 +2075,15 @@ impl Router {
     }
 
     pub async fn reload(self: &Arc<Self>, root: &Value) -> anyhow::Result<()> {
-        let new_inner = RouterInner::build_reusing(root, Some(&self.inner()), false)?;
-        self.apply_inner(new_inner).await
+        let mut endpoints = self.prepare_endpoint_reload().await;
+        let old_inner = self.inner();
+        let new_inner = RouterInner::build_reusing(root, Some(&old_inner), false)?;
+        if let Err(error) = endpoints.start(&old_inner, &new_inner).await {
+            return Err(endpoints.rollback(error.into()).await);
+        }
+        self.apply_inner(new_inner).await?;
+        endpoints.commit();
+        Ok(())
     }
 }
 
@@ -2176,6 +2305,70 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn cancelled_endpoint_reload_restores_the_original_listener() {
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let root = json!({
+            "endpoints": [{
+                "type": "wireguard",
+                "tag": "wg",
+                "private_key": "ERERERERERERERERERERERERERERERERERERERERERE=",
+                "address": ["10.66.66.1/24"],
+                "listen_port": port,
+                "peers": []
+            }],
+            "outbounds": [{"type": "direct", "tag": "d"}],
+            "route": {"final": "d"}
+        });
+        let instance = crate::start(&root).await.unwrap();
+        let router = instance.router();
+        let old = router.inner();
+        let Outbound::WireGuard(previous) = &old.outbounds[old.tags["wg"]] else {
+            panic!("expected the original WireGuard endpoint");
+        };
+        let mut changed = root;
+        changed["endpoints"][0]["mtu"] = json!(1300);
+        let prepared = Router::prepare(&changed, &router, false).unwrap();
+        let new = prepared.inner();
+        let Outbound::WireGuard(replacement) = &new.outbounds[new.tags["wg"]] else {
+            panic!("expected the replacement WireGuard endpoint");
+        };
+        let mut reload = router.prepare_endpoint_reload().await;
+        let tasks = crate::UnpublishedReloadTasks(Some(&prepared));
+        let (alive, stopped) = tokio::sync::oneshot::channel::<()>();
+        let owner = Arc::clone(&prepared);
+        prepared.track_background_task(tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop((alive, owner));
+        }));
+        reload.start(&old, &new).await.unwrap();
+        assert!(previous.start_listen().await.is_err());
+
+        drop(tasks);
+        drop(reload);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), stopped)
+                .await
+                .expect("cancelled reload still owns a background task")
+                .is_err()
+        );
+        let guard = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            router.prepare_endpoint_reload(),
+        )
+        .await
+        .expect("cancelled reload still owns the reload lock");
+        previous.start_listen().await.unwrap();
+        assert!(replacement.start_listen().await.is_err());
+        assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_err());
+        drop(guard);
+        instance.shutdown_wait().await;
+    }
 
     #[test]
     fn route_defaults_parse_string_and_object_resolver() {

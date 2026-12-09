@@ -158,7 +158,10 @@ impl BoxInstance {
         let log = LogSettings::read(new_root)?;
 
         // 1. Build and validate new router inner BEFORE mutating anything running
+        let mut endpoints = self.router.prepare_endpoint_reload().await;
+        let old_inner = self.router.inner();
         let prepared = Router::prepare(new_root, &self.router, check_deferred_srs)?;
+        let mut prepared_tasks = UnpublishedReloadTasks(Some(&prepared));
         let new_inner = prepared.inner();
 
         // 2. Build and validate new DNS service BEFORE mutating anything running
@@ -169,19 +172,19 @@ impl BoxInstance {
         )
         .context("dns section")?;
 
-        // Prepare downloads and endpoints before changing the live router.
+        // Validate downloads before stopping a listener that has to be replaced.
         let ready = async {
             prepared
                 .rule_sets()
                 .start_remote(&prepared, self.cache_file.clone())
                 .await?;
-            prepared.start_endpoints().await?;
+            endpoints.start(&old_inner, &new_inner).await?;
             anyhow::Ok(())
         }
         .await;
         if let Err(error) = ready {
             stop_tasks(prepared.take_probe_tasks()).await;
-            return Err(error);
+            return Err(endpoints.rollback(error).await);
         }
         // Remote updater tasks remain tracked on the prepared inner.
 
@@ -191,7 +194,11 @@ impl BoxInstance {
         }
 
         // 4. Atomically apply the new router inner (delay history, selectors, and urltest preserved)
-        self.router.apply_prepared_inner(new_inner).await?;
+        if let Err(error) = self.router.apply_prepared_inner(new_inner).await {
+            return Err(endpoints.rollback(error).await);
+        }
+        endpoints.commit();
+        prepared_tasks.0 = None;
 
         // 5. Connect DNS service to the shared router and publish globally
         if let Some(service) = &new_dns {
@@ -248,6 +255,20 @@ fn flush_cache(cache: &Option<cache_file::SharedCacheFile>) {
         && let Err(error) = cache.lock().expect("cache").flush()
     {
         logging::warn(format_args!("cache file: shutdown flush failed ({error})"));
+    }
+}
+
+/// Candidate updaters own the prepared router. Cancel them if the reload
+/// future is dropped before the routing generation is installed.
+struct UnpublishedReloadTasks<'a>(Option<&'a Router>);
+
+impl Drop for UnpublishedReloadTasks<'_> {
+    fn drop(&mut self) {
+        if let Some(router) = self.0 {
+            for task in router.take_probe_tasks() {
+                task.abort();
+            }
+        }
     }
 }
 

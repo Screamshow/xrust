@@ -21,13 +21,26 @@ pub(super) struct Sender {
     done: std::sync::mpsc::Receiver<Batch>,
     pending: std::cell::Cell<u8>,
     spare: std::cell::RefCell<Vec<Batch>>,
+    // Drop after the channels above. Closing them releases both workers, so
+    // the writer cannot retain the UDP socket after the stack exits.
+    _writer: WriterThread,
+}
+
+struct WriterThread(Option<std::thread::JoinHandle<()>>);
+
+impl Drop for WriterThread {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
 }
 impl Sender {
     fn new(sock: Arc<UdpSocket>, tag: String) -> Option<Self> {
         let (send, work) = std::sync::mpsc::sync_channel::<Batch>(2);
         let (wire, sealed) = std::sync::mpsc::sync_channel::<Batch>(1);
         let (done, recv) = std::sync::mpsc::sync_channel(2);
-        std::thread::Builder::new()
+        let writer = std::thread::Builder::new()
             .name("xrust-wg-send".into())
             .spawn(move || {
                 let mut gso = UdpGso::Equal;
@@ -39,7 +52,7 @@ impl Sender {
                 }
             })
             .ok()?;
-        std::thread::Builder::new()
+        let seal = std::thread::Builder::new()
             .name("xrust-wg-seal".into())
             .spawn(move || {
                 while let Ok(mut b) = work.recv() {
@@ -52,13 +65,17 @@ impl Sender {
                         break;
                     }
                 }
-            })
-            .ok()?;
+            });
+        if seal.is_err() {
+            let _ = writer.join();
+            return None;
+        }
         Some(Self {
             send,
             done: recv,
             pending: 0.into(),
             spare: Default::default(),
+            _writer: WriterThread(Some(writer)),
         })
     }
     fn collect(&self, limit: u8) {
@@ -249,5 +266,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(expected, 24);
+        let listen = stack.sock.local_addr().unwrap();
+        drop(stack);
+        UdpSocket::bind(listen)
+            .await
+            .expect("writer released UDP socket");
     }
 }

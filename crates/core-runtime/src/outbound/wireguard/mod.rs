@@ -210,11 +210,24 @@ struct WgShared {
     wake: Arc<tokio::sync::Notify>,
 }
 
+#[derive(Debug)]
+struct WgTask {
+    shared: Arc<WgShared>,
+    stop: Option<oneshot::Sender<()>>,
+    stopped: oneshot::Receiver<()>,
+}
+
+#[derive(Debug, Default)]
+struct WgRuntime {
+    task: Option<WgTask>,
+    suspended: bool,
+}
+
 /// WireGuard endpoint outbound (see module docs).
 #[derive(Debug)]
 pub struct WireGuard {
     cfg: WgConfig,
-    shared: AsyncMutex<Option<Arc<WgShared>>>,
+    runtime: AsyncMutex<WgRuntime>,
 }
 
 impl WireGuard {
@@ -425,14 +438,23 @@ impl WireGuard {
                 udp_timeout,
                 awg,
             },
-            shared: AsyncMutex::new(None),
+            runtime: AsyncMutex::default(),
         })
     }
 
     async fn shared(&self) -> io::Result<Arc<WgShared>> {
-        let mut guard = self.shared.lock().await;
-        if let Some(shared) = guard.as_ref() {
-            return Ok(Arc::clone(shared));
+        let mut runtime = self.runtime.lock().await;
+        if runtime.suspended {
+            return Err(io::Error::other(
+                "wireguard: endpoint was replaced during reload",
+            ));
+        }
+        self.start_locked(&mut runtime)
+    }
+
+    fn start_locked(&self, runtime: &mut WgRuntime) -> io::Result<Arc<WgShared>> {
+        if let Some(task) = &runtime.task {
+            return Ok(Arc::clone(&task.shared));
         }
         let sock =
             bind_network_udp(false, self.cfg.listen_port, self.cfg.routing_mark).map_err(|e| {
@@ -460,6 +482,8 @@ impl WireGuard {
             ));
         }
         let (tx, rx) = mpsc::channel(CMD_QUEUE);
+        let (stop, stop_signal) = oneshot::channel();
+        let (finished, stopped) = oneshot::channel();
         let wake = Arc::new(tokio::sync::Notify::new());
         let receive_feedback = (handoff::adaptive_enabled(
             self.cfg.awg.is_some(),
@@ -486,7 +510,14 @@ impl WireGuard {
         });
         let cfg = Arc::new(self.cfg.clone());
         let task = async move {
-            if let Err(e) = run(
+            // A dropped endpoint can still have live flows. Only an explicit
+            // stop request interrupts those flows and releases the sockets.
+            let stop_requested = async {
+                if stop_signal.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let engine = run(
                 cfg,
                 Arc::new(sock),
                 sock_v6,
@@ -494,11 +525,16 @@ impl WireGuard {
                 wake,
                 receive_feedback,
                 threaded_upload,
-            )
-            .await
-            {
+            );
+            let result = tokio::select! {
+                biased;
+                _ = stop_requested => Ok(()),
+                result = engine => result,
+            };
+            if let Err(e) = result {
                 logging::error(format_args!("wireguard stack exited: {e}"));
             }
+            let _ = finished.send(());
         };
         if threaded_upload {
             std::thread::Builder::new()
@@ -507,8 +543,43 @@ impl WireGuard {
         } else {
             tokio::spawn(task);
         }
-        *guard = Some(Arc::clone(&shared));
+        runtime.task = Some(WgTask {
+            shared: Arc::clone(&shared),
+            stop: Some(stop),
+            stopped,
+        });
         Ok(shared)
+    }
+
+    pub(crate) fn listen_port(&self) -> u16 {
+        self.cfg.listen_port
+    }
+
+    pub(crate) async fn suspend_listener(&self) {
+        let mut runtime = self.runtime.lock().await;
+        runtime.suspended = true;
+        Self::stop_locked(&mut runtime).await;
+    }
+
+    async fn stop_locked(runtime: &mut WgRuntime) {
+        if let Some(task) = &mut runtime.task {
+            if let Some(stop) = task.stop.take() {
+                let _ = stop.send(());
+            }
+            let _ = (&mut task.stopped).await;
+            runtime.task = None;
+        }
+    }
+
+    pub(crate) async fn restore_listener(&self) -> io::Result<()> {
+        let mut runtime = self.runtime.lock().await;
+        if runtime.suspended {
+            // The original stop may have been cancelled while awaiting exit.
+            Self::stop_locked(&mut runtime).await;
+            runtime.suspended = false;
+            self.start_locked(&mut runtime)?;
+        }
+        Ok(())
     }
 
     pub async fn start_listen(&self) -> io::Result<()> {
