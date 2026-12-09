@@ -1,5 +1,4 @@
 pub mod block;
-pub mod chain;
 pub mod dial;
 pub mod direct;
 pub mod hysteria2;

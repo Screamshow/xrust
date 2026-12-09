@@ -1,6 +1,9 @@
 use std::io::Read;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use core_runtime::inbound::Target;
+use core_runtime::route::{ConnContext, rule_set::RuleSet};
 use serde_json::{Map, Value};
 
 fn flag_value(args: &[String], short: &str, long: &str) -> Option<String> {
@@ -124,7 +127,7 @@ fn cmd_rule_set_compile(args: &[String]) -> Result<(), String> {
     let value: Value =
         serde_json::from_str(&text).map_err(|e| format!("rule-set: parse source: {e}"))?;
     let version = match value.get("version") {
-        Some(Value::Number(number)) => number.as_u64().unwrap_or(0) as u8,
+        Some(Value::Number(number)) => checked_version(number)?,
         Some(Value::Null) | None => 0,
         Some(other) => {
             return Err(format!(
@@ -133,7 +136,7 @@ fn cmd_rule_set_compile(args: &[String]) -> Result<(), String> {
             ));
         }
     };
-    if version == 0 || version > core_config::srs::VERSION_CURRENT {
+    if version == 0 {
         return Err(format!("rule-set: unknown rule-set version: {version}"));
     }
     let output = explicit.unwrap_or_else(|| {
@@ -262,7 +265,7 @@ struct MatchArgs {
     source: String,
     format: Option<String>,
     domain: Option<String>,
-    ip: Option<String>,
+    ip: Option<IpAddr>,
 }
 
 fn parse_match_args(args: &[String]) -> Result<MatchArgs, String> {
@@ -328,7 +331,7 @@ fn parse_match_args(args: &[String]) -> Result<MatchArgs, String> {
             return Err("rule-set match: expected [rule-set-path] [IP address/domain]".into());
         }
         let query = positional[1].clone();
-        if query.parse::<std::net::IpAddr>().is_ok() {
+        if query.parse::<IpAddr>().is_ok() {
             ip = Some(query);
         } else {
             domain = Some(query);
@@ -338,7 +341,13 @@ fn parse_match_args(args: &[String]) -> Result<MatchArgs, String> {
         source,
         format,
         domain,
-        ip,
+        ip: ip
+            .map(|address| {
+                address
+                    .parse()
+                    .map_err(|_| format!("rule-set match: invalid IP address: {address}"))
+            })
+            .transpose()?,
     })
 }
 
@@ -355,175 +364,72 @@ fn cmd_rule_set_match(args: &[String]) -> Result<(), String> {
         .format
         .as_deref()
         .map_or(data.starts_with(b"SRS"), |f| f == "binary");
-    let domain = parsed.domain.as_deref();
-    let ip = parsed.ip.as_deref();
-    if binary {
-        let rules = core_config::srs::read_for_matching(&data)?;
-        print_matches(
-            rules
-                .iter()
-                .map(|rule| decoded_rule_matches(rule, domain, ip)),
-        );
-    } else {
-        let text =
-            String::from_utf8(data).map_err(|_| "rule-set: source is not utf-8".to_string())?;
-        let value: Value =
-            serde_json::from_str(&text).map_err(|e| format!("rule-set: parse source: {e}"))?;
-        let rules = value
-            .get("rules")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice);
-        print_matches(rules.iter().map(|rule| rule_matches(rule, domain, ip)));
+    let ctx = match_context(parsed.domain, parsed.ip);
+    let matches =
+        if binary {
+            let rules = core_config::srs::read_for_matching(&data)?;
+            matching_indices(rules.into_iter().map(|rule| {
+                RuleSet::from_srs_rules(Vec::new(), vec![rule]).map(|set| set.matches_query(&ctx))
+            }))
+        } else {
+            let text =
+                String::from_utf8(data).map_err(|_| "rule-set: source is not utf-8".to_string())?;
+            let mut value: Value =
+                serde_json::from_str(&text).map_err(|e| format!("rule-set: parse source: {e}"))?;
+            let rules = match value.get_mut("rules").map(Value::take) {
+                Some(Value::Array(rules)) => rules,
+                Some(other) => {
+                    return Err(format!(
+                        "rule-set: rules must be an array, got {}",
+                        json_kind(&other)
+                    ));
+                }
+                None => Vec::new(),
+            };
+            matching_indices(rules.into_iter().map(|rule| {
+                RuleSet::new(Vec::new(), vec![rule]).map(|set| set.matches_query(&ctx))
+            }))
+        }?;
+    if matches.is_empty() {
+        println!("no match");
+    }
+    for index in matches {
+        println!("[{index}] match");
     }
     Ok(())
 }
 
-fn print_matches(matches: impl Iterator<Item = bool>) {
-    let mut found = false;
+fn match_context(domain: Option<String>, ip: Option<IpAddr>) -> ConnContext {
+    let mut ctx = ConnContext::default();
+    if let Some(ip) = ip {
+        let address = SocketAddr::new(ip, 0);
+        ctx.source = address;
+        ctx.destination = Target::Ip(address);
+        ctx.domain = domain;
+    } else if let Some(domain) = domain {
+        ctx.destination = Target::Domain(domain, 0);
+    }
+    ctx
+}
+
+fn matching_indices(
+    matches: impl Iterator<Item = anyhow::Result<bool>>,
+) -> Result<Vec<usize>, String> {
+    let mut indices = Vec::new();
     for (index, matched) in matches.enumerate() {
-        if matched {
-            println!("[{index}] match");
-            found = true;
+        if matched.map_err(|e| format!("rule-set: rules[{index}]: {e:#}"))? {
+            indices.push(index);
         }
     }
-    if !found {
-        println!("no match");
-    }
+    Ok(indices)
 }
 
-fn decoded_rule_matches(
-    rule: &core_config::srs::DecodedRule,
-    domain: Option<&str>,
-    ip: Option<&str>,
-) -> bool {
-    if let Some(children) = &rule.children {
-        return logical_rule_matches(
-            rule.fields.get("mode").and_then(Value::as_str),
-            children
-                .iter()
-                .map(|sub| decoded_rule_matches(sub, domain, ip)),
-        );
-    }
-    plain_rule_matches(&rule.fields, rule.domains.as_deref(), domain, ip)
-}
-
-fn rule_matches(rule: &Value, domain: Option<&str>, ip: Option<&str>) -> bool {
-    let Some(rule) = rule.as_object() else {
-        return false;
-    };
-    if rule.get("type").and_then(Value::as_str) == Some("logical") {
-        let rules = rule
-            .get("rules")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice);
-        return logical_rule_matches(
-            rule.get("mode").and_then(Value::as_str),
-            rules.iter().map(|sub| rule_matches(sub, domain, ip)),
-        );
-    }
-    plain_rule_matches(rule, None, domain, ip)
-}
-
-fn logical_rule_matches(mode: Option<&str>, mut matches: impl Iterator<Item = bool>) -> bool {
-    if mode == Some("or") {
-        matches.any(|matched| matched)
-    } else {
-        matches.all(|matched| matched)
-    }
-}
-
-fn plain_rule_matches(
-    rule: &Map<String, Value>,
-    compact: Option<&core_config::srs::CompactDomainRules>,
-    domain: Option<&str>,
-    ip: Option<&str>,
-) -> bool {
-    let mut matched = domain
-        .zip(compact)
-        .is_some_and(|(host, domains)| domains.matches_cli(host));
-    if let Some(domain) = domain {
-        for value in listable(rule.get("domain")) {
-            if domain == value {
-                matched = true;
-            }
-        }
-        for value in listable(rule.get("domain_suffix")) {
-            let suffix = value.trim_start_matches('.');
-            if domain == suffix
-                || domain
-                    .strip_suffix(suffix)
-                    .is_some_and(|head| head.ends_with('.'))
-            {
-                matched = true;
-            }
-        }
-        for value in listable(rule.get("domain_keyword")) {
-            if domain.contains(&value) {
-                matched = true;
-            }
-        }
-    }
-    if let Some(address) = ip.and_then(|value| rule_ip_match(rule, value)) {
-        matched |= address;
-    }
-    if rule.get("invert") == Some(&Value::Bool(true)) {
-        return !matched;
-    }
-    matched
-}
-
-fn rule_ip_match(rule: &Map<String, Value>, ip: &str) -> Option<bool> {
-    let Ok(address) = ip.parse::<std::net::IpAddr>() else {
-        return None;
-    };
-    for field in ["ip_cidr", "source_ip_cidr"] {
-        for entry in listable(rule.get(field)) {
-            if prefix_contains(&entry, address) {
-                return Some(true);
-            }
-        }
-    }
-    Some(false)
-}
-
-/// Whether  falls inside the  CIDR.
-fn prefix_contains(prefix: &str, address: std::net::IpAddr) -> bool {
-    let Some((base, bits)) = prefix.split_once('/') else {
-        return false;
-    };
-    let (Ok(base), Ok(bits)) = (base.parse::<std::net::IpAddr>(), bits.parse::<u32>()) else {
-        return false;
-    };
-    match (base, address) {
-        (std::net::IpAddr::V4(base), std::net::IpAddr::V4(address)) => {
-            let mask = if bits >= 32 {
-                u32::MAX
-            } else {
-                u32::MAX << (32 - bits)
-            };
-            u32::from(base) & mask == u32::from(address) & mask
-        }
-        (std::net::IpAddr::V6(base), std::net::IpAddr::V6(address)) => {
-            let mask = if bits >= 128 {
-                u128::MAX
-            } else {
-                u128::MAX << (128 - bits)
-            };
-            u128::from(base) & mask == u128::from(address) & mask
-        }
-        _ => false,
-    }
-}
-
-fn listable(value: Option<&Value>) -> Vec<String> {
-    match value {
-        Some(Value::String(text)) => vec![text.clone()],
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|item| item.as_str().map(str::to_string))
-            .collect(),
-        _ => Vec::new(),
-    }
+fn checked_version(number: &serde_json::Number) -> Result<u8, String> {
+    number
+        .as_u64()
+        .filter(|&value| value <= u64::from(core_config::srs::VERSION_CURRENT))
+        .map(|value| value as u8)
+        .ok_or_else(|| format!("rule-set: unknown rule-set version: {number}"))
 }
 
 fn json_kind(value: &Value) -> &'static str {
@@ -555,10 +461,10 @@ fn cmd_rule_set_format(args: &[String]) -> Result<(), String> {
             String::from_utf8(data).map_err(|_| "rule-set: source is not utf-8".to_string())?;
         let value: Value =
             serde_json::from_str(&text).map_err(|e| format!("rule-set: parse source: {e}"))?;
-        let version = value
-            .get("version")
-            .and_then(Value::as_u64)
-            .unwrap_or(core_config::srs::VERSION_CURRENT as u64) as u8;
+        let version = match value.get("version") {
+            Some(Value::Number(number)) => checked_version(number)?,
+            _ => core_config::srs::VERSION_CURRENT,
+        };
         let rules = value
             .get("rules")
             .and_then(Value::as_array)
@@ -586,28 +492,29 @@ fn cmd_rule_set_upgrade(args: &[String]) -> Result<(), String> {
         .ok_or("rule-set upgrade: missing [rule-set-path]")?
         .clone();
     let data = read_input(&path)?;
-    let (version, rules) = if data.starts_with(b"SRS") {
-        core_config::srs::read_with_version(&data)?
+    let rules = if data.starts_with(b"SRS") {
+        core_config::srs::read(&data)?
     } else {
         let text =
             String::from_utf8(data).map_err(|_| "rule-set: source is not utf-8".to_string())?;
         let value: Value =
             serde_json::from_str(&text).map_err(|e| format!("rule-set: parse source: {e}"))?;
-        let version = value.get("version").and_then(Value::as_u64).unwrap_or(0) as u8;
+        let version = match value.get("version") {
+            Some(Value::Number(number)) => checked_version(number)?,
+            _ => 0,
+        };
         if version == 0 {
             return Err("rule-set: missing rule-set version".to_string());
         }
-        let rules = value
+        value
             .get("rules")
             .and_then(Value::as_array)
             .cloned()
-            .unwrap_or_default();
-        (version, rules)
+            .unwrap_or_default()
     };
     let text = serde_json::to_string_pretty(&document(core_config::srs::VERSION_CURRENT, rules))
         .map_err(|e| format!("rule-set: encode json: {e}"))?;
     println!("{text}");
-    let _ = version;
     Ok(())
 }
 
@@ -664,7 +571,7 @@ mod tests {
         }
         for address in ["192.0.2.1", "2001:db8::1"] {
             let parsed = parse_match_args(&args(&["list.srs", address])).unwrap();
-            assert_eq!(parsed.ip.as_deref(), Some(address));
+            assert_eq!(parsed.ip, Some(address.parse().unwrap()));
             assert!(parsed.domain.is_none());
         }
         let legacy = parse_match_args(&args(&["list.srs", "--domain", "example.com"])).unwrap();
@@ -682,6 +589,7 @@ mod tests {
             vec!["list.srs", "example.com", "extra"],
             vec!["list.srs", "example.com", "--domain", "example.com"],
             vec!["--unknown", "list.srs", "example.com"],
+            vec!["list.srs", "--ip", "example.com"],
         ] {
             assert!(parse_match_args(&args(&values)).is_err(), "{values:?}");
         }
@@ -706,15 +614,6 @@ mod tests {
         ] {
             cmd_rule_set_match(&args(&["--format", "binary", path, query])).unwrap();
         }
-        let rules = value["rules"].as_array().unwrap();
-        assert!(rule_matches(&rules[0], Some("example.com"), None));
-        assert!(!rule_matches(
-            &rules[0],
-            Some("forkop-validation.invalid"),
-            None
-        ));
-        assert!(rule_matches(&rules[1], None, Some("2001:db8::1")));
-        assert!(!rule_matches(&rules[1], None, Some("198.51.100.1")));
         std::fs::write(path, b"SRS\x03broken").unwrap();
         assert!(
             cmd_rule_set_match(&args(&[
@@ -729,6 +628,62 @@ mod tests {
         assert!(cmd_rule_set_match(&args(&["--format", "binary", path, "example.com"])).is_err());
         cmd_rule_set_match(&args(&["--format", "source", path, "example.com"])).unwrap();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn source_and_binary_match_regex_inversion_and_default_routes() {
+        let value = serde_json::json!({"version": 3, "rules": [
+            {"domain_regex": ["^cdn[0-9]+[.]example[.]com$"]},
+            {"type": "logical", "mode": "and", "invert": true, "rules": [
+                {"domain": ["www.example.com"]}, {"domain_suffix": ["example.com"]}
+            ]},
+            {"ip_cidr": ["0.0.0.0/0"]},
+            {"ip_cidr": ["::/0"]},
+            {"source_ip_cidr": ["0.0.0.0/0"]},
+            {"network": ["tcp"]},
+            {"type": "logical", "mode": "and", "rules": [
+                {"domain_suffix": ["example.com"]}, {"source_ip_cidr": ["0.0.0.0/0"]}
+            ]},
+            {"domain_suffix": [".dotted.test"]}
+        ]});
+        let binary = core_config::srs::compile(&value, 3).unwrap();
+        for (domain, ip, expected) in [
+            (Some("CDN7.example.com"), None, &[0, 1][..]),
+            (Some("www.example.com"), None, &[][..]),
+            (Some("dotted.test"), None, &[1][..]),
+            (Some("sub.dotted.test"), None, &[1, 7][..]),
+            (None, Some("192.0.2.1"), &[1, 2, 4][..]),
+            (None, Some("2001:db8::1"), &[1, 3][..]),
+            (Some("www.example.com"), Some("192.0.2.1"), &[2, 4, 6][..]),
+        ] {
+            let ctx = match_context(domain.map(str::to_owned), ip.map(|ip| ip.parse().unwrap()));
+            let source = matching_indices(value["rules"].as_array().unwrap().iter().map(|rule| {
+                RuleSet::new(Vec::new(), vec![rule.clone()]).map(|set| set.matches_query(&ctx))
+            }));
+            let binary = matching_indices(
+                core_config::srs::read_for_matching(&binary)
+                    .unwrap()
+                    .into_iter()
+                    .map(|rule| {
+                        RuleSet::from_srs_rules(Vec::new(), vec![rule])
+                            .map(|set| set.matches_query(&ctx))
+                    }),
+            );
+            assert_eq!(source.unwrap(), expected);
+            assert_eq!(binary.unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn source_versions_are_validated_before_narrowing() {
+        for version in [257, 259, -1, i64::MAX] {
+            let number = serde_json::Number::from(version);
+            assert_eq!(
+                checked_version(&number).unwrap_err(),
+                format!("rule-set: unknown rule-set version: {version}")
+            );
+        }
+        assert_eq!(checked_version(&serde_json::Number::from(1)).unwrap(), 1);
     }
 
     #[test]

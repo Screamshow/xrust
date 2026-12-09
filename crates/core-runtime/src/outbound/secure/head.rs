@@ -25,16 +25,17 @@ use tokio::io::AsyncWrite;
 enum State {
     /// Not written yet; joins the first payload, or goes alone at the deadline.
     Waiting(Vec<u8>),
-    /// On its way: `buf[pos..]` is left, and `claimed` bytes of it are the
-    /// caller's payload (0 when the head went alone).
+    /// Accepted head and first payload. Only `buf[pos..]` is still queued.
     Writing {
         buf: Vec<u8>,
         pos: usize,
-        claimed: usize,
+        standalone: bool,
     },
     /// Written, or dropped because the client left first: every call passes
     /// straight through.
     Done,
+    /// An incomplete request cannot be retried on the same connection.
+    Failed,
 }
 
 pub(crate) struct PendingHead {
@@ -72,39 +73,65 @@ impl PendingHead {
         }
     }
 
-    /// Write out the head in flight; ready with the payload bytes it carried.
-    fn poll_head<S>(&mut self, inner: &mut S, cx: &mut Context<'_>) -> Poll<io::Result<usize>>
+    /// Drain the accepted head and payload before the next write or flush.
+    fn poll_head<S>(&mut self, inner: &mut S, cx: &mut Context<'_>) -> Poll<io::Result<()>>
     where
         S: AsyncWrite + Unpin + ?Sized,
     {
-        let State::Writing { buf, pos, claimed } = &mut self.state else {
-            return Poll::Ready(Ok(0));
+        if matches!(self.state, State::Failed) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let State::Writing {
+            buf,
+            pos,
+            standalone,
+        } = &mut self.state
+        else {
+            return Poll::Ready(Ok(()));
         };
         while *pos < buf.len() {
-            let n = ready!(Pin::new(&mut *inner).poll_write(cx, &buf[*pos..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            let result = match ready!(Pin::new(&mut *inner).poll_write(cx, &buf[*pos..])) {
+                Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+                result => result,
+            };
+            match result {
+                Ok(n) => *pos += n,
+                Err(error) => {
+                    self.state = State::Failed;
+                    self.wake_reader();
+                    return Poll::Ready(Err(error));
+                }
             }
-            *pos += n;
         }
-        let claimed = *claimed;
+        self.flush_head |= *standalone;
         self.state = State::Done;
+        self.wake_reader();
+        Poll::Ready(Ok(()))
+    }
+
+    fn start_write(&mut self, buf: Vec<u8>, standalone: bool) {
+        self.state = State::Writing {
+            buf,
+            pos: 0,
+            standalone,
+        };
         self.deadline = None;
+        if !standalone {
+            self.wake_reader();
+        }
+    }
+
+    fn wake_reader(&mut self) {
         if let Some(reader) = self.waiting_reader.take() {
             reader.wake();
         }
-        Poll::Ready(Ok(claimed))
     }
 
     /// Send the head without a payload: the wait is over.
     pub(crate) fn start_alone(&mut self) {
         if let State::Waiting(head) = &mut self.state {
             let buf = std::mem::take(head);
-            self.state = State::Writing {
-                buf,
-                pos: 0,
-                claimed: 0,
-            };
+            self.start_write(buf, true);
         }
     }
 
@@ -114,9 +141,7 @@ impl PendingHead {
         if matches!(self.state, State::Waiting(_)) {
             self.state = State::Done;
             self.deadline = None;
-            if let Some(reader) = self.waiting_reader.take() {
-                reader.wake();
-            }
+            self.wake_reader();
         }
     }
 
@@ -143,10 +168,13 @@ impl PendingHead {
                     }
                     self.start_alone();
                 }
-                State::Writing { claimed: 0, .. } => {
+                State::Writing {
+                    standalone: true, ..
+                } => {
+                    self.waiting_reader = Some(cx.waker().clone());
                     ready!(self.poll_head(inner, cx))?;
-                    self.flush_head = true;
                 }
+                State::Failed => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
                 // a write is carrying the head with its payload: that write
                 // finishes it, and reading meanwhile is fine
                 _ => break,
@@ -168,34 +196,23 @@ impl PendingHead {
     where
         S: AsyncWrite + Unpin + ?Sized,
     {
-        loop {
-            match &mut self.state {
-                State::Done => return Pin::new(&mut *inner).poll_write(cx, buf),
-                State::Waiting(head) => {
-                    if buf.is_empty() {
-                        return Poll::Ready(Ok(0));
-                    }
-                    let take = buf
-                        .len()
-                        .min(self.first_write.saturating_sub(head.len()).max(1));
-                    let mut joined = std::mem::take(head);
-                    joined.extend_from_slice(&buf[..take]);
-                    self.state = State::Writing {
-                        buf: joined,
-                        pos: 0,
-                        claimed: take,
-                    };
-                }
-                State::Writing { .. } => {
-                    let claimed = ready!(self.poll_head(inner, cx))?;
-                    if claimed > 0 {
-                        // this write's payload went out with the head
-                        return Poll::Ready(Ok(claimed));
-                    }
-                    // the head went alone; `buf` follows it as usual
-                }
-            }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
+        if let State::Waiting(head) = &mut self.state {
+            let take = buf
+                .len()
+                .min(self.first_write.saturating_sub(head.len()).max(1));
+            let mut joined = std::mem::take(head);
+            joined.extend_from_slice(&buf[..take]);
+            self.start_write(joined, false);
+            if let Poll::Ready(Err(error)) = self.poll_head(inner, cx) {
+                return Poll::Ready(Err(error));
+            }
+            return Poll::Ready(Ok(take));
+        }
+        ready!(self.poll_head(inner, cx))?;
+        Pin::new(&mut *inner).poll_write(cx, buf)
     }
 
     pub(crate) fn poll_flush<S>(
@@ -206,11 +223,10 @@ impl PendingHead {
     where
         S: AsyncWrite + Unpin + ?Sized,
     {
-        if matches!(self.state, State::Writing { claimed: 0, .. }) {
-            ready!(self.poll_head(inner, cx))?;
-        }
+        ready!(self.poll_head(inner, cx))?;
+        ready!(Pin::new(&mut *inner).poll_flush(cx))?;
         self.flush_head = false;
-        Pin::new(&mut *inner).poll_flush(cx)
+        Poll::Ready(Ok(()))
     }
 
     /// Before a shutdown: a head still waiting for its payload is dropped, one
@@ -224,10 +240,7 @@ impl PendingHead {
         S: AsyncWrite + Unpin + ?Sized,
     {
         self.abandon();
-        if matches!(self.state, State::Writing { .. }) {
-            ready!(self.poll_head(inner, cx))?;
-        }
-        Poll::Ready(Ok(()))
+        self.poll_head(inner, cx)
     }
 }
 
@@ -239,6 +252,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use std::task::Wake;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     struct WakeCount(AtomicUsize);
     impl Wake for WakeCount {
@@ -263,5 +277,46 @@ mod tests {
         ));
         assert_eq!(reader.0.load(Ordering::SeqCst), 1);
         assert!(head.poll_before_read(&mut io, &mut rcx).is_ready());
+    }
+
+    #[tokio::test]
+    async fn a_pending_head_write_does_not_consume_the_next_buffer() {
+        for retry in [false, true] {
+            let (mut io, mut peer) = tokio::io::duplex(4);
+            let mut head = PendingHead::new(b"head".to_vec(), Duration::from_secs(60), 1024);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                head.poll_write(&mut io, &mut cx, b"first"),
+                Poll::Ready(Ok(5))
+            ));
+            assert!(head.poll_write(&mut io, &mut cx, b"discarded").is_pending());
+
+            let (_, received) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(
+                    async {
+                        if retry {
+                            let n = std::future::poll_fn(|cx| head.poll_write(&mut io, cx, b"x"))
+                                .await?;
+                            assert_eq!(n, 1);
+                            std::future::poll_fn(|cx| head.poll_flush(&mut io, cx)).await?;
+                        } else {
+                            std::future::poll_fn(|cx| head.poll_before_shutdown(&mut io, cx))
+                                .await?;
+                        }
+                        io.shutdown().await
+                    },
+                    async {
+                        let mut received = Vec::new();
+                        peer.read_to_end(&mut received).await?;
+                        Ok(received)
+                    }
+                )
+            })
+            .await
+            .expect("the accepted head and its payload should drain")
+            .unwrap();
+            let expected: &[u8] = if retry { b"headfirstx" } else { b"headfirst" };
+            assert_eq!(received.as_slice(), expected);
+        }
     }
 }

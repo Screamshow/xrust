@@ -12,7 +12,7 @@ use tokio::net::TcpStream;
 
 use crate::clash_state;
 use crate::logging;
-use crate::route::{ConnContext, Decision, Router, hijack_dns};
+use crate::route::{ConnContext, Decision, Router, hijack_routed_dns};
 
 pub mod direct;
 #[cfg(any(feature = "server-inbounds", test))]
@@ -546,19 +546,19 @@ pub fn clash_meta(
     let host = clash_host(ctx);
     let mut chains = Vec::new();
     let mut index = Some(outbound_index);
+    let inner = router.inner();
     // expand selector groups into their selected member (one level, like the
     // reference chain display for group proxies)
     for _ in 0..8 {
         let Some(current) = index else { break };
-        let inner = router.inner();
         let Some((_, tag, outbound)) = inner.outbound_table().find(|(i, _, _)| *i == current)
         else {
             break;
         };
         chains.push(tag.to_string());
         index = match outbound {
-            crate::route::Outbound::Selector(selector) => router.index_of(selector.now()),
-            crate::route::Outbound::Urltest(urltest) => router.index_of(urltest.now()),
+            crate::route::Outbound::Selector(selector) => inner.index_of(selector.now()),
+            crate::route::Outbound::Urltest(urltest) => inner.index_of(urltest.now()),
             _ => None,
         };
     }
@@ -691,6 +691,7 @@ where
             {
                 if !prefix.is_empty() {
                     upstream.write_all(&prefix).await?;
+                    upstream.flush().await?;
                     if let Some(tracker) = tracker {
                         tracker.add_upload(prefix.len() as u64);
                     }
@@ -767,6 +768,7 @@ where
             if client_raw_tcp(&client).is_some() && vision_splice_candidate(&mut upstream) {
                 if !prefix.is_empty() {
                     upstream.write_all(&prefix).await?;
+                    upstream.flush().await?;
                     if let Some(tracker) = tracker {
                         tracker.add_upload(prefix.len() as u64);
                     }
@@ -779,6 +781,7 @@ where
 
             if !prefix.is_empty() {
                 upstream.write_all(&prefix).await?;
+                upstream.flush().await?;
                 if let Some(tracker) = tracker {
                     tracker.add_upload(prefix.len() as u64);
                 }
@@ -1785,21 +1788,22 @@ pub(crate) async fn drive_framed(
     router: &Arc<Router>,
 ) -> io::Result<()> {
     let mut ctx = ConnContext::new(tag, peer, destination, "tcp");
-    let decision = match router.route(&mut client, &mut ctx).await {
-        Ok(decision) => decision,
-        Err(err) => return Err(err),
-    };
+    let generation = router.generation();
+    let decision = generation
+        .scope(router.route(&mut client, &mut ctx))
+        .await?;
     match decision {
         Decision::HijackDns => {
             logging::info(format_args!(
                 "inbound {tag} {peer} HIJACK-DNS {}",
                 ctx.destination
             ));
-            hijack_dns(&mut client, &ctx).await
+            hijack_routed_dns(&mut client, &ctx, router, generation).await
         }
         Decision::Outbound(idx) => {
             let dest = ctx.destination.clone();
-            let (conn, tracker) = connect_tracked(router, idx, &ctx).await?;
+            let (conn, tracker) = generation.scope(connect_tracked(router, idx, &ctx)).await?;
+            drop(generation);
             logging::info(format_args!("inbound {tag} {peer} CONNECT {dest}"));
 
             pump_conn_tracked_owned(

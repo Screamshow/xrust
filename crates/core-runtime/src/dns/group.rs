@@ -300,11 +300,11 @@ impl Group {
             let results = results.clone();
             let query = query.to_vec();
             let tag = tag.clone();
-            tokio::spawn(async move {
+            tokio::spawn(crate::route::inherit_generation(async move {
                 let started = Instant::now();
                 let result = members.exchange(tag.clone(), query).await;
                 let _ = results.send((tag, result, started.elapsed())).await;
-            });
+            }));
         }
         drop(results);
         let group = Arc::clone(self);

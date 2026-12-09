@@ -9,10 +9,11 @@ use tokio::sync::Mutex;
 
 use serde_json::Value;
 
-use super::super::cache_file::{BUCKET_RULE_SET, SharedCacheFile, saved_binary};
+use super::super::cache_file::{SharedCacheFile, saved_binary};
 use super::super::http_client::HttpClient;
 use super::super::logging;
 use super::rule_set::{RuleSet, RuleSetSource};
+use super::rule_set_cache::CacheWrites;
 use crate::route::Router;
 
 /// `sha256` over the (tag-expanded) URL, as the reference keys the cache.
@@ -161,23 +162,26 @@ impl RemoteRuleSet {
             || self.spec.format.as_deref() == Some("tsrs")
     }
 
-    fn publish_mmap(
+    fn stage_mmap(
         &self,
         path: &std::path::Path,
         bytes: &[u8],
         downloaded: bool,
+        writes: &mut CacheWrites,
     ) -> io::Result<crate::route::mmap_set::MmapRuleSet> {
-        write_tsrs_if_changed(path, bytes)?;
-        let set = crate::route::mmap_set::MmapRuleSet::open_with_mode(path, self.spec.mode)?;
-        if set.raw_bytes() != bytes {
-            return Err(io::Error::other("mmap cache changed during publication"));
-        }
+        let mut files = if writes.is_deferred() {
+            CacheWrites::preparing()
+        } else {
+            CacheWrites::default()
+        };
+        let set = files.prepare_mmap(path, bytes, self.spec.mode)?;
         if downloaded {
             let mut record = [0u8; 64];
             record[..32].copy_from_slice(&url_hash(&self.spec.url));
             record[32..].copy_from_slice(&sha256_digest(bytes));
-            write_tsrs_if_changed(&provenance_path(path), &record)?;
+            files.write(&provenance_path(path), &record)?;
         }
+        writes.append(&mut files);
         Ok(set)
     }
 
@@ -188,6 +192,7 @@ impl RemoteRuleSet {
         rules: &[Value],
         cache_path: &std::path::Path,
         downloaded: bool,
+        writes: &mut CacheWrites,
     ) -> io::Result<Option<crate::route::mmap_set::MmapRuleSet>> {
         if !crate::route::mmap_keeps(rules, &self.tags) {
             return Ok(None);
@@ -196,29 +201,16 @@ impl RemoteRuleSet {
         let bytes = compiler
             .compile(rules)
             .map_err(|e| io::Error::other(format!("compile tsrs: {e}")))?;
-        self.publish_mmap(cache_path, &bytes, downloaded).map(Some)
+        self.stage_mmap(cache_path, &bytes, downloaded, writes)
+            .map(Some)
     }
 
     /// After the set has moved from mmap to memory rules, drop its `.tsrs` so
     /// a restart does not restore the old rules. Only call this once the new
     /// rules are in place: a failed update must keep the working file.
-    fn remove_stale_tsrs(&self, cache_path: &std::path::Path) {
-        let _ = std::fs::remove_file(provenance_path(cache_path));
-        if !cache_path.exists() {
-            return;
-        }
-        match std::fs::remove_file(cache_path) {
-            Ok(()) => logging::info(format_args!(
-                "removed mmap cache {} of rule-set {}",
-                cache_path.display(),
-                self.tag()
-            )),
-            Err(error) => logging::warn(format_args!(
-                "remove mmap cache {} of rule-set {}: {error}",
-                cache_path.display(),
-                self.tag()
-            )),
-        }
+    fn remove_stale_tsrs(cache_path: &std::path::Path, writes: &mut CacheWrites) {
+        writes.remove(provenance_path(cache_path));
+        writes.remove(cache_path.to_owned());
     }
 
     /// `RemoteRuleSet.StartContext`: cache file, then initial path, then the
@@ -227,6 +219,18 @@ impl RemoteRuleSet {
         &mut self,
         router: &Router,
         cache: Option<&SharedCacheFile>,
+    ) -> io::Result<()> {
+        let mut writes = CacheWrites::default();
+        self.prepare_start(router, cache, &mut writes).await?;
+        writes.publish(cache);
+        Ok(())
+    }
+
+    async fn prepare_start(
+        &mut self,
+        router: &Router,
+        cache: Option<&SharedCacheFile>,
+        writes: &mut CacheWrites,
     ) -> io::Result<()> {
         let mut loaded = false;
         let tsrs_path = self.tsrs_cache_path();
@@ -262,7 +266,7 @@ impl RemoteRuleSet {
         #[allow(clippy::collapsible_if)]
         if !loaded {
             if let Some(cache) = cache {
-                match self.restore_from_cache(cache) {
+                match self.restore_from_cache(cache, writes) {
                     Ok(true) => loaded = true,
                     Ok(false) => {}
                     Err(error) => {
@@ -305,8 +309,9 @@ impl RemoteRuleSet {
                                 Ok(rules) => {
                                     let mut leaves_mmap = false;
                                     if use_mmap && let RuleSetSource::Json(rules) = &rules {
-                                        match self.compile_and_cache_mmap(rules, &tsrs_path, false)
-                                        {
+                                        match self.compile_and_cache_mmap(
+                                            rules, &tsrs_path, false, writes,
+                                        ) {
                                             Ok(Some(mmap_set)) => {
                                                 self.set.replace_mmap(Arc::new(mmap_set));
                                                 loaded = true;
@@ -324,7 +329,7 @@ impl RemoteRuleSet {
                                         match self.set.replace_source(rules) {
                                             Ok(()) => {
                                                 if leaves_mmap {
-                                                    self.remove_stale_tsrs(&tsrs_path);
+                                                    Self::remove_stale_tsrs(&tsrs_path, writes);
                                                 }
                                                 loaded = true;
                                                 logging::info(format_args!(
@@ -356,15 +361,21 @@ impl RemoteRuleSet {
             }
         }
         if !loaded {
-            self.fetch(router, true, cache).await.map_err(|error| {
-                io::Error::other(format!("initial rule-set: {}: {error}", self.tag()))
-            })?;
+            self.fetch_inner(router, cache, writes)
+                .await
+                .map_err(|error| {
+                    io::Error::other(format!("initial rule-set: {}: {error}", self.tag()))
+                })?;
         }
         Ok(())
     }
 
     /// Load a cached copy; `Ok(false)` when there is nothing usable.
-    fn restore_from_cache(&mut self, cache: &SharedCacheFile) -> io::Result<bool> {
+    fn restore_from_cache(
+        &mut self,
+        cache: &SharedCacheFile,
+        writes: &mut CacheWrites,
+    ) -> io::Result<bool> {
         let mut saved = {
             let guard = cache.lock().expect("cache file");
             let Some(raw) = guard.rule_set(self.tag().as_bytes()) else {
@@ -384,7 +395,7 @@ impl RemoteRuleSet {
             if !self.accepts_tsrs() {
                 return Ok(false);
             }
-            let set = self.publish_mmap(&self.tsrs_cache_path(), &content, true)?;
+            let set = self.stage_mmap(&self.tsrs_cache_path(), &content, true, writes)?;
             self.set.replace_mmap(Arc::new(set));
         } else {
             let rules = parse_rule_set_input(&content, self.spec.format.as_deref(), false)?;
@@ -407,7 +418,7 @@ impl RemoteRuleSet {
         Ok(true)
     }
 
-    fn save_to_cache(&self, cache: &SharedCacheFile, content: &[u8]) {
+    fn save_to_cache(&self, cache: &SharedCacheFile, content: &[u8], writes: &mut CacheWrites) {
         let saved = saved_binary::SavedBinaryRef {
             last_updated: self
                 .last_updated
@@ -419,14 +430,17 @@ impl RemoteRuleSet {
             url_hash: url_hash(&self.spec.url),
         };
         let record = saved_binary::marshal_ref(&saved);
-        let mut guard = cache.lock().expect("cache file");
-        guard.put(BUCKET_RULE_SET, self.tag().as_bytes(), record);
-        if let Err(error) = guard.flush() {
-            logging::error(format_args!("save rule-set cache: {error}"));
+        if let Err(error) = writes.put(cache, self.tag().as_bytes().to_vec(), record) {
+            logging::error(format_args!("stage rule-set cache: {error}"));
         }
     }
 
-    async fn fetch_delta(&mut self, router: &Router, path: &std::path::Path) -> io::Result<bool> {
+    async fn fetch_delta(
+        &mut self,
+        router: &Router,
+        path: &std::path::Path,
+        writes: &mut CacheWrites,
+    ) -> io::Result<bool> {
         let Some(digest) = cached_digest(path, &self.spec.url) else {
             return Ok(false);
         };
@@ -448,7 +462,7 @@ impl RemoteRuleSet {
         }
         let bytes = crate::route::mmap_set::apply_delta(&base, &response.body)
             .map_err(|error| io::Error::other(format!("apply delta: {error}")))?;
-        let set = self.publish_mmap(path, &bytes, true)?;
+        let set = self.stage_mmap(path, &bytes, true, writes)?;
         self.set.replace_mmap(Arc::new(set));
         if let Some(etag) = response.header("etag") {
             self.etag = Some(etag.to_string());
@@ -467,14 +481,26 @@ impl RemoteRuleSet {
     pub async fn fetch(
         &mut self,
         router: &Router,
-        is_start: bool,
+        _is_start: bool,
         cache: Option<&SharedCacheFile>,
+    ) -> io::Result<()> {
+        let mut writes = CacheWrites::default();
+        self.fetch_inner(router, cache, &mut writes).await?;
+        writes.publish(cache);
+        Ok(())
+    }
+
+    async fn fetch_inner(
+        &mut self,
+        router: &Router,
+        cache: Option<&SharedCacheFile>,
+        writes: &mut CacheWrites,
     ) -> io::Result<()> {
         let tsrs_path = self.tsrs_cache_path();
         let use_mmap = self.spec.mmap || self.spec.mode.should_use_mmap();
 
         if use_mmap && self.spec.delta_update {
-            match self.fetch_delta(router, &tsrs_path).await {
+            match self.fetch_delta(router, &tsrs_path, writes).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err(error) => logging::debug(format_args!(
@@ -497,8 +523,8 @@ impl RemoteRuleSet {
             200 => {}
             304 => {
                 self.last_updated = Some(std::time::SystemTime::now());
-                if let Some(cache) = cache {
-                    self.touch_cache(cache);
+                if cache.is_some() {
+                    self.touch_cache(writes);
                 }
                 logging::info(format_args!("update rule-set {}: not modified", self.tag()));
                 return Ok(());
@@ -507,7 +533,6 @@ impl RemoteRuleSet {
                 return Err(io::Error::other(format!("unexpected status: {status}")));
             }
         }
-        let _ = is_start;
 
         // A TSRS body is taken as-is only by a set that opted into it (`mmap`
         // or `format: tsrs`). The reference has no such format, so for a
@@ -519,7 +544,7 @@ impl RemoteRuleSet {
             ));
         }
         if response.body.starts_with(b"TSRS") {
-            let mmap_set = self.publish_mmap(&tsrs_path, &response.body, true)?;
+            let mmap_set = self.stage_mmap(&tsrs_path, &response.body, true, writes)?;
             self.set.replace_mmap(Arc::new(mmap_set));
             logging::info(format_args!(
                 "updated rule-set {} via TSRS binary",
@@ -529,7 +554,7 @@ impl RemoteRuleSet {
             let rules =
                 parse_rule_set_input(&response.body, self.spec.format.as_deref(), use_mmap)?;
             if use_mmap && let RuleSetSource::Json(source) = &rules {
-                match self.compile_and_cache_mmap(source, &tsrs_path, true) {
+                match self.compile_and_cache_mmap(source, &tsrs_path, true, writes) {
                     Ok(Some(mmap_set)) => {
                         self.set.replace_mmap(Arc::new(mmap_set));
                         logging::info(format_args!(
@@ -542,7 +567,7 @@ impl RemoteRuleSet {
                         // compile the memory rules first: a failed update keeps
                         // the current rules and the working TSRS file
                         self.set.replace_source(rules).map_err(io::Error::other)?;
-                        self.remove_stale_tsrs(&tsrs_path);
+                        Self::remove_stale_tsrs(&tsrs_path, writes);
                     }
                     Err(e) => {
                         logging::warn(format_args!(
@@ -562,21 +587,21 @@ impl RemoteRuleSet {
         }
         self.last_updated = Some(std::time::SystemTime::now());
         if let Some(cache) = cache {
-            self.save_to_cache(cache, &response.body);
+            self.save_to_cache(cache, &response.body, writes);
         }
         logging::info(format_args!("updated rule-set {}", self.tag()));
         Ok(())
     }
 
     /// 304 keeps the content; only the timestamp moves (reference behaviour).
-    fn touch_cache(&self, cache: &SharedCacheFile) {
+    fn touch_cache(&self, writes: &mut CacheWrites) {
         let stamp = self
             .last_updated
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or_else(saved_binary::now_unix);
-        cache.lock().expect("cache file").touch_rule_set(
-            self.tag().as_bytes(),
+        writes.touch(
+            self.tag().as_bytes().to_vec(),
             url_hash(&self.spec.url),
             stamp,
         );
@@ -587,11 +612,17 @@ impl RemoteRuleSet {
 #[derive(Debug, Default)]
 pub struct RemoteRegistry {
     sets: Vec<Arc<Mutex<RemoteRuleSet>>>,
+    retired: Arc<std::sync::Mutex<bool>>,
+}
+
+pub(crate) struct PreparedRemotes {
+    writes: CacheWrites,
+    recovering: Vec<Arc<Mutex<RemoteRuleSet>>>,
 }
 
 impl RemoteRegistry {
     pub fn new() -> Self {
-        Self { sets: Vec::new() }
+        Self::default()
     }
 
     pub fn push(&mut self, set: RemoteRuleSet) {
@@ -619,22 +650,68 @@ impl RemoteRegistry {
         cache: Option<&SharedCacheFile>,
         soft: bool,
     ) -> anyhow::Result<()> {
+        let prepared = self.prepare_all_with(router, cache, soft).await?;
+        self.finish_preparation(prepared, router, cache);
+        Ok(())
+    }
+
+    pub(crate) async fn prepare_all(
+        &self,
+        router: &Router,
+        cache: Option<&SharedCacheFile>,
+    ) -> anyhow::Result<PreparedRemotes> {
+        self.prepare_all_with(router, cache, soft_start_enabled())
+            .await
+    }
+
+    async fn prepare_all_with(
+        &self,
+        router: &Router,
+        cache: Option<&SharedCacheFile>,
+        soft: bool,
+    ) -> anyhow::Result<PreparedRemotes> {
+        let mut writes = CacheWrites::preparing();
+        let mut recovering = Vec::new();
         for set in &self.sets {
-            if let Err(error) = set.lock().await.start(router, cache).await {
-                if !soft {
-                    return Err(error.into());
+            let mut next = CacheWrites::preparing();
+            match set
+                .lock()
+                .await
+                .prepare_start(router, cache, &mut next)
+                .await
+            {
+                Ok(()) => writes.append(&mut next),
+                Err(error) if soft => {
+                    logging::warn(format_args!(
+                        "{error}: starting with an empty rule-set, retrying in the background"
+                    ));
+                    recovering.push(Arc::clone(set));
                 }
-                logging::warn(format_args!(
-                    "{error}: starting with an empty rule-set, retrying in the background"
-                ));
-                router.track_background_task(spawn_recovery(
-                    Arc::clone(set),
-                    Arc::clone(router),
-                    cache.cloned(),
-                ));
+                Err(error) => return Err(error.into()),
             }
         }
-        Ok(())
+        Ok(PreparedRemotes { writes, recovering })
+    }
+
+    pub(crate) fn finish_preparation(
+        &self,
+        prepared: PreparedRemotes,
+        router: &Arc<Router>,
+        cache: Option<&SharedCacheFile>,
+    ) {
+        publish_if_active(&self.retired, prepared.writes, cache);
+        for set in prepared.recovering {
+            router.track_background_task(spawn_recovery(
+                set,
+                Arc::clone(router),
+                cache.cloned(),
+                Arc::clone(&self.retired),
+            ));
+        }
+    }
+
+    pub(crate) fn retire_cache_writes(&self) {
+        *self.retired.lock().expect("remote rule-set cache") = true;
     }
 
     /// Periodic refresh; the task ends with the process.
@@ -643,6 +720,7 @@ impl RemoteRegistry {
             let state = Arc::clone(set);
             let router = Arc::clone(&router);
             let cache = cache.clone();
+            let retired = Arc::clone(&self.retired);
             let owner = Arc::clone(&router);
             let task = tokio::spawn(async move {
                 let (delay, interval) = state
@@ -655,7 +733,8 @@ impl RemoteRegistry {
                 loop {
                     ticker.tick().await;
                     let mut guard = state.lock().await;
-                    if let Err(error) = guard.fetch(&router, false, cache.as_ref()).await {
+                    if let Err(error) = refresh(&mut guard, &router, cache.as_ref(), &retired).await
+                    {
                         logging::error(format_args!("fetch rule-set {}: {error}", guard.tag()));
                     }
                 }
@@ -665,18 +744,42 @@ impl RemoteRegistry {
     }
 }
 
+fn publish_if_active(
+    retired: &std::sync::Mutex<bool>,
+    writes: CacheWrites,
+    cache: Option<&SharedCacheFile>,
+) {
+    let retired = retired.lock().expect("remote rule-set cache");
+    if !*retired {
+        writes.publish(cache);
+    }
+}
+
+async fn refresh(
+    set: &mut RemoteRuleSet,
+    router: &Router,
+    cache: Option<&SharedCacheFile>,
+    retired: &std::sync::Mutex<bool>,
+) -> io::Result<()> {
+    let mut writes = CacheWrites::default();
+    set.fetch_inner(router, cache, &mut writes).await?;
+    publish_if_active(retired, writes, cache);
+    Ok(())
+}
+
 /// Keep fetching a set that was empty at start: the recovery ladder until one
 /// attempt lands, after which the periodic updater owns it again.
 fn spawn_recovery(
     set: Arc<Mutex<RemoteRuleSet>>,
     router: Arc<Router>,
     cache: Option<SharedCacheFile>,
+    retired: Arc<std::sync::Mutex<bool>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         for delay in RECOVERY_LADDER {
             tokio::time::sleep(delay).await;
             let mut guard = set.lock().await;
-            match guard.fetch(&router, false, cache.as_ref()).await {
+            match refresh(&mut guard, &router, cache.as_ref(), &retired).await {
                 Ok(()) => {
                     logging::info(format_args!(
                         "recovered rule-set {} after an empty start",
@@ -709,32 +812,26 @@ fn parse_rule_set_input(
     }
 }
 
-/// `ruleSet.Read` for a downloaded payload: the pinned `format` wins, then the
-/// SRS magic, then the URL/path extension (`ruleSetDefaultFormat`).
+/// Decode downloaded source JSON or SRS. TSRS tables are loaded separately
+/// after the caller has checked that the remote set accepts them.
 pub fn parse_payload(data: &[u8], format: Option<&str>) -> io::Result<Vec<Value>> {
     match format {
-        Some("source") => parse_source(data),
+        Some("source") => super::rule_set::parse_source(data),
         Some("binary") => parse_binary(data),
-        Some("tsrs") => Ok(Vec::new()),
+        Some("tsrs") | None if data.starts_with(b"TSRS") => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TSRS rule-set must be loaded through mmap",
+        )),
+        Some("tsrs") => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a TSRS rule-set body",
+        )),
         Some(other) => Err(io::Error::other(format!(
             "unknown rule-set format: {other}"
         ))),
-        None => {
-            if data.starts_with(b"TSRS") {
-                Ok(Vec::new())
-            } else if data.starts_with(b"SRS") {
-                parse_binary(data)
-            } else {
-                parse_source(data)
-            }
-        }
+        None if data.starts_with(b"SRS") => parse_binary(data),
+        None => super::rule_set::parse_source(data),
     }
-}
-
-fn parse_source(data: &[u8]) -> io::Result<Vec<Value>> {
-    let value: Value = serde_json::from_slice(data)
-        .map_err(|error| io::Error::other(format!("decode rule-set source: {error}")))?;
-    Ok(crate::route::rule_set::source_rules(value))
 }
 
 fn parse_binary(data: &[u8]) -> io::Result<Vec<Value>> {
@@ -742,66 +839,63 @@ fn parse_binary(data: &[u8]) -> io::Result<Vec<Value>> {
         .map_err(|error| io::Error::other(format!("read rule-set: {error}")))
 }
 
-/// Compare with fixed scratch space; do not duplicate a large mmap ruleset.
-pub(crate) fn file_matches(path: &std::path::Path, bytes: &[u8]) -> bool {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    if !file
-        .metadata()
-        .is_ok_and(|meta| meta.len() == bytes.len() as u64)
-    {
-        return false;
-    }
-    let mut scratch = [0u8; 8192];
-    for chunk in bytes.chunks(scratch.len()) {
-        if file.read_exact(&mut scratch[..chunk.len()]).is_err() || &scratch[..chunk.len()] != chunk
-        {
-            return false;
-        }
-    }
-    true
-}
-
-/// Atomic replacement also protects an existing mmap during reload preparation.
-pub(crate) fn write_tsrs_if_changed(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
-    if file_matches(path, bytes) {
-        return Ok(());
-    }
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    use portable_atomic::AtomicU64;
-    use std::io::Write;
-    use std::sync::atomic::Ordering;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let tmp = path.with_extension(format!(
-        "tmp-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::route::rule_set_cache::file_matches;
+
+    fn write_tsrs_if_changed(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+        let mut writes = CacheWrites::default();
+        writes.write(path, bytes)?;
+        writes.publish(None);
+        Ok(())
+    }
+
+    fn publish_mmap(
+        remote: &RemoteRuleSet,
+        path: &std::path::Path,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let mut writes = CacheWrites::default();
+        remote.stage_mmap(path, bytes, true, &mut writes)?;
+        writes.publish(None);
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_mmap_keeps_equal_bytes_across_an_old_update() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrust-rule-set-staged-inode-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("rules.tsrs");
+        let image = |host: &str| {
+            crate::route::mmap_set::RuleSetCompiler::new()
+                .compile(&[serde_json::json!({"domain": [host]})])
+                .unwrap()
+        };
+        let first = image("candidate.test");
+        let replacement = image("late-old-refresh.test");
+        let previous = remote("previous", "http://localhost/old");
+        let next = remote("next", "http://localhost/next");
+
+        publish_mmap(&previous, &path, &first).unwrap();
+        let mut writes = CacheWrites::preparing();
+        let mapping = next.stage_mmap(&path, &first, true, &mut writes).unwrap();
+        publish_mmap(&previous, &path, &replacement).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), replacement);
+        assert_eq!(mapping.raw_bytes(), first);
+        writes.publish(None);
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert_eq!(
+            cached_digest(&path, &next.spec.url),
+            Some(sha256_digest(&first))
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        drop(mapping);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn first_refresh_uses_remaining_cache_lifetime() {
@@ -932,6 +1026,89 @@ mod tests {
         assert!(error.to_string().contains("rule-set source"));
         let error = parse_payload(source.as_bytes(), Some("other")).unwrap_err();
         assert_eq!(error.to_string(), "unknown rule-set format: other");
+    }
+
+    #[test]
+    fn source_payload_requires_a_rule_set_container() {
+        for invalid in [
+            "null",
+            "[]",
+            "{}",
+            r#"{"error":"unavailable"}"#,
+            r#"{"version":3,"error":"unavailable"}"#,
+            r#"{"version":3,"rules":null,"error":"unavailable"}"#,
+            r#"{"version":3,"rules":{}}"#,
+            r#"{"rules":null}"#,
+            r#"{"rules":[false]}"#,
+            r#"{"version":256,"rules":[]}"#,
+        ] {
+            let error = parse_payload(invalid.as_bytes(), Some("source")).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{invalid}: {error}"
+            );
+        }
+        for empty in [
+            r#"{"rules":[]}"#,
+            r#"{"version":3,"rules":[]}"#,
+            r#"{"version":3,"rules":null}"#,
+            r#"{"version":3}"#,
+        ] {
+            assert!(
+                parse_payload(empty.as_bytes(), Some("source"))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let source = br#"{"rules":[{"domain":["a.test"]}],"description":"example"}"#;
+        assert_eq!(parse_payload(source, Some("source")).unwrap().len(), 1);
+        assert!(parse_payload(br#"{"rules":[]}"#, Some("tsrs")).is_err());
+        assert!(parse_payload(b"TSRS", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_remote_container_preserves_the_working_rules() {
+        let router = router().await;
+        for (format, payload) in [
+            ("source", br#"{"version":3,"rules":{}}"#.as_slice()),
+            ("tsrs", br#"{"version":3,"rules":[]}"#.as_slice()),
+        ] {
+            let (url, server) = serve(body_response(payload)).await;
+            let mut set = remote("rs", &url);
+            set.spec.format = Some(format.into());
+            set.spec.delta_update = false;
+            set.set
+                .replace_rules(vec![json!({"domain": ["working.example"]})])
+                .unwrap();
+            set.etag = Some("previous".into());
+            set.last_updated = Some(std::time::UNIX_EPOCH);
+
+            let result = set.fetch(&router, false, None).await;
+            server.abort();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert!(set.set.index().has_domain("working.example"));
+            assert_eq!(set.etag.as_deref(), Some("previous"));
+            assert_eq!(set.last_updated, Some(std::time::UNIX_EPOCH));
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_empty_remote_container_replaces_the_working_rules() {
+        let router = router().await;
+        let (url, server) = serve(body_response(br#"{"version":3,"rules":[]}"#)).await;
+        let mut set = remote("rs", &url);
+        set.spec.format = Some("source".into());
+        set.spec.delta_update = false;
+        set.set
+            .replace_rules(vec![json!({"domain": ["working.example"]})])
+            .unwrap();
+
+        let result = set.fetch(&router, false, None).await;
+        server.abort();
+        result.unwrap();
+        assert_eq!(set.set.rule_count(), 0);
+        assert!(!set.set.index().has_domain("working.example"));
     }
 
     #[tokio::test]
@@ -1262,7 +1439,7 @@ mod tests {
             if reason == "url" {
                 remote.spec.url = format!("{url}/previous");
             }
-            remote.publish_mmap(&path, &old, true).unwrap();
+            publish_mmap(&remote, &path, &old).unwrap();
             remote.spec.url = url;
             if reason == "legacy" {
                 std::fs::remove_file(provenance_path(&path)).unwrap();
@@ -1324,9 +1501,12 @@ mod tests {
             .compile(&[json!({"domain": ["kept.test"]})])
             .unwrap();
         write_tsrs_if_changed(&path, &rules).unwrap();
-        remote.save_to_cache(&cache, &rules);
+        let mut writes = CacheWrites::default();
+        remote.save_to_cache(&cache, &rules, &mut writes);
+        writes.publish(Some(&cache));
+        let mut writes = CacheWrites::default();
         remote.spec.url = "http://other.test/data.tsrs".into();
-        assert!(!remote.restore_from_cache(&cache).unwrap());
+        assert!(!remote.restore_from_cache(&cache, &mut writes).unwrap());
         assert!(!provenance_path(&path).exists());
         remote.spec.url = "http://rules.test/data.tsrs".into();
         cache.lock().unwrap().touch_rule_set(
@@ -1334,9 +1514,11 @@ mod tests {
             url_hash(&remote.spec.url),
             u64::MAX,
         );
-        assert!(remote.restore_from_cache(&cache).unwrap());
+        assert!(remote.restore_from_cache(&cache, &mut writes).unwrap());
         assert_eq!(remote.last_updated, Some(std::time::UNIX_EPOCH));
         assert!(remote.set.mmap().is_some());
+        assert!(!provenance_path(&path).exists());
+        writes.publish(Some(&cache));
         assert_eq!(
             cached_digest(&path, &remote.spec.url),
             Some(sha256_digest(&rules))
@@ -1389,7 +1571,7 @@ mod tests {
         set.spec.mmap = true;
         set.spec.delta_update = true;
         set.spec.cache_file = Some(cache_file.to_string_lossy().to_string());
-        set.publish_mmap(&cache_file, &base_tsrs, true).unwrap();
+        publish_mmap(&set, &cache_file, &base_tsrs).unwrap();
         set.start(&router, None).await.expect("start");
 
         // Verify base matches before delta

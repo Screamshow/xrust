@@ -1477,8 +1477,8 @@ pub(crate) async fn resolve_host(host: &str, port: u16) -> io::Result<SocketAddr
     if let Some(ip) = crate::dns::transport::is_ip_literal(host) {
         return Ok(SocketAddr::new(ip, port));
     }
-    if let Some(dns) = crate::dns::current() {
-        let addrs = match crate::dns::default_domain_resolver() {
+    if let Some((dns, resolver)) = crate::dns::current_policy() {
+        let addrs = match resolver {
             Some(tag) => dns.resolve_via(&tag, host).await?,
             None => dns.resolve(host).await?,
         };

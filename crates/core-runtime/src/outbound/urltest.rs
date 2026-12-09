@@ -527,7 +527,7 @@ async fn probe_once(shared: &Shared, router: &Router, member: usize, attempt: u8
             "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             shared.probe.path, shared.probe.authority
         );
-        if stream.write_all(request.as_bytes()).await.is_err() {
+        if stream.write_all(request.as_bytes()).await.is_err() || stream.flush().await.is_err() {
             return ProbeAttempt::Retry;
         }
         // One read per chunk, not one per byte: the head crosses a boxed

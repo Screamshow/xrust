@@ -28,6 +28,8 @@ pub const BUCKET_RDRC: &str = "rdrc2";
 pub const BUCKET_DNS_CACHE: &str = "dns_cache";
 pub const BUCKET_FAKEIP: &str = "fakeip";
 pub const BUCKET_CHAIN_DISABLED: &str = "chain_disabled_lx";
+pub(crate) const FAKEIP_ADDRESS_BUCKET: &str = "fakeip_address";
+pub(crate) const FAKEIP_METADATA_KEY: &[u8] = b"fakeip_metadata";
 /// sing-box stores the `cache_id` under `_id/cache_id`.
 const ID_BUCKET: &str = "_id";
 const ID_KEY: &[u8] = b"cache_id";
@@ -174,11 +176,13 @@ impl CacheFile {
                 ));
             }
             store.buckets.clear();
-            store.put(
-                ID_BUCKET,
-                ID_KEY,
-                store.options.cache_id.clone().into_bytes(),
-            );
+            let id = store.options.cache_id.clone().into_bytes();
+            store.pending = ID_KEY.len() + id.len();
+            store
+                .buckets
+                .entry(ID_BUCKET.into())
+                .or_default()
+                .insert(ID_KEY.to_vec(), id);
             store.dirty = true;
         }
         Ok(Some(store))
@@ -193,6 +197,13 @@ impl CacheFile {
             .get(bucket)
             .and_then(|entries| entries.get(key))
             .cloned()
+    }
+
+    pub(crate) fn fakeip_legacy_owner_matches(&self, prefix_metadata: &[u8]) -> bool {
+        self.buckets
+            .get(FAKEIP_ADDRESS_BUCKET)
+            .and_then(|entries| entries.get(FAKEIP_METADATA_KEY))
+            .is_some_and(|metadata| metadata.starts_with(prefix_metadata))
     }
 
     pub(crate) fn rule_set(&self, key: &[u8]) -> Option<&[u8]> {

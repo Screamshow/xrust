@@ -50,8 +50,6 @@ pub struct FingerprintStream<S: AsyncWrite + Unpin> {
     wbuf: Vec<u8>,
     /// how far into `wbuf` the socket has taken; `None` between records
     out: Option<usize>,
-    /// Plaintext length of the sealed record, independent of later input growth.
-    pending_plaintext: usize,
     /// the peer's stream ended: a read hands back nothing more
     eof: bool,
     /// our side was shut down; the peer may still be sending
@@ -125,7 +123,6 @@ impl<S: AsyncWrite + Unpin> FingerprintStream<S> {
             record_end: 0,
             wbuf: Vec::new(),
             out: None,
-            pending_plaintext: 0,
             eof: false,
             write_closed: false,
             direct_read: false,
@@ -176,48 +173,41 @@ impl<S: AsyncWrite + Unpin> FingerprintStream<S> {
     /// Write out what `wbuf` holds from `out` on.
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while let Some(pos) = self.out {
-            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.wbuf[pos..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
+            let result = match ready!(Pin::new(&mut self.inner).poll_write(cx, &self.wbuf[pos..])) {
+                Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+                result => result,
+            };
+            let n = match result {
+                Ok(n) => n,
+                Err(error) => {
+                    // Continuing the TLS sequence after a failed record could
+                    // send an alert or further data behind truncated ciphertext.
+                    self.write_closed = true;
+                    self.out = None;
+                    return Poll::Ready(Err(error));
+                }
+            };
             let pos = pos + n;
             self.out = (pos < self.wbuf.len()).then_some(pos);
         }
         Poll::Ready(Ok(()))
     }
 
-    /// Seal `parts` into one record and write it out; ready with the
-    /// plaintext it carried once the whole record is with the transport.
-    /// A record left half way out by an earlier call goes first, and its
-    /// count is what that call is owed.
+    /// Accept one record into `wbuf` and send it immediately where possible.
+    /// A poll that accepts input must report that input even if it buffers
+    /// ciphertext. Only draining an earlier record can leave a write pending.
     fn poll_seal(&mut self, cx: &mut Context<'_>, parts: &[&[u8]]) -> Poll<io::Result<usize>> {
-        loop {
-            let Some(pos) = self.out else {
-                if self.wbuf.capacity() == 0 {
-                    self.wbuf = WRITE_POOL.take();
-                }
-                self.wbuf.clear();
-                self.connection
-                    .write_record_parts_into(parts, &mut self.wbuf)?;
-                self.bytes_sent += self.wbuf.len() as u64;
-                self.out = Some(0);
-                self.pending_plaintext = parts.iter().map(|p| p.len()).sum();
-                continue;
-            };
-            match Pin::new(&mut self.inner).poll_write(cx, &self.wbuf[pos..]) {
-                Poll::Ready(Ok(n)) => {
-                    let pos = pos + n;
-                    if pos == self.wbuf.len() {
-                        self.out = None;
-                        let written = std::mem::take(&mut self.pending_plaintext);
-                        return Poll::Ready(Ok(written));
-                    }
-                    self.out = Some(pos);
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
+        if self.wbuf.capacity() == 0 {
+            self.wbuf = WRITE_POOL.take();
         }
+        self.connection
+            .write_record_parts_into(parts, &mut self.wbuf)?;
+        self.bytes_sent += self.wbuf.len() as u64;
+        self.out = Some(0);
+        if let Poll::Ready(Err(error)) = self.poll_drain(cx) {
+            return Poll::Ready(Err(error));
+        }
+        Poll::Ready(Ok(parts.iter().map(|part| part.len()).sum()))
     }
 
     /// A stream dropped without a shutdown still says close_notify, as Go's
@@ -245,7 +235,6 @@ impl<S: AsyncWrite + Unpin> FingerprintStream<S> {
         self.close_notify_sent = true;
         self.connection.close_notify_into(&mut self.wbuf)?;
         self.out = Some(0);
-        self.pending_plaintext = 0;
         Ok(())
     }
 
@@ -270,7 +259,7 @@ impl<S: AsyncWrite + Unpin> FingerprintStream<S> {
     }
 
     pub(crate) fn enable_direct_write(&mut self) -> bool {
-        if self.out.is_some() {
+        if self.out.is_some() || self.write_closed || self.close_notify_sent {
             return false;
         }
         self.direct_write = true;
@@ -444,6 +433,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FingerprintStream<S> {
             };
             if got == 0 {
                 me.eof = true;
+                if me.rpos != me.raw.len() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "TLS record ended before all bytes arrived",
+                    )));
+                }
                 return Poll::Ready(Ok(()));
             }
             // SAFETY: the reader initialised exactly `got` bytes of the spare
@@ -468,22 +463,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FingerprintStream<S> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if me.write_closed {
+        if me.write_closed || me.close_notify_sent {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if me.direct_write {
             return Pin::new(&mut me.inner).poll_write(cx, buf);
         }
-        // one record per call, so the sequence number moves with each record
-        // rather than with each call. A caller with more than a record's worth
-        // writes it in pieces: `write_record` refuses more, and the number handed
-        // back has to be what really left.
-        let room = if me.out.is_none() {
-            me.record_limit()
-        } else {
-            core_tls::record::MAX_FRAGMENT
-        };
-        let take = buf.len().min(room);
+        ready!(me.poll_drain(cx))?;
+        let take = buf.len().min(me.record_limit());
         me.poll_seal(cx, &[&buf[..take]])
     }
 
@@ -501,20 +488,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FingerprintStream<S> {
         if bufs.iter().all(|b| b.is_empty()) {
             return Poll::Ready(Ok(0));
         }
-        if me.write_closed {
+        if me.write_closed || me.close_notify_sent {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if me.direct_write {
             return Pin::new(&mut me.inner).poll_write_vectored(cx, bufs);
         }
+        ready!(me.poll_drain(cx))?;
         const MOST: usize = 16;
         let mut parts: [&[u8]; MOST] = [&[]; MOST];
         let mut count = 0;
-        let mut room = if me.out.is_none() {
-            me.record_limit()
-        } else {
-            core_tls::record::MAX_FRAGMENT
-        };
+        let mut room = me.record_limit();
         for buf in bufs {
             if count == MOST || room == 0 {
                 break;
@@ -535,9 +519,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for FingerprintStream<S> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // poll_write only returns Ready once a record is whole, so there is
-        // never a part-written record to flush around
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let me = self.get_mut();
+        ready!(me.poll_drain(cx))?;
+        Pin::new(&mut me.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -580,14 +564,15 @@ const _: () = assert!(CHUNK > 16384 + 1 + 16 + 5);
 #[cfg(test)]
 mod memory_tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    struct PauseWriteOnce {
+    struct PausedWriter {
         inner: tokio::io::DuplexStream,
-        pause: bool,
+        first_write_limit: Option<usize>,
+        pauses: usize,
     }
 
-    impl AsyncRead for PauseWriteOnce {
+    impl AsyncRead for PausedWriter {
         fn poll_read(
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
@@ -597,14 +582,17 @@ mod memory_tests {
         }
     }
 
-    impl AsyncWrite for PauseWriteOnce {
+    impl AsyncWrite for PausedWriter {
         fn poll_write(
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            if self.pause {
-                self.pause = false;
+            if let Some(limit) = self.first_write_limit.take() {
+                return Pin::new(&mut self.inner).poll_write(cx, &buf[..buf.len().min(limit)]);
+            }
+            if self.pauses > 0 {
+                self.pauses -= 1;
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
@@ -653,9 +641,9 @@ mod memory_tests {
                 .accept(peer)
                 .await
                 .unwrap();
-            let mut request = [0; 2];
+            let mut request = [0; 4];
             tls.read_exact(&mut request).await.unwrap();
-            assert_eq!(&request, b"hi");
+            assert_eq!(&request, b"hiok");
             ready_send.send(()).unwrap();
             let (mut raw, _) = tls.into_inner();
             let mut tail = [0; 3];
@@ -675,9 +663,10 @@ mod memory_tests {
         handshake.run(&mut client).await.unwrap();
         let connection = Connection::new(&mut handshake).unwrap();
         let mut stream = FingerprintStream::new(
-            PauseWriteOnce {
+            PausedWriter {
                 inner: client,
-                pause: true,
+                first_write_limit: Some(5),
+                pauses: 2,
             },
             connection,
         );
@@ -698,30 +687,27 @@ mod memory_tests {
         assert_eq!(&tail, b"RAW");
         assert_eq!(stream.raw.capacity(), 0);
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        assert!(
-            Pin::new(&mut stream)
-                .poll_write(&mut cx, b"hi")
-                .is_pending()
-        );
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"hi"),
+            Poll::Ready(Ok(2))
+        ));
         assert!(
             !stream.enable_direct_write(),
             "pending ciphertext must drain first"
         );
-        // The relay may append input while its writer is pending. Only the
-        // original record's plaintext was consumed, even if this slice grew.
-        let written = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_write(cx, b"hiEXTRA"))
-            .await
-            .unwrap();
-        assert_eq!(
-            written, 2,
-            "must report the pending record's original length"
+        let cancelled = [io::IoSlice::new(b"discarded"), io::IoSlice::new(b" input")];
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write_vectored(&mut cx, &cancelled)
+                .is_pending()
         );
+        let accepted = [io::IoSlice::new(b"o"), io::IoSlice::new(b"k")];
+        assert_eq!(stream.write_vectored(&accepted).await.unwrap(), 2);
+        stream.flush().await.unwrap();
         ready_recv.await.unwrap();
         assert!(stream.enable_direct_write());
         assert_eq!(stream.wbuf.capacity(), 0);
-        tokio::io::AsyncWriteExt::write_all(&mut stream, b"RAW")
-            .await
-            .unwrap();
+        stream.write_all(b"RAW").await.unwrap();
         server.await.unwrap();
     }
 
@@ -1113,6 +1099,25 @@ mod read_batching_tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
     }
 
+    #[tokio::test]
+    async fn eof_is_clean_only_at_a_record_boundary() {
+        let tails: &[&[u8]] = &[&[], &[0x17, 0x03], &[0x17, 0x03, 0x03, 0, 0x20, 1, 2]];
+        for &tail in tails {
+            let (mut stream, ready, done) = three_records_then(tail).await;
+            ready.await.unwrap();
+            done.send(()).unwrap();
+            let mut buf = vec![0; 3 * RECORD];
+            stream.read_exact(&mut buf).await.unwrap();
+            assert!(buf.iter().all(|b| *b == 0x5a));
+            let next = stream.read(&mut buf).await;
+            if tail.is_empty() {
+                assert_eq!(next.unwrap(), 0);
+            } else {
+                assert_eq!(next.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            }
+        }
+    }
+
     /// A small reader still gets whole records in order, split at its size.
     #[tokio::test]
     async fn a_small_reader_gets_every_byte() {
@@ -1224,6 +1229,8 @@ mod record_shape_tests {
     struct RecordTap {
         inner: DuplexStream,
         capture: bool,
+        write_zero: bool,
+        pending_writes: usize,
         writes: Vec<usize>,
     }
 
@@ -1250,6 +1257,14 @@ mod record_shape_tests {
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
             let me = self.get_mut();
+            if std::mem::take(&mut me.write_zero) {
+                return Poll::Ready(Ok(0));
+            }
+            if me.pending_writes > 0 {
+                me.pending_writes -= 1;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             if me.capture {
                 me.writes.push(buf.len());
                 return Poll::Ready(Ok(buf.len()));
@@ -1312,6 +1327,8 @@ mod record_shape_tests {
         let mut tap = RecordTap {
             inner: client,
             capture: false,
+            write_zero: false,
+            pending_writes: 0,
             writes: Vec::new(),
         };
         let mut handshake = Handshake::new(Config {
@@ -1329,6 +1346,38 @@ mod record_shape_tests {
         let mut stream = FingerprintStream::with_record_cap(tap, connection, cap);
         stream.get_mut().capture = true;
         stream
+    }
+
+    #[tokio::test]
+    async fn a_nonempty_record_write_without_progress_returns_write_zero() {
+        let mut stream = tapped(RECORD).await;
+        stream.get_mut().write_zero = true;
+        let error = stream.write(b"hello").await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert!(stream.get_ref().writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn flush_and_resumed_shutdown_send_accepted_records_once() {
+        let mut stream = tapped(RECORD).await;
+        stream.get_mut().pending_writes = 2;
+        let bufs = [io::IoSlice::new(b"abc"), io::IoSlice::new(b"def")];
+        assert_eq!(stream.write_vectored(&bufs).await.unwrap(), 6);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(&mut stream).poll_write(&mut cx, b"x").is_pending());
+        assert!(stream.get_ref().writes.is_empty());
+
+        stream.flush().await.unwrap();
+        assert_eq!(stream.get_ref().writes, [22 + 6]);
+
+        stream.get_mut().pending_writes = 1;
+        assert!(Pin::new(&mut stream).poll_shutdown(&mut cx).is_pending());
+        assert_eq!(
+            stream.write(b"late").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        stream.shutdown().await.unwrap();
+        assert_eq!(stream.get_ref().writes, [22 + 6, 22 + 2]);
     }
 
     /// The growth at the start of a connection is covered by

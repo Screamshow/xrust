@@ -228,19 +228,23 @@ pub(crate) fn switch_group(
     switch: impl FnOnce() -> bool,
 ) {
     if !interrupt {
-        switch();
+        router.while_current_probe(|| {
+            switch();
+        });
         return;
     }
     let scope = router.connection_scope();
     let entries = registry().lock().expect("connections");
-    if switch() {
-        for entry in entries.values().filter(|entry| {
-            entry.scope.as_ref().is_some_and(|s| Arc::ptr_eq(s, &scope))
-                && entry.meta.chains.iter().any(|tag| tag == group)
-        }) {
-            entry.close.close();
+    router.while_current_probe(|| {
+        if switch() {
+            for entry in entries.values().filter(|entry| {
+                entry.scope.as_ref().is_some_and(|s| Arc::ptr_eq(s, &scope))
+                    && entry.meta.chains.iter().any(|tag| tag == group)
+            }) {
+                entry.close.close();
+            }
         }
-    }
+    });
 }
 
 /// `DELETE /connections`.
@@ -263,7 +267,8 @@ pub async fn close_invalid_routes(router: &crate::route::Router) -> serde_json::
         .lock()
         .map(|guard| guard.values().cloned().collect())
         .unwrap_or_default();
-    let snapshot = router.inner();
+    let generation = router.generation();
+    let snapshot = generation.inner();
     let mut tasks = tokio::task::JoinSet::new();
     let mut invalid = Vec::new();
     let mut skipped = 0usize;
@@ -284,11 +289,12 @@ pub async fn close_invalid_routes(router: &crate::route::Router) -> serde_json::
         }
         let had_destination_rule = !entry.meta.rule_payload.is_empty();
         ctx.matched_rule = None;
-        let current = Arc::clone(&snapshot);
+        let generation = generation.clone();
         tasks.spawn(async move {
+            let current = generation.inner();
             let decision = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                current.route_walk::<tokio::net::TcpStream>(None, &mut ctx),
+                generation.scope(current.route_walk::<tokio::net::TcpStream>(None, &mut ctx)),
             )
             .await;
             let changed = match decision {
@@ -336,10 +342,18 @@ pub async fn close_invalid_routes(router: &crate::route::Router) -> serde_json::
         }
     }
     // Another reload must not make this evaluation close current sessions.
-    if !Arc::ptr_eq(&snapshot, &router.inner()) {
+    let Ok(entries) = registry().lock() else {
+        return serde_json::json!({"closed":0,"skipped":skipped+invalid.len(),"superseded":false});
+    };
+    let Some(closed) = router.while_current(snapshot, || {
+        invalid
+            .into_iter()
+            .filter_map(|id| entries.get(&id))
+            .map(|entry| entry.close.close())
+            .count()
+    }) else {
         return serde_json::json!({"closed":0,"skipped":skipped,"superseded":true});
-    }
-    let closed = invalid.into_iter().filter(|id| close(*id)).count();
+    };
     serde_json::json!({"closed":closed,"skipped":skipped,"superseded":false})
 }
 

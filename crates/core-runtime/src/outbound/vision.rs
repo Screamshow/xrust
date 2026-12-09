@@ -22,10 +22,11 @@
 //!
 //! Receivers and writers can enter Direct independently. The client checks the
 //! inner ServerHello for TLS 1.3 and a supported cipher before initiating Direct.
-//! Otherwise it retains the compatible PaddingEnd path. Raw writes start only after the final
-//! padded frame has been completely accepted by the TLS writer.
+//! Otherwise it retains the compatible PaddingEnd path. Raw writes start once
+//! the final padded frame and its outer TLS records have drained.
 
 use std::io;
+use std::task::ready;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -271,12 +272,11 @@ pub struct VisionStream {
     saw_tls: bool,
     /// the reference's `numberOfPacketToFilter`
     packets_to_filter: usize,
-    /// a frame handed to the inner stream that it has not taken whole yet
+    /// one accepted frame, kept here until the inner stream takes it whole
     framed: Vec<u8>,
-    /// how much of `framed` is already on the wire
+    /// how much of `framed` the inner stream has accepted
     framed_at: usize,
-    /// bytes of the caller's buffer the frame in flight stands for
-    pending: usize,
+    write_failed: bool,
     // inbound framing state, straight from the reference field names
     remaining_content: i64,
     remaining_padding: i64,
@@ -304,7 +304,7 @@ impl VisionStream {
             packets_to_filter: PACKETS_TO_FILTER,
             framed: Vec::new(),
             framed_at: 0,
-            pending: 0,
+            write_failed: false,
             remaining_content: -1,
             remaining_padding: -1,
             current_command: 0,
@@ -397,6 +397,52 @@ impl VisionStream {
             .extend_from_slice(&(padding_len as u16).to_be_bytes());
         self.framed.extend_from_slice(content);
         self.framed.resize(self.framed.len() + padding_len, 0);
+    }
+
+    fn fail_write(&mut self, error: io::Error) -> std::task::Poll<io::Result<()>> {
+        self.write_failed = true;
+        std::task::Poll::Ready(Err(error))
+    }
+
+    fn poll_drain_frame(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if self.write_failed {
+            return std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        while self.framed_at < self.framed.len() {
+            match ready!(
+                std::pin::Pin::new(&mut self.inner).poll_write(cx, &self.framed[self.framed_at..])
+            ) {
+                Ok(0) => return self.fail_write(io::ErrorKind::WriteZero.into()),
+                Ok(n) => self.framed_at += n,
+                Err(error) => return self.fail_write(error),
+            }
+        }
+        if self.direct_write_pending {
+            // The final padded frame can already be accepted while its last
+            // TLS record is still queued. Keep its tail ahead of raw bytes.
+            if !crate::inbound::enable_vision_direct_write(&mut self.inner) {
+                if let Err(error) = ready!(std::pin::Pin::new(&mut self.inner).poll_flush(cx)) {
+                    return self.fail_write(error);
+                }
+                if !crate::inbound::enable_vision_direct_write(&mut self.inner) {
+                    return self.fail_write(io::Error::other(
+                        "Vision Direct write requires a drained raw-capable TLS stream",
+                    ));
+                }
+            }
+            self.direct_write_pending = false;
+        }
+        if self.framed_at > 0 {
+            self.framed.clear();
+            if !self.padding {
+                self.framed = Vec::new();
+            }
+            self.framed_at = 0;
+        }
+        std::task::Poll::Ready(Ok(()))
     }
 
     /// The reference filters the first packets to tell TLS 1.3 from TLS 1.2;
@@ -674,81 +720,36 @@ impl AsyncWrite for VisionStream {
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
         let this = &mut *self;
-        loop {
-            // a frame the inner stream has only taken part of: the rest of it
-            // still has to go out before anything else may be framed
-            if this.framed_at < this.framed.len() {
-                match std::pin::Pin::new(&mut this.inner)
-                    .poll_write(cx, &this.framed[this.framed_at..])
-                {
-                    std::task::Poll::Ready(Ok(0)) => {
-                        return std::task::Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                    }
-                    std::task::Poll::Ready(Ok(n)) => {
-                        this.framed_at += n;
-                        if this.framed_at == this.framed.len() {
-                            if this.direct_write_pending {
-                                if !crate::inbound::enable_vision_direct_write(&mut this.inner) {
-                                    return std::task::Poll::Ready(Err(io::Error::other(
-                                        "Vision Direct write requires a drained raw-capable TLS stream",
-                                    )));
-                                }
-                                this.direct_write_pending = false;
-                            }
-                            this.framed.clear();
-                            if !this.padding {
-                                this.framed = Vec::new();
-                            }
-                            this.framed_at = 0;
-                            let done = this.pending;
-                            this.pending = 0;
-                            return std::task::Poll::Ready(Ok(done));
-                        }
-                        // the frame is still going out: reporting the payload
-                        // written now would drop the tail of the frame
-                        continue;
-                    }
-                    std::task::Poll::Ready(Err(error)) => {
-                        return std::task::Poll::Ready(Err(error));
-                    }
-                    std::task::Poll::Pending => return std::task::Poll::Pending,
-                }
-            }
-            if this.pending > 0 {
-                let done = this.pending;
-                this.pending = 0;
-                return std::task::Poll::Ready(Ok(done));
-            }
-            if buf.is_empty() {
-                return std::task::Poll::Ready(Ok(0));
-            }
-            if !this.padding {
-                // the phase is over: the payload goes out as it is, with no
-                // header, no padding and no copy
-                return std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
-            }
-            let take = Self::frame_take(buf);
-            let (take, command) = if take == buf.len()
-                && let Some(command) = this.coalesced_command(buf)
-            {
-                (take, command)
-            } else {
-                // Preview the tiny parser state to limit the frame at a real inner
-                // record boundary, then commit it exactly once in next_command.
-                let (take, _) = this.write_records.clone().feed(&buf[..take]);
-                this.filter(&buf[..take]);
-                let command = this.next_command(&buf[..take]);
-                (take, command)
-            };
-            this.build_frame(&buf[..take], command);
-            this.pending = take;
+        if buf.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
         }
+        ready!(this.poll_drain_frame(cx))?;
+        if !this.padding {
+            return std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
+        let take = Self::frame_take(buf);
+        let (take, command) = if take == buf.len()
+            && let Some(command) = this.coalesced_command(buf)
+        {
+            (take, command)
+        } else {
+            // Preview the parser to limit the frame at an inner record boundary.
+            let (take, _) = this.write_records.clone().feed(&buf[..take]);
+            this.filter(&buf[..take]);
+            (take, this.next_command(&buf[..take]))
+        };
+        this.build_frame(&buf[..take], command);
+        if let std::task::Poll::Ready(Err(error)) = this.poll_drain_frame(cx) {
+            return std::task::Poll::Ready(Err(error));
+        }
+        std::task::Poll::Ready(Ok(take))
     }
 
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<()>> {
+        ready!(self.poll_drain_frame(cx))?;
         std::pin::Pin::new(&mut self.inner).poll_flush(cx)
     }
 
@@ -756,6 +757,7 @@ impl AsyncWrite for VisionStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<()>> {
+        ready!(self.poll_drain_frame(cx))?;
         std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -764,6 +766,47 @@ impl AsyncWrite for VisionStream {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn a_pending_write_does_not_consume_the_callers_buffer() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        let (client, peer) = tokio::io::duplex(16);
+        let mut source = VisionStream::new(Box::new(client), uuid());
+        let mut sink = VisionStream::new(Box::new(peer), uuid());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut source).poll_write(&mut cx, b"first"),
+            Poll::Ready(Ok(5))
+        ));
+        assert!(
+            Pin::new(&mut source)
+                .poll_write(&mut cx, b"discarded")
+                .is_pending()
+        );
+
+        // The last payload can arrive before its padding. Keep draining the
+        // tiny transport through EOF while the writer flushes the frame.
+        let (_, received) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::try_join!(
+                async {
+                    source.write_all(b"ok").await?;
+                    source.flush().await?;
+                    source.shutdown().await
+                },
+                async {
+                    let mut payload = Vec::new();
+                    sink.read_to_end(&mut payload).await?;
+                    Ok(payload)
+                },
+            )
+        })
+        .await
+        .expect("both Vision directions should finish")
+        .unwrap();
+        assert_eq!(received.as_slice(), b"firstok");
+    }
 
     fn hello(cipher: u16, version: [u8; 2]) -> Vec<u8> {
         let mut body = vec![3, 3];
@@ -1213,6 +1256,7 @@ mod tests {
             while sent < payload.len() {
                 sent += source.write(&payload[sent..]).await.expect("write");
             }
+            source.shutdown().await.expect("shutdown");
         });
         let mut got = Vec::new();
         tokio::time::timeout(
@@ -1227,8 +1271,7 @@ mod tests {
         assert!(got.iter().all(|byte| *byte == 0xAB), "and none is mangled");
     }
 
-    /// A frame the socket takes in pieces must still go out whole: reporting
-    /// success while the tail of the frame is unwritten loses it.
+    /// Shutdown drains the tail of a frame the socket only accepted in pieces.
     #[tokio::test]
     async fn a_partially_written_frame_is_finished() {
         let (client, server) = tokio::io::duplex(64);
@@ -1242,6 +1285,7 @@ mod tests {
             while sent < payload.len() {
                 sent += vision.write(&payload[sent..]).await.expect("write");
             }
+            vision.shutdown().await.expect("shutdown");
         });
         let mut got = Vec::new();
         tokio::time::timeout(

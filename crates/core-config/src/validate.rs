@@ -11,6 +11,7 @@
 use base64::Engine as _;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
+use std::io::Read;
 use std::net::IpAddr;
 use std::str::FromStr;
 
@@ -969,6 +970,7 @@ const QUIC_OUT_FIELDS: &[&str] = &[
 const TLS_OUT_FIELDS: &[&str] = &[
     "enabled",
     "engine",
+    "stack",
     "disable_sni",
     "server_name",
     "verify_server_name",
@@ -2108,6 +2110,7 @@ fn validate_tls_container(value: &Value, at: &str, inbound: bool) -> Result<(), 
         for f in [
             "server_name",
             "engine",
+            "stack",
             "min_version",
             "max_version",
             "certificate_path",
@@ -2119,6 +2122,13 @@ fn validate_tls_container(value: &Value, at: &str, inbound: bool) -> Result<(), 
             if let Some(v) = obj.get(f) {
                 ep_str(v, &format!("{at}.{f}"), GS, &format!("tls.{f}"))?;
             }
+        }
+        if let Some(stack) = obj.get("stack").and_then(Value::as_str)
+            && !matches!(stack, "core" | "own" | "rustls")
+        {
+            return Err(format!(
+                "{at}.stack: {stack:?} is not one of core, own, rustls"
+            ));
         }
         for f in [
             "alpn",
@@ -2151,6 +2161,9 @@ fn validate_tls_container(value: &Value, at: &str, inbound: bool) -> Result<(), 
         if let Some(v) = obj.get("reality") {
             validate_tls_reality_container(v, &format!("{at}.reality"))?;
         }
+        if obj.get("enabled").and_then(Value::as_bool) == Some(true) {
+            client_tls_versions(obj, at)?;
+        }
     }
 
     for f in ["fragment_fallback_delay", "handshake_timeout"] {
@@ -2165,6 +2178,48 @@ fn validate_tls_container(value: &Value, at: &str, inbound: bool) -> Result<(), 
     }
     reject_unknown_fields_deep(&value, at, allowed)?;
     Ok(())
+}
+
+/// Return whether the client requires TLS 1.3 or caps negotiation at TLS 1.2.
+pub fn client_tls_versions(tls: &Map<String, Value>, at: &str) -> Result<(bool, bool), String> {
+    let version = |field: &str| {
+        let version = tls.get(field).and_then(Value::as_str).unwrap_or("");
+        match version {
+            "" | "1.2" | "1.3" => Ok(version),
+            other => Err(format!("{at}.{field}: unsupported TLS version {other:?}")),
+        }
+    };
+    let min_tls13 = version("min_version")? == "1.3";
+    let max_tls12 = version("max_version")? == "1.2";
+    if max_tls12 {
+        if min_tls13 {
+            return Err(format!("{at}.max_version: lower than tls.min_version"));
+        }
+        for field in ["utls", "reality"] {
+            if tls
+                .get(field)
+                .and_then(|options| options.get("enabled"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Err(format!("{at}.max_version: tls.{field} requires TLS 1.3"));
+            }
+        }
+        for field in ["fragment", "record_fragment"] {
+            if tls.get(field).and_then(Value::as_bool) == Some(true) {
+                return Err(format!("{at}.max_version: tls.{field} requires TLS 1.3"));
+            }
+        }
+        if matches!(
+            tls.get("stack").and_then(Value::as_str),
+            Some("core" | "own")
+        ) {
+            return Err(format!(
+                "{at}.max_version: the native TLS stack requires TLS 1.3"
+            ));
+        }
+    }
+    Ok((min_tls13, max_tls12))
 }
 
 fn check_xray_tls_verification(value: &Value, at: &str) -> Result<(), String> {
@@ -3104,7 +3159,7 @@ fn validate_rule_sets(route: &Map<String, Value>) -> Result<(), String> {
                 if rules.is_empty() || rules.iter().any(|rule| !headless_rule_is_valid(rule)) {
                     return Err(format!("{at_init}: empty inline rule-set"));
                 }
-                check_headless_rules_regex(rules, &at_init)?;
+                check_headless_rules(rules, &at_init)?;
             }
             "local" => {
                 let path = entry.get("path").and_then(Value::as_str).unwrap_or("");
@@ -3130,10 +3185,10 @@ fn validate_rule_sets(route: &Map<String, Value>) -> Result<(), String> {
                     })?;
                     continue;
                 }
-                let data = std::fs::read(path).map_err(|err| {
-                    format!("{at_init}: {}", go_path_error("open", &absolute, &err))
-                })?;
-                check_rule_set_payload(&data, entry, &at_init)?;
+                let read_error =
+                    |err| format!("{at_init}: {}", go_path_error("open", &absolute, &err));
+                let file = std::fs::File::open(path).map_err(read_error)?;
+                check_rule_set_payload(file, entry, &at_init, read_error)?;
             }
             _ => {}
         }
@@ -3203,9 +3258,39 @@ fn headless_rule_is_valid(rule: &Value) -> bool {
     rule.keys().any(|key| key != "invert" && key != "type")
 }
 
-/// `NewHeadlessRule`: every `domain_regex` of a rule-set rule must compile,
-/// including those inside logical rules.
-fn check_headless_rule_regex(rule: &Map<String, Value>, at: &str) -> Result<(), String> {
+/// A headless selector that Xrust cannot evaluate in a route or DNS rule set.
+pub fn unsupported_headless_criterion(rule: &Map<String, Value>) -> Option<&'static str> {
+    const UNSUPPORTED: &[&str] = &[
+        "process_name",
+        "process_path",
+        "process_path_regex",
+        "package_name",
+        "package_name_regex",
+        "network_type",
+        "network_is_expensive",
+        "network_is_constrained",
+        "wifi_ssid",
+        "wifi_bssid",
+        "network_interface_address",
+        "default_interface_address",
+    ];
+    rule.iter().find_map(|(key, value)| {
+        let field = UNSUPPORTED
+            .iter()
+            .copied()
+            .find(|field| *field == key.as_str())?;
+        let disabled = matches!(field, "network_is_expensive" | "network_is_constrained")
+            && value == &Value::Bool(false);
+        (!value.is_null() && !prunes_value(value) && !disabled).then_some(field)
+    })
+}
+
+fn check_headless_rule(rule: &Map<String, Value>, at: &str) -> Result<(), String> {
+    if let Some(field) = unsupported_headless_criterion(rule) {
+        return Err(format!(
+            "{at}: unsupported headless rule criterion: {field}"
+        ));
+    }
     if let Some(value) = rule
         .get("domain_regex")
         .filter(|value| !prunes_value(value))
@@ -3215,12 +3300,13 @@ fn check_headless_rule_regex(rule: &Map<String, Value>, at: &str) -> Result<(), 
     Ok(())
 }
 
-fn check_headless_rules_regex(rules: &[Value], at: &str) -> Result<(), String> {
+/// Validate the criteria of source rule-set rules, including logical children.
+pub fn check_headless_rules(rules: &[Value], at: &str) -> Result<(), String> {
     fn check(rule: &Value, at: &str) -> Result<(), String> {
         let Some(rule) = rule.as_object() else {
             return Ok(());
         };
-        check_headless_rule_regex(rule, at)?;
+        check_headless_rule(rule, at)?;
         if rule.get("type").and_then(Value::as_str) == Some("logical")
             && let Some(Value::Array(subs)) = rule.get("rules")
         {
@@ -3236,9 +3322,9 @@ fn check_headless_rules_regex(rules: &[Value], at: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_decoded_rules_regex(rules: &[crate::srs::DecodedRule], at: &str) -> Result<(), String> {
+fn check_decoded_rules(rules: &[crate::srs::DecodedRule], at: &str) -> Result<(), String> {
     fn check(rule: &crate::srs::DecodedRule, at: &str) -> Result<(), String> {
-        check_headless_rule_regex(&rule.fields, at)?;
+        check_headless_rule(&rule.fields, at)?;
         if let Some(children) = &rule.children {
             for (index, child) in children.iter().enumerate() {
                 check(child, &format!("{at}: sub rule[{index}]"))?;
@@ -3265,20 +3351,35 @@ pub fn can_defer_local_srs_payload(entry: &Map<String, Value>) -> bool {
 /// Validate a binary rule set, retaining the validated rules for its matcher.
 pub fn read_checked_srs(data: &[u8], at: &str) -> Result<Vec<crate::srs::DecodedRule>, String> {
     let rules = crate::srs::read_for_matching(data).map_err(|error| format!("{at}: {error}"))?;
-    check_decoded_rules_regex(&rules, at)?;
+    check_decoded_rules(&rules, at)?;
     Ok(rules)
 }
 
-/// The payload of a local rule set: source JSON or the binary SRS container.
-fn check_rule_set_payload(data: &[u8], entry: &Map<String, Value>, at: &str) -> Result<(), String> {
-    let format = rule_set_payload_format(entry);
-    if format == "tsrs" || data.starts_with(b"TSRS") {
+/// A TSRS file is checked by the mmap loader. Other formats are checked here.
+fn check_rule_set_payload(
+    mut reader: impl Read,
+    entry: &Map<String, Value>,
+    at: &str,
+    read_error: impl Fn(std::io::Error) -> String,
+) -> Result<(), String> {
+    let mut data = Vec::with_capacity(4);
+    reader
+        .by_ref()
+        .take(4)
+        .read_to_end(&mut data)
+        .map_err(&read_error)?;
+    if data == b"TSRS" {
         return Ok(());
     }
-    if format == "binary" {
-        return read_checked_srs(data, at).map(|_| ());
+    let format = rule_set_payload_format(entry);
+    if format == "tsrs" {
+        return Err(format!("{at}: expected a TSRS rule-set file"));
     }
-    let text = match std::str::from_utf8(data) {
+    reader.read_to_end(&mut data).map_err(read_error)?;
+    if format == "binary" {
+        return read_checked_srs(&data, at).map(|_| ());
+    }
+    let text = match std::str::from_utf8(&data) {
         Ok(text) => text,
         Err(_) => return Err(format!("{at}: invalid sing-box rule-set file")),
     };
@@ -3290,7 +3391,7 @@ fn check_rule_set_payload(data: &[u8], entry: &Map<String, Value>, at: &str) -> 
     match object.get("version") {
         Some(Value::Number(number)) => {
             let version = number.as_u64().unwrap_or(0);
-            if !(1..=5).contains(&version) {
+            if !(1..=u64::from(crate::srs::VERSION_CURRENT)).contains(&version) {
                 return Err(format!("{at}: unknown rule-set version: {version}"));
             }
         }
@@ -3304,17 +3405,19 @@ fn check_rule_set_payload(data: &[u8], entry: &Map<String, Value>, at: &str) -> 
             ));
         }
     }
-    if let Some(rules) = object.get("rules").filter(|value| !prunes_value(value)) {
+    if let Some(rules) = object.get("rules").filter(|value| !value.is_null()) {
         let rules = rules.as_array().ok_or_else(|| {
             format!(
                 "{at}.rules: json: cannot unmarshal {} into Go value of type []option.HeadlessRule",
                 json_kind(rules)
             )
         })?;
-        if rules.is_empty() || rules.iter().any(|rule| !headless_rule_is_valid(rule)) {
-            return Err(format!("{at}: empty rule-set"));
+        if !rules.iter().all(prunes_value) {
+            if rules.iter().any(|rule| !headless_rule_is_valid(rule)) {
+                return Err(format!("{at}: empty rule-set"));
+            }
+            check_headless_rules(rules, at)?;
         }
-        check_headless_rules_regex(rules, at)?;
     }
     reject_unknown_fields(object, &["version", "rules"], at)?;
     Ok(())
@@ -3356,6 +3459,10 @@ fn validate_hy2_out_decode(i: usize, obj: &Map<String, Value>) -> Result<(), Str
     allowed.extend(DIALER_OUT_FIELDS);
     allowed.extend(QUIC_OUT_FIELDS);
     reject_unknown_fields(obj, &allowed, &at)?;
+
+    if let Some(mark) = obj.get("routing_mark") {
+        check_routing_mark(mark, &format!("{at}.routing_mark"))?;
+    }
 
     if let Some(v) = obj.get("hop_interval") {
         check_duration_field(
@@ -3475,6 +3582,9 @@ fn validate_hy2_out_decode(i: usize, obj: &Map<String, Value>) -> Result<(), Str
     }
     if let Some(tls) = obj.get("tls") {
         validate_tls_container(tls, &format!("{at}.tls"), false)?;
+        if tls_enabled(Some(tls)) {
+            validate_quic_tls_version(tls, &at, "Hysteria2")?;
+        }
         validate_utls_reality(tls, &format!("initialize outbound[{i}]"))?;
     }
     if let Some(obfs) = obj.get("obfs") {
@@ -4830,22 +4940,8 @@ fn validate_dns(dns: &Value, tags: &mut HashSet<String>) -> Result<(), String> {
             }
         }
         validate_dns_server_fields(ty, server, i, &server_tag, &seen)?;
-        if ty == "fakeip" {
-            let has_ranges =
-                server.contains_key("inet4_range") || server.contains_key("inet6_range");
-            let tag = server.get("tag").and_then(Value::as_str).unwrap_or("");
-            let tag = if tag.is_empty() {
-                i.to_string()
-            } else {
-                tag.to_string()
-            };
-            if !has_ranges {
-                return Err(format!(
-                    "initialize DNS server[{i}] fakeip[{tag}]: at least one of inet4_range or inet6_range must be set"
-                ));
-            }
-        }
     }
+    check_fakeip_ranges(servers)?;
     // the default transport (`dns.final`, else the first server) cannot be fakeip
     let final_tag = obj.get("final").and_then(Value::as_str).unwrap_or("");
     let default = if final_tag.is_empty() {
@@ -4859,6 +4955,86 @@ fn validate_dns(dns: &Value, tags: &mut HashSet<String>) -> Result<(), String> {
         return Err(format!(
             "initialize DNS server[{index}] fakeip[{tag}]: default server cannot be fakeip"
         ));
+    }
+    Ok(())
+}
+
+/// Parse a FakeIP range, retaining the configured prefix for the Go cache.
+pub fn parse_fakeip_range(
+    value: Option<&Value>,
+    ipv4: bool,
+) -> Result<Option<(std::net::IpAddr, u8)>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let raw = value.as_str().ok_or("must be a CIDR string")?;
+    let (address, bits) = raw.split_once('/').ok_or("missing /prefix length")?;
+    let address: std::net::IpAddr = address.parse().map_err(|_| "invalid IP address")?;
+    let bits: u8 = bits.parse().map_err(|_| "bad prefix length")?;
+    if address.is_ipv4() != ipv4 {
+        return Err("wrong address family".into());
+    }
+    // The allocator reserves network, network+1 and the last address.
+    let max = if ipv4 { 30 } else { 126 };
+    if bits > max {
+        return Err(format!(
+            "prefix length {bits} leaves no usable FakeIP address"
+        ));
+    }
+    Ok(Some((address, bits)))
+}
+
+fn truncate_ip(address: u128, bits: u8, width: u8) -> u128 {
+    if bits == 0 {
+        0
+    } else {
+        let host_bits = width - bits;
+        (address >> host_bits) << host_bits
+    }
+}
+
+/// Check both the CLI and runtime entry points before any FakeIP store is used.
+pub fn check_fakeip_ranges(servers: &[Value]) -> Result<(), String> {
+    for (field, ipv4, width) in [("inet4_range", true, 32), ("inet6_range", false, 128)] {
+        let mut ranges: Vec<(usize, u128, u8)> = Vec::new();
+        for (index, server) in servers.iter().enumerate() {
+            if server.get("type").and_then(Value::as_str) != Some("fakeip") {
+                continue;
+            }
+            if ipv4
+                && ["inet4_range", "inet6_range"]
+                    .iter()
+                    .all(|field| server.get(*field).is_none_or(Value::is_null))
+            {
+                let tag = index_tag(
+                    server.get("tag").and_then(Value::as_str).unwrap_or(""),
+                    index,
+                );
+                return Err(format!(
+                    "initialize DNS server[{index}] fakeip[{tag}]: at least one of inet4_range or inet6_range must be set"
+                ));
+            }
+            let Some((address, bits)) = parse_fakeip_range(server.get(field), ipv4)
+                .map_err(|error| format!("dns.servers[{index}].{field}: {error}"))?
+            else {
+                continue;
+            };
+            let net = match address {
+                std::net::IpAddr::V4(ip) => u128::from(ip.to_bits()),
+                std::net::IpAddr::V6(ip) => ip.to_bits(),
+            };
+            for &(previous, previous_net, previous_bits) in &ranges {
+                let common_bits = bits.min(previous_bits);
+                if truncate_ip(net, common_bits, width)
+                    == truncate_ip(previous_net, common_bits, width)
+                {
+                    return Err(format!(
+                        "dns.servers[{index}].{field}: FakeIP range overlaps dns.servers[{previous}].{field}"
+                    ));
+                }
+            }
+            ranges.push((index, net, bits));
+        }
     }
     Ok(())
 }
@@ -5597,8 +5773,15 @@ fn validate_socks5_outbound(obj: &Map<String, Value>, at: &str) -> Result<(), St
     Ok(())
 }
 
-/// Listable[string] → joined content (reference `strings.Join(list, "\n")`).
-fn validate_xhttp_client_tls(tls: Option<&Value>, at: &str) -> Result<(), String> {
+fn validate_quic_tls_version(tls: &Value, at: &str, protocol: &str) -> Result<(), String> {
+    if tls.get("max_version").and_then(Value::as_str) == Some("1.2") {
+        return Err(format!("{at}.tls.max_version: {protocol} requires TLS 1.3"));
+    }
+    Ok(())
+}
+
+/// Check the TLS options which select HTTP/3 for an XHTTP endpoint.
+pub fn validate_xhttp_client_tls(tls: Option<&Value>, at: &str) -> Result<(), String> {
     let Some(tls) = tls.filter(|tls| tls_enabled(Some(tls))) else {
         return Ok(());
     };
@@ -5619,11 +5802,7 @@ fn validate_xhttp_client_tls(tls: Option<&Value>, at: &str) -> Result<(), String
                 "{at}.tls.alpn: XHTTP over HTTP/3 is excluded from Xrust Lite"
             ));
         }
-        if tls.get("max_version").and_then(Value::as_str) == Some("1.2") {
-            return Err(format!(
-                "{at}.tls.max_version: XHTTP over HTTP/3 requires TLS 1.3"
-            ));
-        }
+        validate_quic_tls_version(tls, at, "XHTTP over HTTP/3")?;
     }
     Ok(())
 }
@@ -5744,7 +5923,9 @@ fn valid_netip_addr(s: &str) -> bool {
 /// reference `common/dialer.New`: the platform gates and the option conflict
 /// it reports while the dialer is built.
 fn check_dialer_platform_gates(obj: &Map<String, Value>, init_at: &str) -> Result<(), String> {
-    if let Some(mark) = obj.get("routing_mark").and_then(Value::as_u64)
+    if let Some(mark) = obj
+        .get("routing_mark")
+        .and_then(parse_outbound_routing_mark)
         && mark > 0
         && !cfg!(target_os = "linux")
     {
@@ -7990,24 +8171,28 @@ fn check_routing_mark(value: &Value, at: &str) -> Result<(), String> {
             "{at}: strconv.ParseUint: parsing \"\": invalid syntax"
         )),
         v if is_zero_json(v) => Ok(()),
+        v if parse_outbound_routing_mark(v).is_some() => Ok(()),
         Value::String(s) => {
             let err = go_parse_uint_err(s, 32);
-            if err.is_empty() {
-                Ok(())
-            } else {
-                Err(format!("{at}: {err}"))
-            }
+            Err(format!("{at}: {err}"))
         }
-        Value::Number(n) => match n.as_u64() {
-            Some(v) if v <= u32::MAX as u64 => Ok(()),
-            _ => Err(format!(
-                "{at}: invalid number or string mark: json: cannot unmarshal number into Go value of type string"
-            )),
-        },
+        Value::Number(_) => Err(format!(
+            "{at}: invalid number or string mark: json: cannot unmarshal number into Go value of type string"
+        )),
         other => Err(format!(
             "{at}: invalid number or string mark: json: cannot unmarshal {} into Go value of type string",
             json_kind(other)
         )),
+    }
+}
+
+/// Decode a dialer/endpoint mark, whose string representation is decimal.
+/// Inbound listener marks use their own legacy base-prefix syntax.
+pub fn parse_outbound_routing_mark(value: &Value) -> Option<u32> {
+    match value {
+        Value::String(text) if text.bytes().all(|byte| byte.is_ascii_digit()) => text.parse().ok(),
+        Value::Number(number) => u32::try_from(number.as_u64()?).ok(),
+        _ => None,
     }
 }
 
@@ -9209,6 +9394,45 @@ mod tests {
     #[test]
     fn accepts_empty_config() {
         assert!(validate(&json!({})).is_ok());
+    }
+
+    #[test]
+    fn local_tsrs_check_only_reads_the_magic() {
+        let at = "initialize router: parse rule-set[0]";
+        let read_error = |error: std::io::Error| error.to_string();
+        let explicit = json!({"format": "tsrs"});
+        let autodetect = json!({"path": "rules.tsrs"});
+        for entry in [&explicit, &autodetect] {
+            let mut reader = std::io::Cursor::new(b"TSRS remainder");
+            check_rule_set_payload(&mut reader, entry.as_object().unwrap(), at, read_error)
+                .unwrap();
+            assert_eq!(reader.position(), 4);
+        }
+        let wrong_payload = br#"{"version":3,"rules":[]}"#;
+        let mut reader = std::io::Cursor::new(wrong_payload);
+        let error =
+            check_rule_set_payload(&mut reader, explicit.as_object().unwrap(), at, read_error)
+                .unwrap_err();
+        assert_eq!(error, format!("{at}: expected a TSRS rule-set file"));
+        assert_eq!(reader.position(), 4);
+    }
+
+    #[test]
+    fn local_source_check_rejects_non_array_rules() {
+        let entry = json!({"format": "source"});
+        let entry = entry.as_object().unwrap();
+        let read_error = |error: std::io::Error| error.to_string();
+        for empty in [
+            br#"{"version":3,"rules":[]}"#.as_slice(),
+            br#"{"version":3,"rules":null}"#,
+            br#"{"version":3}"#,
+        ] {
+            check_rule_set_payload(empty, entry, "rule-set", read_error).unwrap();
+        }
+        let wrong_payload = br#"{"version":3,"rules":{}}"#;
+        let error = check_rule_set_payload(wrong_payload.as_slice(), entry, "rule-set", read_error)
+            .unwrap_err();
+        assert!(error.contains("cannot unmarshal object"), "{error}");
     }
 
     #[test]
@@ -12902,6 +13126,18 @@ fn validate_dns_server_fields(
     let at = format!("dns.servers[{i}]");
     let init = format!("initialize DNS server[{i}]");
     let at = at.as_str();
+    // DNS enables TLS when the option is absent. An explicit setting follows
+    // the same rule as ServerConfig::build and TlsOptions::from_outbound.
+    if matches!(ty, "tls" | "https" | "quic" | "h3")
+        && let Some(tls) = server.get("tls")
+        && let Some(options) = tls.as_object()
+        && matches!(options.get("enabled"), None | Some(Value::Bool(true)))
+    {
+        client_tls_versions(options, &format!("{at}.tls"))?;
+        if matches!(ty, "quic" | "h3") {
+            validate_quic_tls_version(tls, at, "QUIC DNS")?;
+        }
+    }
     let listable_strings = |value: &Value, at: &str| -> Result<Vec<String>, String> {
         match value {
             Value::Null => Ok(Vec::new()),

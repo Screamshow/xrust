@@ -69,17 +69,13 @@ impl MasqueTls {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let server_name = if disable_sni {
-            String::new()
+        let configured = get_str("server_name");
+        let server_name = if !configured.is_empty() {
+            configured.to_string()
+        } else if !profile.default_sni.is_empty() {
+            profile.default_sni.to_string()
         } else {
-            let configured = get_str("server_name");
-            if !configured.is_empty() {
-                configured.to_string()
-            } else if !profile.default_sni.is_empty() {
-                profile.default_sni.to_string()
-            } else {
-                server.to_string()
-            }
+            server.to_string()
         };
 
         let pinned_point =
@@ -133,14 +129,8 @@ impl MasqueTls {
         &self.server_name
     }
 
-    /// rustls server name for this config; a disabled SNI still needs a
-    /// syntactic name, and the custom verifier never consults it.
+    /// The peer identity used by rustls, including when SNI is disabled.
     pub fn server_name_hint(&self) -> io::Result<rustls::pki_types::ServerName<'static>> {
-        if self.disable_sni || self.server_name.is_empty() {
-            return Ok(rustls::pki_types::ServerName::IpAddress(
-                rustls::pki_types::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED.into()),
-            ));
-        }
         rustls::pki_types::ServerName::try_from(self.server_name.clone())
             .map_err(|_| io::Error::other(format!("invalid server_name {:?}", self.server_name)))
     }
@@ -192,6 +182,7 @@ impl MasqueTls {
             attach_client_auth(builder.with_root_certificates(roots), cert, key)?
         };
         config.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
+        config.enable_sni = !self.disable_sni;
         Ok(config)
     }
 }

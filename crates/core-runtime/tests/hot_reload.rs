@@ -29,6 +29,212 @@ use tokio::time::timeout;
 
 const T: Duration = Duration::from_secs(5);
 
+#[tokio::test]
+async fn rule_set_caches_are_published_only_after_reload_accepts() {
+    use core_runtime::cache_file::BUCKET_RULE_SET;
+    use core_runtime::route::mmap_set::RuleSetCompiler;
+    use std::fs;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::UdpSocket;
+
+    let dir = std::env::temp_dir().join(format!("xrust-rule-cache-commit-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let local = dir.join("local.tsrs");
+    let remote = dir.join("remote.tsrs");
+    let origin = dir.join("remote.tsrs.origin");
+    let cache_path = dir.join("cache.db");
+
+    let tsrs = |host: &str| {
+        RuleSetCompiler::new()
+            .compile(&[json!({"domain": [host]})])
+            .unwrap()
+    };
+    let old_remote = tsrs("old-remote.test");
+    let new_remote = tsrs("new-remote.test");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for expected in ["/old", "/new", "/new"] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).await.unwrap();
+            assert!(
+                request.starts_with(&format!("GET {expected} ")),
+                "{request}"
+            );
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let body = if expected == "/old" {
+                &old_remote
+            } else {
+                &new_remote
+            };
+            let stream = reader.get_mut();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.write_all(body).await.unwrap();
+        }
+    });
+
+    let root = json!({
+        "outbounds":[{"type":"direct","tag":"direct"}],
+        "experimental":{"cache_file":{"enabled":true,"path":cache_path}},
+        "route":{"rule_set":[
+            {"type":"inline","tag":"local","mmap":true,"cache_file":local,
+              "rules":[{"domain":["old-local.test"]}]},
+            {"type":"remote","tag":"remote","format":"tsrs","mmap":true,
+              "cache_file":remote,"url":format!("http://{addr}/old")}
+        ]}
+    });
+    let mut instance = core_runtime::start(&root).await.unwrap();
+    let cache = instance.cache_file().unwrap();
+    let snapshots = || {
+        (
+            fs::read(&local).unwrap(),
+            fs::read(&remote).unwrap(),
+            fs::read(&origin).unwrap(),
+            fs::read(&cache_path).unwrap(),
+            cache
+                .lock()
+                .unwrap()
+                .get(BUCKET_RULE_SET, b"remote")
+                .unwrap(),
+        )
+    };
+    let before = snapshots();
+    let busy = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let mut next = root.clone();
+    next["route"]["rule_set"][0]["rules"] = json!([{"domain":["new-local.test"]}]);
+    next["route"]["rule_set"][1]["url"] = json!(format!("http://{addr}/new"));
+    next["endpoints"] = json!([{
+        "type":"wireguard","tag":"busy","address":["10.66.66.1/24"],
+        "private_key":"ERERERERERERERERERERERERERERERERERERERERERE=",
+        "listen_port":busy.local_addr().unwrap().port(),"peers":[]
+    }]);
+    let error = timeout(T, instance.reload_in_place(&next))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("Address already in use"));
+    assert_eq!(snapshots(), before);
+    assert_eq!(
+        fs::read_dir(&dir).unwrap().count(),
+        4,
+        "staging files leaked"
+    );
+
+    next.as_object_mut().unwrap().remove("endpoints");
+    timeout(T, instance.reload_in_place(&next))
+        .await
+        .unwrap()
+        .unwrap();
+    let after = snapshots();
+    assert_ne!(after.0, before.0);
+    assert_ne!(after.1, before.1);
+    assert_ne!(after.2, before.2);
+    assert_ne!(after.3, before.3);
+    assert_ne!(after.4, before.4);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+    timeout(T, server).await.unwrap().unwrap();
+    instance.shutdown_wait().await;
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn first_hot_reload_stops_startup_updater_and_urltest() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 {
+                continue;
+            }
+            let rules = line.split_whitespace().nth(1) == Some("/rules");
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let response = if rules {
+                let body = r#"{"version":3,"rules":[{"domain":["example.test"]}]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string()
+            };
+            // A probe cancelled by reload may close before the response is sent.
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = seen.send(rules);
+        }
+    });
+    let root = json!({
+        "outbounds": [
+            {"type": "direct", "tag": "direct"},
+            {"type": "urltest", "tag": "test", "outbounds": ["direct"],
+                "url": format!("http://{addr}/probe"), "interval": "30ms"}
+        ],
+        "route": {"final": "direct", "rule_set": [
+            {"type": "remote", "tag": "rules", "format": "source",
+                "url": format!("http://{addr}/rules"), "update_interval": "30ms"}
+        ]}
+    });
+    let mut instance = core_runtime::start(&root).await.unwrap();
+    let old_inner = instance.router().inner();
+    timeout(T, async {
+        let (mut rules, mut probes) = (0, 0);
+        while rules < 2 || probes < 2 {
+            if requests.recv().await.unwrap() {
+                rules += 1;
+            } else {
+                probes += 1;
+            }
+        }
+    })
+    .await
+    .expect("the initial fetch, updater and URLTest must all run");
+
+    instance
+        .reload_in_place(&json!({
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": "direct"}
+        }))
+        .await
+        .unwrap();
+    // The controller may have accepted a final request before the abort.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while requests.try_recv().is_ok() {}
+    assert!(
+        timeout(Duration::from_millis(200), requests.recv())
+            .await
+            .is_err(),
+        "the retired generation must no longer fetch rules or probe nodes"
+    );
+    drop(old_inner);
+    instance.shutdown_wait().await;
+    server.abort();
+}
+
 async fn spawn_echo() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
     let addr = listener.local_addr().expect("echo addr");
@@ -55,13 +261,15 @@ async fn spawn_echo() -> SocketAddr {
     addr
 }
 
-async fn socks5_handshake(stream: &mut TcpStream, target: SocketAddr) {
-    // SOCKS5 greeting: no auth
+async fn socks5_greeting(stream: &mut TcpStream) {
     stream.write_all(&[5, 1, 0]).await.expect("socks5 greeting");
     let mut resp = [0u8; 2];
     stream.read_exact(&mut resp).await.expect("socks5 method");
     assert_eq!(resp, [5, 0]);
+}
 
+async fn socks5_handshake(stream: &mut TcpStream, target: SocketAddr) {
+    socks5_greeting(stream).await;
     // Connect request
     let mut req = vec![5, 1, 0, 1]; // IPv4
     let SocketAddr::V4(v4) = target else {
@@ -75,6 +283,93 @@ async fn socks5_handshake(stream: &mut TcpStream, target: SocketAddr) {
     stream.read_exact(&mut reply).await.expect("socks5 reply");
     assert_eq!(reply[0], 5);
     assert_eq!(reply[1], 0, "status succeeded");
+}
+
+#[tokio::test]
+async fn pending_tcp_route_keeps_its_outbounds_across_reload() {
+    use core_runtime::dns::codec;
+    use std::net::Ipv4Addr;
+    use tokio::net::UdpSocket;
+
+    let echo = spawn_echo().await;
+    let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let root = json!({
+        "inbounds": [{"type":"mixed","tag":"mixed","listen":"127.0.0.1","listen_port":0}],
+        "dns": {"servers": [{"type":"udp","tag":"gate","server":"127.0.0.1",
+            "server_port":dns.local_addr().unwrap().port()}], "strategy":"ipv4_only"},
+        "outbounds": [
+            {"type":"direct","tag":"leaf"},
+            {"type":"selector","tag":"inner","outbounds":["leaf"]},
+            {"type":"selector","tag":"group","outbounds":["inner"]},
+            {"type":"block","tag":"deny"}
+        ],
+        "route": {"rules":[{"action":"resolve","server":"gate","strategy":"ipv4_only"}],
+            "final":"group"}
+    });
+    let mut instance = core_runtime::start(&root).await.unwrap();
+    let proxy = instance.inbound_addrs()[0].1;
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    socks5_greeting(&mut client).await;
+    let host = b"tcp.route.test";
+    let mut connect = vec![5, 1, 0, 3, host.len() as u8];
+    connect.extend_from_slice(host);
+    connect.extend_from_slice(&echo.port().to_be_bytes());
+    client.write_all(&connect).await.unwrap();
+
+    // The old route has begun and has suspended before returning its index.
+    let mut query = [0; 512];
+    let (size, from) = timeout(T, dns.recv_from(&mut query))
+        .await
+        .unwrap()
+        .unwrap();
+    let query = codec::parse_message(&query[..size]).unwrap();
+
+    let mut next = root.clone();
+    next["outbounds"] = json!([
+        {"type":"block","tag":"deny"},
+        {"type":"selector","tag":"group","outbounds":["inner"]},
+        {"type":"selector","tag":"inner","outbounds":["deny"]},
+        {"type":"direct","tag":"leaf"}
+    ]);
+    instance.reload_in_place(&next).await.unwrap();
+    let answer = codec::synth_address(&query, Ipv4Addr::LOCALHOST.into(), 60).unwrap();
+    dns.send_to(&answer, from).await.unwrap();
+
+    let mut reply = [0; 10];
+    timeout(T, client.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+    client.write_all(b"echo").await.unwrap();
+    let mut data = [0; 4];
+    timeout(T, client.read_exact(&mut data))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&data, b"echo");
+    let source = client.local_addr().unwrap().to_string();
+    let (connections, _, _) = core_runtime::clash_state::snapshot();
+    let connection = connections
+        .iter()
+        .find(|conn| conn.meta.source == source)
+        .unwrap();
+    assert_eq!(connection.meta.chains, ["group", "inner", "leaf"]);
+
+    let mut fresh = TcpStream::connect(proxy).await.unwrap();
+    socks5_greeting(&mut fresh).await;
+    let mut deny = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    deny.extend_from_slice(&echo.port().to_be_bytes());
+    fresh.write_all(&deny).await.unwrap();
+    timeout(T, fresh.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        reply[1], 0,
+        "new connections must use the replacement group"
+    );
+    instance.shutdown_wait().await;
 }
 
 #[tokio::test]

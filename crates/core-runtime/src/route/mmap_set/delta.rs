@@ -96,21 +96,7 @@ pub fn apply_delta(base_bytes: &[u8], patch_bytes: &[u8]) -> Result<Vec<u8>, Del
     compiler.set_total_rules(base_view.header.total_rules as usize);
 
     // Populate existing entries from base_view
-    for entry in base_view.domains {
-        if let Some(s) = entry.as_str(base_view.string_table) {
-            compiler.add_domain(s);
-        }
-    }
-    for entry in base_view.suffixes {
-        if let Some(s) = entry.as_str(base_view.string_table) {
-            compiler.add_suffix(s);
-        }
-    }
-    for entry in base_view.keywords {
-        if let Some(s) = entry.as_str(base_view.string_table) {
-            compiler.add_keyword(s);
-        }
-    }
+    compiler.load_stored_strings(&base_view);
     for entry in base_view.dest_v4 {
         compiler.add_cidr(&format!(
             "{}/{}",

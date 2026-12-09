@@ -248,10 +248,11 @@ impl HttpClient {
         let deadline = tokio::time::Instant::now() + budget;
         let mut current = Url::parse(url)?;
         let mut forward_headers = true;
+        let generation = router.generation();
         for _ in 0..=MAX_REDIRECTS {
             let response = tokio::time::timeout_at(
                 deadline,
-                self.request(router, &current, extra_headers, forward_headers),
+                generation.scope(self.request(router, &current, extra_headers, forward_headers)),
             )
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP request timed out"))??;
