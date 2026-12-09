@@ -33,6 +33,9 @@ pub fn tsrs_unsupported(rules: &[Value]) -> Option<&'static str> {
         let Some(obj) = rule.as_object() else {
             continue;
         };
+        if let Some(field) = core_config::validate::unsupported_headless_criterion(obj) {
+            return Some(field);
+        }
         if obj.get("type").and_then(Value::as_str) == Some("logical") {
             return Some("logical rule");
         }
@@ -46,6 +49,9 @@ pub fn tsrs_unsupported(rules: &[Value]) -> Option<&'static str> {
         let port = obj.contains_key("port") || obj.contains_key("port_range");
         if destination && port {
             return Some("destination and port in one rule");
+        }
+        if !destination && !port {
+            return Some("catch-all rule");
         }
     }
     None
@@ -82,6 +88,7 @@ impl RuleSetCompiler {
 
     /// Compile a list of headless rule JSON values directly into a TSRS binary image.
     pub fn compile(&mut self, rules: &[Value]) -> anyhow::Result<Vec<u8>> {
+        core_config::validate::check_headless_rules(rules, "TSRS").map_err(anyhow::Error::msg)?;
         let mut compiler = Self::new();
         compiler.feed_rules(rules);
         Ok(compiler.finish())
@@ -123,56 +130,58 @@ impl RuleSetCompiler {
         self.keywords.remove(&keyword.to_lowercase());
     }
 
+    /// Entries loaded from a TSRS base already carry their matching semantics.
+    /// TDLT v1 operations still use the historical `add_*` normalization.
+    pub(super) fn load_stored_strings(&mut self, view: &super::matcher::MmapView<'_>) {
+        for (entries, strings) in [
+            (view.domains, &mut self.domains),
+            (view.suffixes, &mut self.suffixes),
+            (view.keywords, &mut self.keywords),
+        ] {
+            strings.extend(
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.as_str(view.string_table))
+                    .map(str::to_owned),
+            );
+        }
+    }
+
     pub fn add_cidr(&mut self, cidr: &str) {
         let Some((base, bits_str)) = cidr.split_once('/') else {
             if let Ok(ip) = cidr.parse::<IpAddr>() {
-                match ip {
-                    IpAddr::V4(v4) => {
-                        self.dest_v4.insert(Ipv4Entry {
-                            addr: u32::from(v4),
-                            prefix_len: 32,
-                            _pad: [0; 3],
-                        });
-                    }
-                    IpAddr::V6(v6) => {
-                        self.dest_v6.insert(Ipv6Entry {
-                            addr: u128::from(v6),
-                            prefix_len: 128,
-                            _pad: [0; 7],
-                        });
-                    }
-                }
+                self.insert_cidr(ip, 128);
             }
             return;
         };
+        if let (Ok(ip), Ok(bits)) = (base.parse(), bits_str.parse()) {
+            self.insert_cidr(ip, bits);
+        }
+    }
 
-        let Ok(bits) = bits_str.parse::<u8>() else {
-            return;
-        };
-        if let Ok(base_ip) = base.parse::<IpAddr>() {
-            match base_ip {
-                IpAddr::V4(v4) => {
-                    let len = bits.min(32);
-                    let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
-                    self.dest_v4.insert(Ipv4Entry {
-                        addr: u32::from(v4) & mask,
-                        prefix_len: len,
-                        _pad: [0; 3],
-                    });
-                }
-                IpAddr::V6(v6) => {
-                    let len = bits.min(128);
-                    let mask = if len == 0 {
-                        0
-                    } else {
-                        u128::MAX << (128 - len)
-                    };
-                    self.dest_v6.insert(Ipv6Entry {
-                        addr: u128::from(v6) & mask,
-                        prefix_len: len,
-                        _pad: [0; 7],
-                    });
-                }
+    fn insert_cidr(&mut self, ip: IpAddr, bits: u8) {
+        match ip {
+            IpAddr::V4(v4) => {
+                let len = bits.min(32);
+                let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+                self.dest_v4.insert(Ipv4Entry {
+                    addr: u32::from(v4) & mask,
+                    prefix_len: len,
+                    _pad: [0; 3],
+                });
+            }
+            IpAddr::V6(v6) => {
+                let len = bits.min(128);
+                let mask = if len == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - len)
+                };
+                self.dest_v6.insert(Ipv6Entry {
+                    addr: u128::from(v6) & mask,
+                    prefix_len: len,
+                    _pad: [0; 7],
+                });
             }
         }
     }
@@ -233,21 +242,21 @@ impl RuleSetCompiler {
         self.total_rules += rules.len();
         for rule in rules {
             if let Some(obj) = rule.as_object() {
-                // domains
-                for d in list(obj.get("domain")) {
-                    self.add_domain(&d);
-                }
-                // suffixes
-                for s in list(obj.get("domain_suffix")) {
-                    self.add_suffix(&s);
-                }
-                // keywords
-                for k in list(obj.get("domain_keyword")) {
-                    self.add_keyword(&k);
-                }
-                // IP CIDRs
+                // Source domains, suffixes and keywords compare to normalized
+                // hosts as written, just as in the in-memory rule matcher.
+                self.domains.extend(list(obj.get("domain")));
+                self.suffixes.extend(
+                    list(obj.get("domain_suffix"))
+                        .into_iter()
+                        .filter(|suffix| !suffix.is_empty()),
+                );
+                self.keywords.extend(list(obj.get("domain_keyword")));
                 for c in list(obj.get("ip_cidr")) {
-                    self.add_cidr(&c);
+                    if let Some((ip, bits)) = c.split_once('/')
+                        && let (Ok(ip), Ok(bits)) = (ip.parse(), bits.parse::<u32>())
+                    {
+                        self.insert_cidr(ip, bits.min(128) as u8);
+                    }
                 }
                 for c in list(obj.get("ipcidr")) {
                     self.add_cidr(&c);

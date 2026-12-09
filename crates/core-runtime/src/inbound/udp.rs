@@ -22,7 +22,7 @@ use crate::inbound::AnyWrite;
 use crate::inbound::Target;
 use crate::logging;
 use crate::route::sniff_bittorrent::observe::UdpObservation;
-use crate::route::{ConnContext, Decision, Router};
+use crate::route::{ConnContext, Decision, Router, RouterInner, RoutingGeneration};
 
 /// Idle timeout for an outbound UDP flow (sing-box `C.UDPTimeout` family;
 /// route-options `udp_timeout` is applied per-flow when present).
@@ -120,9 +120,16 @@ const MAX_DNS_HIJACKS: usize = 256;
 
 /// What [`UdpHub::open_flow`] made of a flow's datagrams so far.
 enum Opened {
-    Flow(Arc<Flow>),
+    Flow(RoutedFlow),
     /// the sniff wants another datagram; route anyway after this long
     Wait(Duration),
+}
+
+/// DNS needs the generation that chose its action for this exchange. A
+/// connected outbound socket has everything it needs to send on its own.
+enum RoutedFlow {
+    Dns(RoutingGeneration),
+    Outbound(Arc<Flow>),
 }
 
 struct Flow {
@@ -180,7 +187,10 @@ impl FakeIpActivity {
 
 enum FlowKind {
     /// `action: hijack-dns` â€” stateless per-query exchange.
-    Dns,
+    Dns {
+        // A cached DNS verdict must not keep the retired generation alive.
+        generation: Weak<RouterInner>,
+    },
     /// Connected outbound socket + reverse pump to the client.
     Outbound { sock: Arc<UdpSocket> },
 }
@@ -444,7 +454,8 @@ impl Reply {
             #[cfg(any(feature = "server-inbounds", test))]
             Reply::Stream(writer) => {
                 let mut writer = writer.lock().await;
-                writer.write_all(framed).await
+                writer.write_all(framed).await?;
+                writer.flush().await
             }
             Reply::Tun { sender } => sender
                 .send(TunReply {
@@ -520,19 +531,22 @@ impl FlowOpener {
             else {
                 continue;
             };
-            if let FlowKind::Dns = flow.kind {
+            if let RoutedFlow::Dns(generation) = flow {
                 // one exchange per query, as before: a slow answer must not
                 // hold the next query of the same tuple
                 let Ok(slot) = Arc::clone(&self.hub.dns_slots).try_acquire_owned() else {
                     logging::debug(format_args!("udp hijack-dns {tag} {source}: busy, dropped"));
                     continue;
                 };
-                let hub = Arc::clone(&self.hub);
+                let frame = self.hub.frame;
                 let reply = reply.clone();
                 let tag = tag.to_string();
-                tokio::spawn(async move {
+                self.hub.spawn_task(async move {
                     let _slot = slot;
-                    if let Err(err) = hub.hijack_one(reply, source, dest, &payload, &tag).await {
+                    if let Err(err) =
+                        UdpHub::hijack_one(frame, &generation, reply, source, dest, &payload, &tag)
+                            .await
+                    {
                         logging::debug(format_args!("udp hijack-dns {tag} {source}: {err}"));
                     }
                 });
@@ -568,7 +582,7 @@ pub(crate) struct UdpHub {
     /// [`MAX_DNS_HIJACKS`] permits, one per running `hijack-dns` exchange
     dns_slots: Arc<tokio::sync::Semaphore>,
     next_opener: AtomicU64,
-    reverse_tasks: Mutex<tokio::task::JoinSet<()>>,
+    tasks: Mutex<Option<tokio::task::JoinSet<()>>>,
     timeout: Duration,
     /// [`MAX_UDP_FLOWS`] unless the inbound sets `udp_nat_max`
     max_flows: usize,
@@ -596,7 +610,7 @@ impl UdpHub {
             pending_count: AtomicUsize::new(0),
             dns_slots: Arc::new(tokio::sync::Semaphore::new(MAX_DNS_HIJACKS)),
             next_opener: AtomicU64::new(0),
-            reverse_tasks: Mutex::new(tokio::task::JoinSet::new()),
+            tasks: Mutex::new(Some(tokio::task::JoinSet::new())),
             timeout: effective_udp_timeout(timeout),
             max_flows: max_flows.max(1),
             frame,
@@ -614,17 +628,21 @@ impl UdpHub {
         hub
     }
 
-    /// Release per-flow reply sockets when a transparent listener is stopped.
+    /// Release per-flow reply sockets and cancel pending DNS replies.
     pub fn stop(&self) {
-        self.reverse_tasks
-            .lock()
-            .expect("reverse tasks")
-            .abort_all();
+        drop(self.tasks.lock().expect("UDP tasks").take());
         self.flows.write().expect("flows").clear();
         self.held.lock().expect("held").clear();
         let mut pending = self.pending.lock().expect("pending");
         pending.clear();
         self.pending_count.store(0, Ordering::Release);
+    }
+
+    fn spawn_task(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.tasks.lock().expect("UDP tasks");
+        let Some(tasks) = tasks.as_mut() else { return };
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(task);
     }
 
     async fn sweep(&self) {
@@ -808,15 +826,13 @@ impl UdpHub {
         payload: &[u8],
         tag: &str,
         target: &Target,
-    ) -> std::io::Result<Option<Arc<Flow>>> {
+    ) -> std::io::Result<Option<RoutedFlow>> {
         let key = reply.flow_key(source, dest);
         if let Some(flow) = self.live_flow(&key) {
-            flow.touch();
             return Ok(Some(flow));
         }
         let _gate = self.gate(&key).lock_owned().await;
         if let Some(existing) = self.live_flow(&key) {
-            existing.touch();
             return Ok(Some(existing));
         }
         let mut held = self
@@ -851,18 +867,31 @@ impl UdpHub {
         }
     }
 
-    fn live_flow(&self, key: &FlowKey) -> Option<Arc<Flow>> {
-        self.flows
-            .read()
-            .expect("flows")
-            .get(key)
-            .filter(|flow| {
-                !flow
+    fn live_flow(&self, key: &FlowKey) -> Option<RoutedFlow> {
+        let flow = self.flows.read().expect("flows").get(key).cloned()?;
+        match &flow.kind {
+            FlowKind::Dns { generation } => {
+                let current = self.router.generation();
+                // A Weak keeps the old allocation from being reused, even
+                // after the generation's last strong reference is dropped.
+                if !std::ptr::eq(generation.as_ptr(), Arc::as_ptr(current.inner())) {
+                    return None;
+                }
+                flow.touch();
+                Some(RoutedFlow::Dns(current))
+            }
+            FlowKind::Outbound { .. } => {
+                if flow
                     .tracker
                     .as_ref()
                     .is_some_and(|tracker| tracker.is_closed())
-            })
-            .cloned()
+                {
+                    return None;
+                }
+                flow.touch();
+                Some(RoutedFlow::Outbound(flow))
+            }
+        }
     }
 
     /// The opening gate of one tuple: first datagrams share it, so a burst
@@ -882,16 +911,21 @@ impl UdpHub {
 
     async fn deliver(
         &self,
-        flow: &Flow,
+        flow: &RoutedFlow,
         reply: Reply,
         source: SocketAddr,
         dest: SocketAddr,
         payload: &[u8],
         tag: &str,
     ) -> std::io::Result<()> {
-        match &flow.kind {
-            FlowKind::Dns => self.hijack_one(reply, source, dest, payload, tag).await,
-            FlowKind::Outbound { sock } => {
+        match flow {
+            RoutedFlow::Dns(generation) => {
+                Self::hijack_one(self.frame, generation, reply, source, dest, payload, tag).await
+            }
+            RoutedFlow::Outbound(flow) => {
+                let FlowKind::Outbound { sock } = &flow.kind else {
+                    unreachable!("routed outbound flow must own a socket");
+                };
                 flow.observe_request(payload);
                 let n = sock.send(payload).await?;
                 flow.record_upload(n);
@@ -958,6 +992,31 @@ impl UdpHub {
         datagrams: &[Vec<u8>],
         force: bool,
     ) -> std::io::Result<Opened> {
+        let generation = self.router.generation();
+        generation
+            .scope(self.open_flow_in_generation(
+                &generation,
+                reply,
+                key,
+                tag,
+                target,
+                datagrams,
+                force,
+            ))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_flow_in_generation(
+        self: &Arc<Self>,
+        generation: &RoutingGeneration,
+        reply: Reply,
+        key: &FlowKey,
+        tag: &str,
+        target: &Target,
+        datagrams: &[Vec<u8>],
+        force: bool,
+    ) -> std::io::Result<Opened> {
         let source = key.source;
         let mut ctx = ConnContext::new(tag, source, target.clone(), "udp");
         let views: Vec<&[u8]> = datagrams.iter().map(Vec::as_slice).collect();
@@ -976,7 +1035,9 @@ impl UdpHub {
             Decision::HijackDns => Flow {
                 bittorrent: None,
                 tracker: None,
-                kind: FlowKind::Dns,
+                kind: FlowKind::Dns {
+                    generation: Arc::downgrade(generation.inner()),
+                },
                 last_ms: AtomicU64::new(now_ms()),
                 timeout: self.timeout,
                 backlog: Mutex::new(VecDeque::new()),
@@ -1027,9 +1088,7 @@ impl UdpHub {
                     Some(Arc::clone(&tracker)),
                     bittorrent.clone(),
                 );
-                let mut tasks = self.reverse_tasks.lock().expect("reverse tasks");
-                while tasks.try_join_next().is_some() {}
-                tasks.spawn(reverse);
+                self.spawn_task(reverse);
                 Flow {
                     bittorrent,
                     tracker: Some(tracker),
@@ -1060,35 +1119,45 @@ impl UdpHub {
         if let Some(tracker) = evicted.as_ref().and_then(|old| old.tracker.as_ref()) {
             crate::clash_state::close(tracker.id());
         }
-        Ok(Opened::Flow(flow))
+        let routed = match decision {
+            Decision::HijackDns => RoutedFlow::Dns(generation.clone()),
+            Decision::Outbound(_) => RoutedFlow::Outbound(flow),
+        };
+        Ok(Opened::Flow(routed))
     }
 
     async fn hijack_one(
-        &self,
+        frame: DatagramFrame,
+        generation: &RoutingGeneration,
         reply: Reply,
         source: SocketAddr,
         dest: SocketAddr,
         payload: &[u8],
         tag: &str,
     ) -> std::io::Result<()> {
-        let dns = crate::dns::current()
-            .ok_or_else(|| std::io::Error::other("hijack-dns: dns service not configured"))?;
         let meta = QueryMeta {
             inbound: Some(tag.to_string()),
             source: Some(source.ip()),
             network: Some("udp".to_string()),
         };
-        let resp = dns.exchange(&meta, payload, true).await?;
+        let resp = generation
+            .scope(async {
+                let dns = crate::dns::current().ok_or_else(|| {
+                    std::io::Error::other("hijack-dns: dns service not configured")
+                })?;
+                dns.exchange(&meta, payload, true).await
+            })
+            .await?;
         let resp = crate::dns::codec::udp_answer(payload, resp)?;
         logging::debug(format_args!(
             "udp hijack-dns {tag} {source} -> {dest}: {}B reply",
             resp.len()
         ));
-        if self.frame == DatagramFrame::Raw {
+        if frame == DatagramFrame::Raw {
             reply.send(&resp, source, dest).await?;
         } else {
             let mut framed = Vec::new();
-            self.frame.apply_into(dest, &resp, &mut framed);
+            frame.apply_into(dest, &resp, &mut framed);
             reply.send(&framed, source, dest).await?;
         }
         Ok(())
@@ -1535,6 +1604,152 @@ mod tests {
             "route": {"final": "out"}
         }))
         .expect("direct router")
+    }
+
+    #[tokio::test]
+    async fn pending_udp_route_keeps_its_outbounds_across_reload() {
+        use crate::dns::codec;
+        use serde_json::json;
+        use std::net::Ipv4Addr;
+
+        let wait = Duration::from_secs(5);
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let reply = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let source = reply.local_addr().unwrap();
+        let dest = server.local_addr().unwrap();
+        let root = json!({
+            "dns": {"servers": [{"type":"udp","tag":"gate","server":"127.0.0.1",
+                "server_port":dns.local_addr().unwrap().port()}], "strategy":"ipv4_only"},
+            "outbounds": [
+                {"type":"direct","tag":"leaf"},
+                {"type":"selector","tag":"group","outbounds":["leaf"]},
+                {"type":"block","tag":"deny"}
+            ],
+            "route": {"rules":[{"action":"resolve","server":"gate","strategy":"ipv4_only"}],
+                "final":"group"}
+        });
+        let mut instance = crate::start(&root).await.unwrap();
+        let hub = UdpHub::new(instance.router(), wait, DatagramFrame::Raw);
+        let opening = {
+            let hub = Arc::clone(&hub);
+            let reply = Reply::Socket(Arc::downgrade(&reply));
+            tokio::spawn(async move {
+                let target = Target::Domain("udp.route.test".into(), dest.port());
+                hub.handle_routed(reply, source, dest, b"datagram", "test", &target)
+                    .await
+            })
+        };
+
+        let mut query = [0; 512];
+        let (size, from) = tokio::time::timeout(wait, dns.recv_from(&mut query))
+            .await
+            .unwrap()
+            .unwrap();
+        let query = codec::parse_message(&query[..size]).unwrap();
+        let mut next = root.clone();
+        next["outbounds"] = json!([
+            {"type":"direct","tag":"leaf"},
+            {"type":"block","tag":"deny"},
+            {"type":"selector","tag":"group","outbounds":["deny"]}
+        ]);
+        instance.reload_in_place(&next).await.unwrap();
+        let answer = codec::synth_address(&query, Ipv4Addr::LOCALHOST.into(), 60).unwrap();
+        dns.send_to(&answer, from).await.unwrap();
+        tokio::time::timeout(wait, opening)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let mut raw = [0; 32];
+        let (size, _) = tokio::time::timeout(wait, server.recv_from(&mut raw))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&raw[..size], b"datagram");
+        let (connections, _, _) = crate::clash_state::snapshot();
+        let source = source.to_string();
+        let connection = connections
+            .iter()
+            .find(|conn| conn.meta.source == source)
+            .unwrap();
+        assert_eq!(connection.meta.chains, ["group", "leaf"]);
+        hub.stop();
+        instance.shutdown_wait().await;
+    }
+
+    #[tokio::test]
+    async fn udp_dns_hijack_finishes_in_its_generation_and_reroutes_later_queries() {
+        use crate::dns::codec;
+        use hickory_proto::rr::RecordType;
+        use serde_json::json;
+
+        let wait = Duration::from_secs(2);
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let source = client.local_addr().unwrap();
+        let dest = target.local_addr().unwrap();
+        let reply = Reply::Socket(Arc::downgrade(&client));
+        let query = codec::build_query(1, "generation.test", RecordType::A).unwrap();
+        let root = json!({
+            "dns": {"servers":[{"type":"hosts","tag":"hosts",
+                "predefined":{"generation.test":"192.0.2.10"}}]},
+            "outbounds": [{"type":"direct","tag":"direct"}],
+            "route": {"final":"direct","rules":[{"action":"hijack-dns"}]}
+        });
+        let mut instance = crate::start(&root).await.unwrap();
+        let router = instance.router();
+        let retired = Arc::downgrade(&router.inner());
+        let hub = UdpHub::new(router, wait, DatagramFrame::Raw);
+        // Suspend a normal first packet at the boundary where the opener
+        // has chosen DNS but has yet to dispatch the exchange.
+        let first = hub
+            .flow_for(
+                reply.clone(),
+                source,
+                dest,
+                &query,
+                "test",
+                &Target::Ip(dest),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut next = root.clone();
+        next["dns"]["servers"][0]["predefined"]["generation.test"] = json!("192.0.2.20");
+        next["route"]["rules"] = json!([]);
+        instance.reload_in_place(&next).await.unwrap();
+
+        hub.deliver(&first, reply.clone(), source, dest, &query, "test")
+            .await
+            .unwrap();
+        drop(first);
+        assert!(
+            retired.upgrade().is_none(),
+            "a cached verdict must not keep its router alive"
+        );
+        let mut raw = [0; 512];
+        let size = tokio::time::timeout(wait, client.recv(&mut raw))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            codec::answer_ips(&raw[..size]).unwrap(),
+            [IpAddr::from([192, 0, 2, 10])]
+        );
+
+        hub.handle(reply, source, dest, &query, "test")
+            .await
+            .unwrap();
+        let (size, _) = tokio::time::timeout(wait, target.recv_from(&mut raw))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&raw[..size], &query);
+        hub.stop();
+        instance.shutdown_wait().await;
     }
 
     #[tokio::test]

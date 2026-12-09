@@ -43,12 +43,18 @@ pub fn current() -> Option<Arc<NeighborResolver>> {
 /// Keep the running resolver when it reads the same lease files; otherwise
 /// start and install a new one. A replaced resolver's refresh task ends.
 pub fn ensure(lease_files: &[String]) {
+    install(prepare(lease_files));
+}
+
+/// Start tracking the selected lease files without replacing the process-wide
+/// resolver. A startup that fails drops this candidate.
+pub(crate) fn prepare(lease_files: &[String]) -> Arc<NeighborResolver> {
     let wanted = NeighborResolver::new(lease_files);
-    if current().is_some_and(|running| running.lease_files == wanted.lease_files) {
-        return;
+    if let Some(running) = current().filter(|running| running.lease_files == wanted.lease_files) {
+        return running;
     }
     wanted.start();
-    install(wanted);
+    wanted
 }
 
 /// The lease files a Linux router is known to keep, in the reference's order.

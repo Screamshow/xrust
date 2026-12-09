@@ -449,7 +449,7 @@ async fn tls_sniff_routes_by_sni() {
 async fn hijack_dns_answers_queries() {
     let _g = test_guard().await;
     let mock = spawn_udp_dns(vec![Ipv4Addr::new(9, 9, 9, 9).into()]).await;
-    let cfg = json!({
+    let mut cfg = json!({
         "log": {"level": "warn"},
         "dns": {
             "servers": [{
@@ -463,13 +463,18 @@ async fn hijack_dns_answers_queries() {
         ],
         "outbounds": [{"type": "direct", "tag": "out"}],
         "route": {
-            "rules": [{"action": "hijack-dns", "port": [53]}],
+            "rules": [
+                {"action": "resolve", "server": "u", "strategy": "ipv4_only"},
+                {"action": "hijack-dns", "port": [53],
+                 "ip_cidr": ["9.9.9.9/32", "192.0.2.53/32"]}
+            ],
             "final": "out"
         }
     });
-    let (instance, inbound) = start_box(cfg).await;
+    let (mut instance, inbound) = start_box(cfg.clone()).await;
 
-    let (mut stream, code) = socks_connect(inbound, Target::V4(Ipv4Addr::LOCALHOST, 53)).await;
+    let (mut stream, code) =
+        socks_connect(inbound, Target::Domain("resolve.test".into(), 53)).await;
     assert_eq!(code, 0x00, "hijack-dns must accept CONNECT");
 
     let query =
@@ -477,17 +482,43 @@ async fn hijack_dns_answers_queries() {
     let mut framed = Vec::with_capacity(2 + query.len());
     framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
     framed.extend_from_slice(&query);
-    stream.write_all(&framed).await.expect("send query");
+    let replacement = spawn_udp_dns(vec![Ipv4Addr::new(192, 0, 2, 53).into()]).await;
+    for (index, expected) in [Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(192, 0, 2, 53)]
+        .into_iter()
+        .enumerate()
+    {
+        if index == 1 {
+            cfg["dns"]["servers"][0]["server_port"] = json!(replacement.0.port());
+            instance.reload_in_place(&cfg).await.unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            stream.write_all(&framed).await.expect("send query");
+            let mut len = [0u8; 2];
+            stream.read_exact(&mut len).await.expect("resp len");
+            let mut body = vec![0u8; u16::from_be_bytes(len) as usize];
+            stream.read_exact(&mut body).await.expect("resp body");
+            assert_eq!(
+                codec::answer_ips(&body).unwrap(),
+                [std::net::IpAddr::V4(expected)]
+            );
+        })
+        .await
+        .unwrap();
+    }
 
-    let mut len = [0u8; 2];
-    stream.read_exact(&mut len).await.expect("resp len");
-    let mut body = vec![0u8; u16::from_be_bytes(len) as usize];
-    stream.read_exact(&mut body).await.expect("resp body");
-    let ips = codec::answer_ips(&body).expect("parse answer");
-    assert!(
-        ips.iter()
-            .any(|ip| *ip == std::net::IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))),
-        "expected mock answer, got {ips:?}"
+    cfg["route"]["rules"].as_array_mut().unwrap().remove(0);
+    instance.reload_in_place(&cfg).await.unwrap();
+    stream.write_all(&framed).await.unwrap();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        stream.read(&mut [0u8; 1]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        read, 0,
+        "the old resolved IP must not match after the resolve action is removed"
     );
 
     instance.shutdown();

@@ -412,11 +412,28 @@ fn spawn_packet_bridge_with_policy(
         // Datagrams land in the per-thread receive scratch; only the framed
         // copy is owned here.
         let mut framed = Vec::new();
+        let mut have_written = false;
         loop {
-            let framing = crate::inbound::udp::recv_with(&in_socket, |datagram| {
+            let receive = crate::inbound::udp::recv_with(&in_socket, |datagram| {
                 out.frame_into(&target, datagram, &mut framed)
-            })
-            .await;
+            });
+            let framing = if have_written {
+                // Flush a buffered tail when the next packet is not ready.
+                // Prefer an available datagram so burst batching still works.
+                tokio::pin!(receive);
+                tokio::select! {
+                    biased;
+                    result = &mut receive => result,
+                    result = writer.flush() => {
+                        if result.is_err() {
+                            break;
+                        }
+                        receive.await
+                    }
+                }
+            } else {
+                receive.await
+            };
             let Ok(framing) = framing else {
                 break;
             };
@@ -427,6 +444,7 @@ fn spawn_packet_bridge_with_policy(
             if writer.write_all(&framed).await.is_err() {
                 break;
             }
+            have_written = true;
             if framed.capacity() > FRAMED_KEEP {
                 framed = Vec::new();
             }

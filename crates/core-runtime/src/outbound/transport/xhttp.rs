@@ -439,6 +439,8 @@ impl DownloadSettings {
         if transport.contains_key("download_settings") {
             anyhow::bail!("{at}.transport.download_settings: nested downloads are unsupported");
         }
+        core_config::validate::validate_xhttp_client_tls(settings.get("tls"), at)
+            .map_err(anyhow::Error::msg)?;
         Ok(Self {
             server: server.to_string(),
             port,

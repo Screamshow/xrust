@@ -41,7 +41,7 @@ pub struct BoxInstance {
     router: Arc<Router>,
     reload_boundary: Value,
     direct_proxy_task: Option<tokio::task::AbortHandle>,
-    tasks: Vec<JoinHandle<()>>,
+    runtime: RuntimeTasks,
     inbounds: Vec<(String, SocketAddr)>,
     dns: Option<Arc<dns::DnsService>>,
     clash_api: Option<SocketAddr>,
@@ -160,8 +160,14 @@ impl BoxInstance {
         // 1. Build and validate new router inner BEFORE mutating anything running
         let mut endpoints = self.router.prepare_endpoint_reload().await;
         let old_inner = self.router.inner();
-        let prepared = Router::prepare(new_root, &self.router, check_deferred_srs)?;
-        let mut prepared_tasks = UnpublishedReloadTasks(Some(&prepared));
+        let prepare = || Router::prepare(new_root, &self.router, check_deferred_srs);
+        #[cfg(target_os = "linux")]
+        let prepared = match &self.runtime.netns {
+            Some(namespaces) => namespaces.scope().sync_scope(prepare),
+            None => prepare(),
+        }?;
+        #[cfg(not(target_os = "linux"))]
+        let prepared = prepare()?;
         let new_inner = prepared.inner();
 
         // 2. Build and validate new DNS service BEFORE mutating anything running
@@ -174,47 +180,59 @@ impl BoxInstance {
 
         // Validate downloads before stopping a listener that has to be replaced.
         let ready = async {
-            prepared
+            let remotes = new_inner
                 .rule_sets()
-                .start_remote(&prepared, self.cache_file.clone())
+                .prepare_remote(&prepared, self.cache_file.as_ref())
                 .await?;
             endpoints.start(&old_inner, &new_inner).await?;
-            anyhow::Ok(())
+            anyhow::Ok(remotes)
         }
         .await;
-        if let Err(error) = ready {
-            stop_tasks(prepared.take_probe_tasks()).await;
-            return Err(endpoints.rollback(error).await);
-        }
-        // Remote updater tasks remain tracked on the prepared inner.
+        let remotes = match ready {
+            Ok(remotes) => remotes,
+            Err(error) => return Err(endpoints.rollback(error).await),
+        };
 
         // 3. Migrate active DNS cache, server addrs, reverse mappings, and fakeip pools
+        if let Some(old_svc) = &self.dns {
+            old_svc.retire_fakeip_caches(new_dns.as_deref());
+        }
         if let (Some(new_svc), Some(old_svc)) = (&new_dns, &self.dns) {
             new_svc.migrate_from(old_svc);
         }
+        if let Some(service) = &new_dns {
+            service.attach_cache(self.cache_file.clone());
+            service.set_router(Arc::clone(&self.router));
+        }
+        new_inner.bind_dns_service(new_dns.as_ref());
 
         // 4. Atomically apply the new router inner (delay history, selectors, and urltest preserved)
         if let Err(error) = self.router.apply_prepared_inner(new_inner).await {
             return Err(endpoints.rollback(error).await);
         }
         endpoints.commit();
-        prepared_tasks.0 = None;
+        self.router
+            .rule_sets()
+            .finish_remote(remotes, &self.router, self.cache_file.clone());
 
-        // 5. Connect DNS service to the shared router and publish globally
-        if let Some(service) = &new_dns {
-            service.attach_cache(self.cache_file.clone());
-            service.set_router(Arc::clone(&self.router));
-        }
-        dns::set_service(new_dns.clone());
+        // 5. Publish DNS for callers outside a routing generation.
+        self.runtime.dns = Some(dns::ServiceRegistration::install(
+            new_dns.clone(),
+            self.router.defaults().default_domain_resolver,
+        ));
         self.dns = new_dns;
 
         // 7. Hot-apply log settings
         log.apply();
         if previous_direct.is_some() && next_direct.is_none() {
             if let Some(handle) = self.direct_proxy_task.take()
-                && let Some(index) = self.tasks.iter().position(|task| task.id() == handle.id())
+                && let Some(index) = self
+                    .runtime
+                    .listeners
+                    .iter()
+                    .position(|task| task.id() == handle.id())
             {
-                let task = self.tasks.remove(index);
+                let task = self.runtime.listeners.remove(index);
                 task.abort();
                 let _ = task.await;
             }
@@ -224,7 +242,7 @@ impl BoxInstance {
             let address = listener.local_addr()?;
             let task = tokio::spawn(listener.serve());
             self.direct_proxy_task = Some(task.abort_handle());
-            self.tasks.push(task);
+            self.runtime.listeners.push(task);
             self.inbounds.push(("direct-proxy-in".into(), address));
         }
         self.reload_boundary = reload_boundary(new_root);
@@ -233,20 +251,81 @@ impl BoxInstance {
         Ok(())
     }
 
-    /// Abort all listeners and connection tasks.
-    pub fn shutdown(self) {
-        for task in self.tasks.into_iter().chain(self.router.take_probe_tasks()) {
-            task.abort();
-        }
+    /// Abort the listeners and schedule endpoint shutdown.
+    pub fn shutdown(mut self) {
+        self.retire_dns_cache();
+        self.runtime.abort();
         flush_cache(&self.cache_file);
     }
 
-    /// Wait until aborted listener tasks have released their sockets.
-    pub async fn shutdown_wait(self) {
-        let mut tasks = self.tasks;
-        tasks.extend(self.router.take_probe_tasks());
-        stop_tasks(tasks).await;
+    /// Wait for listeners and endpoints to release their sockets.
+    pub async fn shutdown_wait(mut self) {
+        self.retire_dns_cache();
+        self.runtime.stop().await;
         flush_cache(&self.cache_file);
+    }
+
+    fn retire_dns_cache(&mut self) {
+        if let Some(dns) = self.dns.take() {
+            dns.retire_fakeip_caches(None);
+        }
+    }
+}
+
+impl Drop for BoxInstance {
+    fn drop(&mut self) {
+        self.retire_dns_cache();
+    }
+}
+
+/// Owns resources as soon as startup acquires them. Dropping an unfinished
+/// start or shutdown still initiates cleanup on the originating runtime.
+#[derive(Default)]
+struct RuntimeTasks {
+    listeners: Vec<JoinHandle<()>>,
+    router: Option<(Arc<Router>, tokio::runtime::Handle)>,
+    dns: Option<dns::ServiceRegistration>,
+    #[cfg(target_os = "linux")]
+    netns: Option<Arc<netns::NamespaceSet>>,
+}
+
+impl RuntimeTasks {
+    fn abort(&mut self) {
+        drop(self.dns.take());
+        if let Some((router, _)) = &self.router {
+            self.listeners.extend(router.take_probe_tasks());
+        }
+        for task in &self.listeners {
+            task.abort();
+        }
+    }
+
+    async fn stop(&mut self) {
+        self.abort();
+        stop_tasks(std::mem::take(&mut self.listeners)).await;
+        if let Some((router, _)) = &self.router {
+            router.stop_runtime().await;
+            self.router = None;
+        }
+        #[cfg(target_os = "linux")]
+        drop(self.netns.take());
+    }
+}
+
+impl Drop for RuntimeTasks {
+    fn drop(&mut self) {
+        self.abort();
+        if let Some((router, runtime)) = self.router.take() {
+            let listeners = std::mem::take(&mut self.listeners);
+            #[cfg(target_os = "linux")]
+            let namespaces = self.netns.take();
+            runtime.spawn(async move {
+                stop_tasks(listeners).await;
+                router.stop_runtime().await;
+                #[cfg(target_os = "linux")]
+                drop(namespaces);
+            });
+        }
     }
 }
 
@@ -255,20 +334,6 @@ fn flush_cache(cache: &Option<cache_file::SharedCacheFile>) {
         && let Err(error) = cache.lock().expect("cache").flush()
     {
         logging::warn(format_args!("cache file: shutdown flush failed ({error})"));
-    }
-}
-
-/// Candidate updaters own the prepared router. Cancel them if the reload
-/// future is dropped before the routing generation is installed.
-struct UnpublishedReloadTasks<'a>(Option<&'a Router>);
-
-impl Drop for UnpublishedReloadTasks<'_> {
-    fn drop(&mut self) {
-        if let Some(router) = self.0 {
-            for task in router.take_probe_tasks() {
-                task.abort();
-            }
-        }
     }
 }
 
@@ -283,10 +348,24 @@ async fn stop_tasks(tasks: Vec<JoinHandle<()>>) {
 
 /// Build and start the data plane from a parsed configuration document.
 pub async fn start(root: &Value) -> anyhow::Result<BoxInstance> {
-    let mut tasks = Vec::new();
-    let result = start_inner(root, &mut tasks).await;
+    let log = LogSettings::read(root)?;
+    let mut runtime = RuntimeTasks::default();
+    #[cfg(target_os = "linux")]
+    let result = {
+        let entries = root
+            .get("network_namespaces")
+            .map(netns_from_config)
+            .transpose()?
+            .unwrap_or_default();
+        let namespaces = netns::prepare(&entries)?;
+        let scope = namespaces.scope();
+        runtime.netns = Some(namespaces);
+        scope.scope(start_inner(root, &mut runtime, log)).await
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = start_inner(root, &mut runtime, log).await;
     if result.is_err() {
-        stop_tasks(tasks).await;
+        runtime.stop().await;
     }
     result
 }
@@ -322,62 +401,42 @@ impl<'a> LogSettings<'a> {
     }
 }
 
-async fn start_inner(root: &Value, tasks: &mut Vec<JoinHandle<()>>) -> anyhow::Result<BoxInstance> {
+async fn start_inner(
+    root: &Value,
+    runtime: &mut RuntimeTasks,
+    log: LogSettings<'_>,
+) -> anyhow::Result<BoxInstance> {
+    use std::future::Future;
+    use std::pin::Pin;
+
     core_tls::install_default_provider();
     warn_unhonored_options(root);
-    LogSettings::read(root)?.apply();
-
-    // network_namespaces: every namespace has to be enterable before the first
-    // dial asks for one, which is where the reference starts them too
-    #[cfg(target_os = "linux")]
-    if let Some(namespaces) = root.get("network_namespaces") {
-        for line in netns::setup(&netns_from_config(namespaces)?)? {
-            logging::info(format_args!("{line}"));
-        }
-    }
 
     // experimental.cache_file: the bbolt store for rule-sets, fakeip and DNS
     let cache_file: Option<cache_file::SharedCacheFile> = cache_file::CacheFile::open(
         cache_file::CacheFileOptions::from_config(root.get("experimental"))?,
     )?
     .map(|store| Arc::new(std::sync::Mutex::new(store)));
-    // the clash mode is persisted like the reference persists bucketMode
-    clash_mode::attach_store(cache_file.clone());
-    let router = Router::new(root)?;
+    let router = Router::prepare_startup(root)?;
+    runtime.router = Some((Arc::clone(&router), tokio::runtime::Handle::current()));
     router.attach_selection_cache(cache_file.clone());
     // remote rule sets fetch before the instance is up: a failed first fetch
     // aborts the start, exactly like `RemoteRuleSet.StartContext`
-    let remote_result = router
+    let remote_sets = router
         .rule_sets()
-        .start_remote(&router, cache_file.clone())
-        .await;
-    tasks.extend(router.take_probe_tasks());
-    remote_result?;
+        .prepare_remote(&router, cache_file.as_ref())
+        .await?;
     router.start_endpoints().await?;
     let dns_service = dns::DnsService::build_with_rule_sets(root, Some(&router.rule_sets()), None)
         .context("dns section")?;
     if let Some(service) = &dns_service {
-        service.attach_cache(cache_file.clone());
         // `dns.server.detour` dials through the outbounds
         service.set_router(Arc::clone(&router));
     }
-    dns::set_service(dns_service.clone());
-
-    tasks.extend(router.take_probe_tasks());
-    #[allow(unused_mut)]
-    let mut clash_api = None;
-    #[cfg(feature = "clash-api")]
-    if let Some(clash) = clash_api::ClashApi::build(root).context("experimental.clash_api")? {
-        let (addr, handle) = clash.bind_and_spawn(Arc::clone(&router)).await?;
-        logging::info(format_args!("clash-api: restful api listening at {addr}"));
-        tasks.push(handle);
-        clash_api = Some(addr);
-    }
-    if let Some(ntp) = ntp::NtpService::build(root)? {
-        tasks.push(ntp.spawn());
-    }
+    router.inner().bind_dns_service(dns_service.as_ref());
+    let ntp = ntp::NtpService::build(root)?;
     let mut inbounds = Vec::new();
-    let mut direct_proxy_task = None;
+    let mut listeners = Vec::new();
     let empty = Vec::new();
     let list = root
         .get("inbounds")
@@ -393,7 +452,7 @@ async fn start_inner(root: &Value, tasks: &mut Vec<JoinHandle<()>>) -> anyhow::R
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        match ty {
+        let (addr, serve): (_, Pin<Box<dyn Future<Output = ()> + Send>>) = match ty {
             "mixed" | "socks" | "http" => {
                 let flavor = match ty {
                     "http" => inbound::mixed::Flavor::Http,
@@ -402,63 +461,45 @@ async fn start_inner(root: &Value, tasks: &mut Vec<JoinHandle<()>>) -> anyhow::R
                 let inbound = inbound::mixed::Mixed::bind_as(obj, Arc::clone(&router), flavor)
                     .await
                     .with_context(|| format!("inbounds[{i}]: {ty}"))?;
-                let addr = inbound.local_addr()?;
-                inbounds.push((tag.clone(), addr));
-                let task = tokio::spawn(inbound.serve());
-                if tag == "direct-proxy-in" && ty == "mixed" {
-                    direct_proxy_task = Some(task.abort_handle());
-                }
-                tasks.push(task);
+                (inbound.local_addr()?, Box::pin(inbound.serve()))
             }
             "direct" => {
                 let inbound = inbound::direct::Direct::bind(obj, Arc::clone(&router))
                     .await
                     .with_context(|| format!("inbounds[{i}]: direct"))?;
-                let addr = inbound.local_addr()?;
-                inbounds.push((tag.clone(), addr));
-                tasks.push(tokio::spawn(inbound.serve()));
+                (inbound.local_addr()?, Box::pin(inbound.serve()))
             }
             "redirect" => {
                 let inbound = inbound::redirect::Redirect::bind(obj, Arc::clone(&router))
                     .await
                     .with_context(|| format!("inbounds[{i}]: redirect"))?;
-                let addr = inbound.local_addr()?;
-                inbounds.push((tag.clone(), addr));
-                tasks.push(tokio::spawn(inbound.serve()));
+                (inbound.local_addr()?, Box::pin(inbound.serve()))
             }
             "tproxy" => {
                 let inbound = inbound::tproxy::Tproxy::bind(obj, Arc::clone(&router))
                     .await
                     .with_context(|| format!("inbounds[{i}]: tproxy"))?;
-                let addr = inbound.local_addr()?;
-                inbounds.push((tag.clone(), addr));
-                tasks.push(tokio::spawn(inbound.serve()));
+                (inbound.local_addr()?, Box::pin(inbound.serve()))
             }
             #[cfg(feature = "server-inbounds")]
             "vless" => {
                 let inbound = inbound::proxy::Vless::bind(obj, Arc::clone(&router))
                     .await
                     .with_context(|| format!("inbounds[{i}]: vless"))?;
-                let addr = inbound.local_addr()?;
-                inbounds.push((tag.clone(), addr));
-                tasks.push(tokio::spawn(inbound.serve()));
+                (inbound.local_addr()?, Box::pin(inbound.serve()))
             }
             "tun" => {
                 let inbound = inbound::tun::Tun::bind(obj, Arc::clone(&router))
                     .await
                     .with_context(|| format!("inbounds[{i}]: tun"))?;
-                let addr = inbound.local_addr()?;
-                inbounds.push((tag.clone(), addr));
-                tasks.push(tokio::spawn(inbound.serve()));
+                (inbound.local_addr()?, Box::pin(inbound.serve()))
             }
             #[cfg(feature = "server-inbounds")]
             "hysteria2" => {
                 let inbound = inbound::hysteria2::Hysteria2::bind(obj, Arc::clone(&router))
                     .await
                     .with_context(|| format!("inbounds[{i}]: hysteria2"))?;
-                let addr = inbound.local_addr()?;
-                inbounds.push((tag.clone(), addr));
-                tasks.push(tokio::spawn(inbound.serve()));
+                (inbound.local_addr()?, Box::pin(inbound.serve()))
             }
             #[cfg(not(feature = "server-inbounds"))]
             "vless" | "hysteria2" | "hysteria" | "cloudflared" => {
@@ -467,9 +508,74 @@ async fn start_inner(root: &Value, tasks: &mut Vec<JoinHandle<()>>) -> anyhow::R
                 );
             }
             other => anyhow::bail!("inbounds[{i}]: inbound type {other:?} not implemented yet"),
-        }
+        };
+        listeners.push((tag == "direct-proxy-in" && ty == "mixed", serve));
+        inbounds.push((tag, addr));
     }
 
+    let default_resolver = router.defaults().default_domain_resolver;
+    let neighbors = router.prepare_startup_neighbors();
+    #[cfg(feature = "clash-api")]
+    let clash_listener =
+        if let Some(clash) = clash_api::ClashApi::build(root).context("experimental.clash_api")? {
+            let listener = dns::with_startup_dns(
+                dns_service.clone(),
+                default_resolver.clone(),
+                neighbors.clone(),
+                clash.prepare_listener(Arc::clone(&router)),
+            )
+            .await?;
+            Some(listener)
+        } else {
+            None
+        };
+
+    #[cfg(target_os = "linux")]
+    if let Some(namespaces) = &runtime.netns {
+        namespaces.publish()?;
+    }
+
+    // All fallible setup is complete. Publish the shared policy before the
+    // staged listeners and health probes can begin serving the configuration.
+    if let Some(service) = &dns_service {
+        service.attach_cache(cache_file.clone());
+    }
+    log.apply();
+    #[cfg(target_os = "linux")]
+    if let Some(namespaces) = &runtime.netns {
+        for line in namespaces.log_lines() {
+            logging::info(format_args!("{line}"));
+        }
+    }
+    clash_mode::attach_store(cache_file.clone());
+    runtime.dns = Some(dns::ServiceRegistration::install(
+        dns_service.clone(),
+        default_resolver,
+    ));
+    router.finish_startup(neighbors);
+    router
+        .rule_sets()
+        .finish_remote(remote_sets, &router, cache_file.clone());
+    let tasks = &mut runtime.listeners;
+    #[cfg(feature = "clash-api")]
+    let clash_api = clash_listener.map(|(addr, serve)| {
+        logging::info(format_args!("clash-api: restful api listening at {addr}"));
+        tasks.push(tokio::spawn(serve));
+        addr
+    });
+    #[cfg(not(feature = "clash-api"))]
+    let clash_api = None;
+    if let Some(ntp) = ntp {
+        tasks.push(ntp.spawn());
+    }
+    let mut direct_proxy_task = None;
+    for (is_direct_proxy, serve) in listeners {
+        let task = tokio::spawn(serve);
+        if is_direct_proxy {
+            direct_proxy_task = Some(task.abort_handle());
+        }
+        tasks.push(task);
+    }
     if let Some(cache) = &cache_file {
         let cache = Arc::clone(cache);
         tasks.push(tokio::spawn(async move {
@@ -485,7 +591,7 @@ async fn start_inner(root: &Value, tasks: &mut Vec<JoinHandle<()>>) -> anyhow::R
         router,
         reload_boundary: reload_boundary(root),
         direct_proxy_task,
-        tasks: std::mem::take(tasks),
+        runtime: std::mem::take(runtime),
         inbounds,
         dns: dns_service,
         clash_api,
@@ -862,6 +968,139 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn cold_reload_releases_wireguard_with_retained_dns_and_rolls_back() {
+        use tokio::net::{TcpListener, UdpSocket};
+
+        let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let old = json!({
+            "endpoints": [{
+                "type": "wireguard", "tag": "wg", "listen_port": port,
+                "private_key": "ERERERERERERERERERERERERERERERERERERERERERE=",
+                "address": ["10.66.66.1/24"], "peers": []
+            }],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": "direct"},
+            "dns": {"servers": [{"type": "local", "tag": "local"}]},
+            "inbounds": [{"type": "mixed", "tag": "old", "listen": "127.0.0.1", "listen_port": 0}]
+        });
+        let instance = start(&old).await.unwrap();
+        let retained_dns = instance.dns().unwrap();
+        let mut next = old.clone();
+        next["inbounds"][0]["tag"] = json!("new");
+        let (instance, accepted) = reload_instance(instance, &old.to_string(), &next)
+            .await
+            .unwrap();
+        assert!(accepted);
+        assert_eq!(instance.inbound_addrs()[0].0, "new");
+
+        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut broken = next.clone();
+        broken["inbounds"].as_array_mut().unwrap().push(json!({
+            "type": "mixed", "tag": "busy", "listen": "127.0.0.1",
+            "listen_port": busy.local_addr().unwrap().port()
+        }));
+        let (instance, accepted) = reload_instance(instance, &next.to_string(), &broken)
+            .await
+            .unwrap();
+        assert!(!accepted);
+        assert_eq!(instance.inbound_addrs().len(), 1);
+        assert_eq!(instance.inbound_addrs()[0].0, "new");
+        let error = UdpSocket::bind(("0.0.0.0", port)).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        instance.shutdown_wait().await;
+        UdpSocket::bind(("0.0.0.0", port)).await.unwrap();
+        drop(retained_dns);
+    }
+
+    #[test]
+    fn failed_start_keeps_running_dns_resolver_mode_and_log() {
+        const CHILD: &str = "XRUST_TEST_STARTUP_POLICY";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::failed_start_keeps_running_dns_resolver_mode_and_log",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = std::env::temp_dir()
+                    .join(format!("xrust-startup-policy-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let config = |tag: &str, mode: &str, level: &str| {
+                    let path = dir.join(format!("{tag}.db"));
+                    let mut cache = cache_file::CacheFile::open(cache_file::CacheFileOptions {
+                        enabled: true,
+                        path: path.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .unwrap();
+                    cache.put(cache_file::BUCKET_MODE, b"mode", mode.as_bytes().to_vec());
+                    cache.flush().unwrap();
+                    json!({
+                        "log": {"level": level},
+                        "dns": {"servers": [{"type": "local", "tag": tag}]},
+                        "outbounds": [{"type": "direct", "tag": "direct"}],
+                        "route": {"final": "direct", "default_domain_resolver": tag},
+                        "experimental": {"cache_file": {"enabled": true, "path": path}}
+                    })
+                };
+                let running = start(&config("old", clash_mode::RULE, "warn"))
+                    .await
+                    .unwrap();
+                let dns = running.dns().unwrap();
+
+                let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut candidate = config("new", clash_mode::GLOBAL, "error");
+                candidate["inbounds"] = json!([{
+                    "type": "mixed", "listen": "127.0.0.1",
+                    "listen_port": busy.local_addr().unwrap().port()
+                }]);
+                let Err(error) = start(&candidate).await else {
+                    panic!("the candidate must fail to bind");
+                };
+                assert!(error.to_string().contains("inbounds[0]"));
+                assert!(Arc::ptr_eq(&crate::dns::current().unwrap(), &dns));
+                assert_eq!(
+                    crate::dns::default_domain_resolver().as_deref(),
+                    Some("old")
+                );
+                assert_eq!(clash_mode::get(), clash_mode::RULE);
+                assert_eq!(logging::level(), Some(logging::Level::Warn));
+                assert!(clash_mode::set(clash_mode::DIRECT));
+                assert_eq!(
+                    running
+                        .cache_file()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .get(cache_file::BUCKET_MODE, b"mode"),
+                    Some(b"direct".to_vec())
+                );
+                running.shutdown_wait().await;
+                std::fs::remove_dir_all(dir).unwrap();
+            });
     }
 
     #[tokio::test]

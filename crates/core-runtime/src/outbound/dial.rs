@@ -75,6 +75,9 @@ pub struct DialOptions {
     pub tcp_multi_path: bool,
     /// `netns`: a network namespace tag, name or path to dial inside (Linux).
     pub netns: Option<String>,
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub netns_scope: Option<crate::netns::DialScope>,
     /// `protect_path`: a unix socket whose helper takes the socket's file
     /// descriptor, which is how a client stays out of the VPN it serves.
     pub protect_path: Option<String>,
@@ -142,11 +145,9 @@ impl DialOptions {
         let routing_mark = match obj.get("routing_mark") {
             None | Some(serde_json::Value::Null) => None,
             Some(value) => {
-                let mark = value
-                    .as_u64()
-                    .and_then(|mark| u32::try_from(mark).ok())
+                let mark = core_config::validate::parse_outbound_routing_mark(value)
                     .ok_or_else(|| anyhow::anyhow!("routing_mark: invalid value"))?;
-                if !cfg!(target_os = "linux") {
+                if mark != 0 && !cfg!(target_os = "linux") {
                     anyhow::bail!("`routing_mark` is only supported on Linux");
                 }
                 Some(mark)
@@ -156,6 +157,15 @@ impl DialOptions {
         if bind_address_no_port && !cfg!(target_os = "linux") {
             anyhow::bail!("`bind_address_no_port` is only supported on Linux");
         }
+        let netns = obj
+            .get("netns")
+            .and_then(serde_json::Value::as_str)
+            .filter(|namespace| !namespace.is_empty())
+            .map(str::to_string);
+        #[cfg(target_os = "linux")]
+        let netns_scope = netns
+            .as_ref()
+            .and_then(|_| crate::netns::DialScope::current());
         Ok(Self {
             bind_interface,
             routing_mark,
@@ -170,11 +180,9 @@ impl DialOptions {
             tcp_fast_open: flag("tcp_fast_open"),
             connect_timeout: seconds("connect_timeout")?,
             tcp_multi_path: flag("tcp_multi_path"),
-            netns: obj
-                .get("netns")
-                .and_then(serde_json::Value::as_str)
-                .filter(|ns| !ns.is_empty())
-                .map(str::to_string),
+            netns,
+            #[cfg(target_os = "linux")]
+            netns_scope,
             protect_path: obj
                 .get("protect_path")
                 .and_then(serde_json::Value::as_str)
@@ -205,6 +213,20 @@ impl DialOptions {
 
     pub fn connect_timeout(&self) -> Duration {
         self.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_namespace(&self) -> io::Result<Option<std::fs::File>> {
+        self.netns
+            .as_deref()
+            .map(|namespace| {
+                let scope = self
+                    .netns_scope
+                    .clone()
+                    .or_else(crate::netns::DialScope::current);
+                crate::netns::open(namespace, scope.as_ref())
+            })
+            .transpose()
     }
 
     /// `fallback_delay`, or the reference's `DefaultFallbackDelay`.
@@ -280,7 +302,7 @@ impl DialOptions {
             // on loopback destinations: loopback traffic is local and binding to a physical interface
             // (e.g. wan/pppoe-wan) makes 127.0.0.0/8 return ENETUNREACH (e.g. local AdGuardHome).
             if !is_loopback {
-                if let Some(mark) = self.routing_mark {
+                if let Some(mark) = self.routing_mark.filter(|mark| *mark != 0) {
                     set_int(fd, libc::SOL_SOCKET, libc::SO_MARK, mark as libc::c_int)?;
                 }
                 if let Some(iface) = &self.bind_interface {
@@ -534,7 +556,7 @@ pub(crate) fn apply_transport_mark(
     socket: socket2::SockRef<'_>,
     mark: Option<u32>,
 ) -> io::Result<()> {
-    if let Some(mark) = mark {
+    if let Some(mark) = mark.filter(|mark| *mark != 0) {
         #[cfg(target_os = "linux")]
         socket.set_mark(mark)?;
         #[cfg(not(target_os = "linux"))]
@@ -661,9 +683,8 @@ pub async fn resolve_with(
     if let Some(ip) = crate::dns::transport::is_ip_literal(host) {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let want = strategy.or_else(|| crate::dns::current().map(|service| service.strategy()));
-    if let Some(service) = crate::dns::current() {
-        let addrs = match crate::dns::default_domain_resolver() {
+    if let Some((service, resolver)) = crate::dns::current_policy() {
+        let addrs = match resolver {
             Some(tag) => service.resolve_via_with(&tag, host, strategy).await?,
             None => service.resolve_with(host, strategy).await?,
         };
@@ -679,7 +700,7 @@ pub async fn resolve_with(
         .collect();
     // the system resolver has no strategy of its own, so ordering and the
     // one-family cases are applied here
-    let addrs = match want {
+    let addrs = match strategy {
         None => addrs,
         Some(strategy) => match strategy {
             crate::dns::Strategy::AsIs => addrs,
@@ -692,34 +713,6 @@ pub async fn resolve_with(
         .into_iter()
         .map(|ip| SocketAddr::new(ip, port))
         .collect())
-}
-
-/// Run the socket work inside the dialer's network namespace, if it asked for
-/// one. `setns` is a per-thread property, so the block gets a thread of its own
-/// rather than a pooled one -- that is the whole reason the reference locks the
-/// thread around the same block.
-///
-/// Off Linux there is no `setns`, so `netns` is a no-op there: `parse` still
-/// refuses nothing about it, and `unhonored_options` says it is not applied.
-#[cfg(target_os = "linux")]
-fn in_netns<T, F>(netns: &Option<String>, block: F) -> io::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> io::Result<T> + Send + 'static,
-{
-    match netns {
-        Some(netns) => crate::netns::in_namespace(netns, block),
-        None => block(),
-    }
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn in_netns<T, F>(_netns: &Option<String>, block: F) -> io::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> io::Result<T> + Send + 'static,
-{
-    block()
 }
 
 /// One address at a time, in order, until one connects (sing's `DialSerial`).
@@ -855,18 +848,17 @@ fn build_tcp_stream(addr: &SocketAddr, options: &DialOptions) -> io::Result<std:
 #[cfg(unix)]
 async fn dial_tcp(addr: SocketAddr, options: &DialOptions) -> io::Result<TcpStream> {
     let timeout = options.connect_timeout();
-    let std = if options.netns.is_some() {
+    #[cfg(target_os = "linux")]
+    if let Some(namespace) = options.open_namespace()? {
         let options = options.clone();
-        let netns = options.netns.clone();
-        tokio::task::spawn_blocking(move || {
-            in_netns(&netns, move || build_tcp_stream(&addr, &options))
+        let stream = tokio::task::spawn_blocking(move || {
+            crate::netns::in_namespace_fd(namespace, move || build_tcp_stream(&addr, &options))
         })
         .await
-        .map_err(io::Error::other)??
-    } else {
-        build_tcp_stream(&addr, options)?
-    };
-    finish_connect(std, timeout).await
+        .map_err(io::Error::other)??;
+        return finish_connect(stream, timeout).await;
+    }
+    finish_connect(build_tcp_stream(&addr, options)?, timeout).await
 }
 
 #[cfg(unix)]
@@ -913,18 +905,17 @@ pub async fn connect_udp(addr: SocketAddr, options: &DialOptions) -> io::Result<
         socket.connect(addr).await?;
         return Ok(socket);
     }
-    let std = if options.netns.is_some() {
+    #[cfg(target_os = "linux")]
+    if let Some(namespace) = options.open_namespace()? {
         let options = options.clone();
-        let netns = options.netns.clone();
-        tokio::task::spawn_blocking(move || {
-            in_netns(&netns, move || build_udp_socket(&addr, &options))
+        let socket = tokio::task::spawn_blocking(move || {
+            crate::netns::in_namespace_fd(namespace, move || build_udp_socket(&addr, &options))
         })
         .await
-        .map_err(io::Error::other)??
-    } else {
-        build_udp_socket(&addr, options)?
-    };
-    UdpSocket::from_std(std)
+        .map_err(io::Error::other)??;
+        return UdpSocket::from_std(socket);
+    }
+    UdpSocket::from_std(build_udp_socket(&addr, options)?)
 }
 
 #[cfg(test)]
@@ -1224,6 +1215,41 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn staged_namespace_dial_carries_an_owned_handle_to_blocking_work() {
+        let namespaces = crate::netns::prepare(&[crate::netns::Namespace {
+            kind: crate::netns::Kind::Default,
+            tag: "candidate-only".into(),
+            path: "/proc/self/ns/net".into(),
+            pid_file: None,
+        }])
+        .unwrap();
+        let options = namespaces.scope().sync_scope(|| {
+            DialOptions::parse(
+                serde_json::json!({"netns": "candidate-only"})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap()
+        });
+        tokio::spawn(async move {
+            // This task never inherited the startup scope or published a tag.
+            let handle = options.open_namespace().unwrap().unwrap();
+            drop(namespaces);
+            assert_eq!(
+                options.open_namespace().unwrap_err().kind(),
+                io::ErrorKind::NotConnected
+            );
+            tokio::task::spawn_blocking(move || handle.metadata())
+                .await
+                .unwrap()
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
     /// `netns` is a Linux dial: the socket is built inside the namespace, on a
     /// thread that belongs to it.
     #[cfg(target_os = "linux")]
@@ -1329,6 +1355,62 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn checked_outbound_routing_mark_accepts_decimal_strings_and_numeric_zero() {
+        use serde_json::json;
+
+        for (raw, expected) in [
+            (json!("8226"), 8226),
+            (json!(8226), 8226),
+            (json!("0"), 0),
+            (json!(0), 0),
+        ] {
+            let node = json!({"type": "direct", "tag": "d", "routing_mark": raw});
+            let root = json!({"outbounds": [node.clone()]});
+            let checked = core_config::check_str(&root.to_string());
+            let obj = node.as_object().unwrap();
+            let built = crate::outbound::direct::Direct::build(obj, "outbounds[0]");
+            let transport = transport_routing_mark(obj);
+
+            if expected != 0 && !cfg!(target_os = "linux") {
+                assert!(checked.is_err());
+                assert!(built.is_err());
+                assert!(transport.is_err());
+            } else {
+                checked.unwrap();
+                let dial = built.unwrap().dial;
+                assert_eq!(dial.routing_mark, Some(expected));
+                assert_eq!(transport.unwrap(), Some(expected));
+                #[cfg(target_os = "linux")]
+                if expected == 0 {
+                    use std::os::fd::AsRawFd;
+
+                    let socket = socket2::Socket::new(
+                        socket2::Domain::IPV4,
+                        socket2::Type::STREAM,
+                        Some(socket2::Protocol::TCP),
+                    )
+                    .unwrap();
+                    dial.apply(socket.as_raw_fd(), &"192.0.2.1:80".parse().unwrap(), false)
+                        .unwrap();
+                }
+            }
+        }
+
+        for invalid in ["0x2022", "+8226", " 8226", "4294967296"] {
+            let node = json!({"type": "direct", "routing_mark": invalid});
+            let root = json!({"outbounds": [node.clone()]});
+            assert!(
+                core_config::check_str(&root.to_string()).is_err(),
+                "{invalid}"
+            );
+            assert!(
+                transport_routing_mark(node.as_object().unwrap()).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     /// `routing_mark` and `bind_address_no_port` only exist on Linux, and the

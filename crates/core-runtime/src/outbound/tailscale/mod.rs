@@ -30,7 +30,7 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{OnceCell, mpsc, oneshot};
 
 use crate::inbound::{AnyStream, Target};
 
@@ -98,7 +98,12 @@ fn assigned_addresses(node: &control::NodeObj) -> io::Result<Vec<IpAddr>> {
 #[derive(Clone)]
 pub struct Tailscale {
     cfg: TailscaleConfig,
-    shared: Arc<AsyncMutex<Option<Arc<TailscaleShared>>>>,
+    shared: Arc<OnceCell<TailscaleRuntime>>,
+}
+
+struct TailscaleRuntime {
+    shared: Arc<TailscaleShared>,
+    persistent_identity: Option<control::PublicIdentity>,
 }
 
 impl std::fmt::Debug for Tailscale {
@@ -121,8 +126,30 @@ impl Tailscale {
         let cfg = TailscaleConfig::parse(obj, at)?;
         Ok(Self {
             cfg,
-            shared: Arc::new(AsyncMutex::new(None)),
+            shared: Arc::new(OnceCell::new()),
         })
+    }
+
+    /// Keep a ready mesh, including its control session and fixed UDP port.
+    /// Preparation leaves a dormant or still-initializing endpoint alone.
+    pub(crate) fn reuse_runtime_from(&mut self, previous: &Self) {
+        if self.cfg != previous.cfg {
+            return;
+        }
+        let Some(runtime) = previous.shared.get() else {
+            return;
+        };
+        if runtime.shared.cmd_tx.is_closed() {
+            return;
+        }
+        if !self.cfg.ephemeral
+            && let Some(directory) = self.cfg.state_directory.as_deref()
+            && (runtime.persistent_identity.is_none()
+                || control::read_persisted_identity(directory).ok() != runtime.persistent_identity)
+        {
+            return;
+        }
+        self.shared = Arc::clone(&previous.shared);
     }
 
     /// Register this identity. AuthURL is returned to the caller for browser login;
@@ -194,19 +221,18 @@ impl Tailscale {
     }
 
     pub async fn shared(&self) -> io::Result<Arc<TailscaleShared>> {
-        let mut guard = self.shared.lock().await;
-        if let Some(shared) = &*guard {
-            return Ok(Arc::clone(shared));
-        }
-
         // Keep registration and discovery state on the cold path.
-        let shared = Box::pin(self.initialize_shared()).await?;
-        *guard = Some(Arc::clone(&shared));
-        Ok(shared)
+        let runtime = self
+            .shared
+            .get_or_try_init(|| Box::pin(self.initialize_shared()))
+            .await?;
+        Ok(Arc::clone(&runtime.shared))
     }
 
-    async fn initialize_shared(&self) -> io::Result<Arc<TailscaleShared>> {
+    async fn initialize_shared(&self) -> io::Result<TailscaleRuntime> {
         let (response, map, node_key, machine) = self.register_context(None).await?;
+        let persistent_identity = (!self.cfg.ephemeral && self.cfg.state_directory.is_some())
+            .then(|| control::public_identity(&machine, &node_key));
         if response.machine_authorized != Some(true) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -484,7 +510,10 @@ impl Tailscale {
                 tokio::time::sleep(retry_after.unwrap_or_else(|| Duration::from_secs(delay))).await;
             }
         });
-        Ok(shared)
+        Ok(TailscaleRuntime {
+            shared,
+            persistent_identity,
+        })
     }
 
     pub async fn connect(&self, target: &Target) -> io::Result<AnyStream> {
@@ -725,5 +754,93 @@ mod tests {
         let shared =
             engine::spawn_tailscale_engine(ts.cfg.clone(), "100.64.0.1".parse().unwrap(), rx);
         assert_eq!(shared.next_id.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn hot_reload_reuses_ready_tailscale_mesh_on_unchanged_endpoint() {
+        use crate::route::{Outbound, Router};
+        use serde_json::json;
+
+        fn endpoint(inner: &crate::route::RouterInner, index: usize) -> &Tailscale {
+            let Outbound::Tailscale(endpoint) = &inner.outbounds[index] else {
+                panic!("expected Tailscale endpoint");
+            };
+            endpoint
+        }
+
+        for tagged in [true, false] {
+            let local = "100.64.0.1".parse().unwrap();
+            let key = x25519_dalek::StaticSecret::from([37; 32]);
+            let mesh = mesh::DirectMesh::bind(key, vec![local], 0).await.unwrap();
+            let port = mesh.local_addr().unwrap().port();
+            let mut config = json!({"type":"tailscale","ephemeral":true,"listen_port":port});
+            if tagged {
+                config["tag"] = json!("tail");
+            }
+            let root = json!({"outbounds":[{"type":"direct","tag":"direct"}],"endpoints":[config]});
+            let mut instance = crate::start(&root).await.unwrap();
+            let router = instance.router();
+            let mut next = root.clone();
+            next["endpoints"][0]["control_url"] = json!(config::DEFAULT_CONTROL_URL);
+            if tagged {
+                next["endpoints"].as_array_mut().unwrap().insert(
+                    0,
+                    json!({"type":"tailscale","tag":"inactive","listen_port":0}),
+                );
+            }
+            let new_index = if tagged { 2 } else { 1 };
+            let expected = {
+                let old = router.inner();
+                let old = endpoint(&old, 1);
+                let dormant = Router::prepare(&next, &router, false).unwrap();
+                assert!(!Arc::ptr_eq(
+                    &old.shared,
+                    &endpoint(&dormant.inner(), new_index).shared
+                ));
+
+                let (_tx, rx) = mpsc::channel(1);
+                let shared = engine::spawn_tailscale_engine_with_mesh(
+                    old.cfg.clone(),
+                    local,
+                    rx,
+                    Some(mesh),
+                );
+                let expected = Arc::downgrade(&shared);
+                assert!(
+                    old.shared
+                        .set(TailscaleRuntime {
+                            shared,
+                            persistent_identity: None
+                        })
+                        .is_ok()
+                );
+                expected
+            };
+
+            // Staged work through this endpoint must see the ready engine,
+            // not try to register again and bind its occupied port.
+            let prepared = Router::prepare(&next, &router, false).unwrap();
+            let inner = prepared.inner();
+            let staged = endpoint(&inner, new_index).shared.get().unwrap();
+            assert!(expected.ptr_eq(&Arc::downgrade(&staged.shared)));
+            drop(inner);
+            drop(prepared);
+
+            instance.reload_in_place(&next).await.unwrap();
+            let inner = router.inner();
+            let current = endpoint(&inner, new_index).shared.get().unwrap();
+            assert!(expected.ptr_eq(&Arc::downgrade(&current.shared)));
+            drop(inner);
+            assert!(
+                tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+                    .await
+                    .is_err()
+            );
+
+            next["endpoints"][new_index - 1]["hostname"] = json!("replacement");
+            instance.reload_in_place(&next).await.unwrap();
+            assert!(endpoint(&router.inner(), new_index).shared.get().is_none());
+            instance.shutdown_wait().await;
+        }
     }
 }

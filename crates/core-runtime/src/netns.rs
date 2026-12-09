@@ -9,21 +9,121 @@
 //! whatever ran next.
 
 use std::collections::HashMap;
-use std::io;
-use std::os::fd::AsRawFd;
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
-/// tag -> `/proc/<pid>/ns/net` or the configured path.
-fn tags() -> &'static RwLock<HashMap<String, String>> {
-    static TAGS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
-    TAGS.get_or_init(|| RwLock::new(HashMap::new()))
+struct Entry {
+    path: String,
+    handle: File,
 }
 
-/// The holder processes, kept alive by holding their stdin open: when the pipe
-/// closes, `hold` returns and the namespace goes with it.
-fn holders() -> &'static Mutex<Vec<std::process::Child>> {
-    static HOLDERS: OnceLock<Mutex<Vec<std::process::Child>>> = OnceLock::new();
-    HOLDERS.get_or_init(|| Mutex::new(Vec::new()))
+#[derive(Default)]
+struct Registry {
+    active: Vec<Weak<NamespaceSet>>,
+    // The standalone setup API owns its manager until setup is called again.
+    standalone: Option<(Vec<Namespace>, Arc<NamespaceSet>)>,
+}
+
+impl Registry {
+    fn latest(&self) -> Option<Arc<NamespaceSet>> {
+        self.active.iter().rev().find_map(Weak::upgrade)
+    }
+}
+
+fn registry() -> &'static RwLock<Registry> {
+    static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
+    REGISTRY.get_or_init(RwLock::default)
+}
+
+fn latest() -> Option<Arc<NamespaceSet>> {
+    registry().read().expect("netns registry").latest()
+}
+
+/// A non-owning binding carried by one instance's dial options.
+#[derive(Clone, Debug)]
+pub struct DialScope(Weak<NamespaceSet>);
+
+impl PartialEq for DialScope {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for DialScope {}
+
+tokio::task_local! {
+    static SCOPED_NAMESPACES: DialScope;
+}
+
+impl DialScope {
+    pub(crate) fn current() -> Option<Self> {
+        SCOPED_NAMESPACES.try_with(Clone::clone).ok()
+    }
+
+    pub(crate) fn sync_scope<T>(&self, f: impl FnOnce() -> T) -> T {
+        SCOPED_NAMESPACES.sync_scope(self.clone(), f)
+    }
+
+    pub(crate) async fn scope<T>(&self, future: impl std::future::Future<Output = T>) -> T {
+        SCOPED_NAMESPACES.scope(self.clone(), future).await
+    }
+}
+
+/// The startup and shutdown owner of all namespace resources for one instance.
+#[derive(Default)]
+pub(crate) struct NamespaceSet {
+    pid_files: Mutex<Vec<OwnedPidFile>>,
+    holders: Vec<Holder>,
+    entries: RwLock<HashMap<String, Entry>>,
+    log: Vec<String>,
+}
+
+impl NamespaceSet {
+    pub(crate) fn scope(self: &Arc<Self>) -> DialScope {
+        DialScope(Arc::downgrade(self))
+    }
+
+    pub(crate) fn log_lines(&self) -> &[String] {
+        &self.log
+    }
+
+    fn advertise(self: &Arc<Self>, registry: &mut Registry) {
+        registry.active.retain(|entry| entry.strong_count() > 0);
+        registry.active.push(Arc::downgrade(self));
+    }
+
+    pub(crate) fn publish(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.publish_pid_files()?;
+        self.advertise(&mut registry().write().expect("netns registry"));
+        Ok(())
+    }
+
+    fn publish_pid_files(&self) -> anyhow::Result<()> {
+        let mut files = self
+            .holders
+            .iter()
+            .filter_map(|holder| {
+                holder
+                    .pid_path
+                    .as_deref()
+                    .map(|path| (path, holder.child.id()))
+            })
+            .map(|(path, pid)| {
+                OwnedPidFile::create(path, pid).map_err(|error| {
+                    anyhow::anyhow!("network namespace pid file {}: {error}", path.display())
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for file in &mut files {
+            file.commit();
+        }
+        *self.pid_files.lock().expect("netns pid files") = files;
+        Ok(())
+    }
 }
 
 /// One entry of the `network_namespaces` section.
@@ -35,7 +135,7 @@ pub enum Kind {
     Unshare,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Namespace {
     pub kind: Kind,
     pub tag: String,
@@ -52,53 +152,152 @@ fn default_path(path: &str) -> String {
     }
 }
 
-/// Read the section, check the `default` paths, and start the `unshare`
-/// holders. Anything wrong here fails the start, as it does in the reference: a
-/// namespace that cannot be entered is not something to discover on the first
-/// dial. Returns the log lines the start should print.
+/// Standalone manager. Prepare all entries before replacing the current one.
 pub fn setup(list: &[Namespace]) -> anyhow::Result<Vec<String>> {
-    let mut map = HashMap::new();
-    let mut log = Vec::new();
+    static SETUP: Mutex<()> = Mutex::new(());
+    let _setup = SETUP.lock().expect("standalone netns setup");
+    let existing = registry()
+        .read()
+        .expect("netns registry")
+        .standalone
+        .as_ref()
+        .filter(|(configured, _)| {
+            configured == list && list.iter().any(|entry| entry.kind == Kind::Unshare)
+        })
+        .map(|(_, manager)| Arc::clone(manager));
+    if let Some(manager) = existing {
+        let mut defaults = Vec::new();
+        for entry in list.iter().filter(|entry| entry.kind == Kind::Default) {
+            defaults.push((entry.tag.clone(), open_default(entry)?));
+        }
+        manager
+            .entries
+            .write()
+            .expect("netns entries")
+            .extend(defaults);
+        return Ok(manager.log.clone());
+    }
+
+    let active = prepare(list)?;
+    active.publish_pid_files()?;
+    let log = active.log.clone();
+    let previous = {
+        let mut registry = registry().write().expect("netns registry");
+        active.advertise(&mut registry);
+        registry.standalone.replace((list.to_vec(), active))
+    };
+    drop(previous);
+    Ok(log)
+}
+
+/// Stage namespace handles and children without changing the running manager.
+pub(crate) fn prepare(list: &[Namespace]) -> anyhow::Result<Arc<NamespaceSet>> {
+    let mut namespaces = NamespaceSet::default();
     for entry in list {
         if entry.tag.is_empty() {
             anyhow::bail!("network namespace: missing tag");
         }
-        if map.contains_key(&entry.tag) {
+        let entries = namespaces.entries.get_mut().expect("netns entries");
+        if entries.contains_key(&entry.tag) {
             anyhow::bail!("network namespace: duplicated tag: {}", entry.tag);
         }
-        let path = match entry.kind {
-            Kind::Default => {
-                if entry.path.is_empty() {
-                    anyhow::bail!("network namespace[{}]: missing path", entry.tag);
-                }
-                let path = default_path(&entry.path);
-                if !std::path::Path::new(&path).exists() {
-                    anyhow::bail!("network namespace[{}]: {path}: no such file", entry.tag);
-                }
-                path
-            }
+        let namespace = match entry.kind {
+            Kind::Default => open_default(entry)?,
             Kind::Unshare => {
-                let (path, pid) = start_holder(entry.pid_file.as_deref())?;
-                log.push(format!(
+                let (holder, path, handle) = start_holder(entry.pid_file.as_deref())?;
+                let pid = holder.child.id();
+                namespaces.log.push(format!(
                     "network namespace[{}]: holder pid {pid}, enter with: nsenter -n -t {pid}",
                     entry.tag
                 ));
-                path
+                namespaces.holders.push(holder);
+                Entry { path, handle }
             }
         };
-        map.insert(entry.tag.clone(), path);
+        entries.insert(entry.tag.clone(), namespace);
     }
-    *tags().write().expect("netns tags") = map;
-    Ok(log)
+    Ok(Arc::new(namespaces))
+}
+
+fn open_default(entry: &Namespace) -> anyhow::Result<Entry> {
+    if entry.path.is_empty() {
+        anyhow::bail!("network namespace[{}]: missing path", entry.tag);
+    }
+    let path = default_path(&entry.path);
+    let handle = open_path(&path)
+        .and_then(check_netns_type)
+        .map_err(|error| anyhow::anyhow!("network namespace[{}]: {error}", entry.tag))?;
+    Ok(Entry { path, handle })
 }
 
 /// A `netns` value is a tag first, then a name or a path, which is the order
 /// the reference resolves it in.
 pub fn resolve_path(name_or_tag: &str) -> String {
-    match tags().read().expect("netns tags").get(name_or_tag) {
-        Some(path) => path.clone(),
-        None => default_path(name_or_tag),
+    let namespaces = match DialScope::current() {
+        Some(scope) => scope.0.upgrade(),
+        None => latest(),
+    };
+    namespaces
+        .and_then(|set| {
+            set.entries
+                .read()
+                .expect("netns entries")
+                .get(name_or_tag)
+                .map(|entry| entry.path.clone())
+        })
+        .unwrap_or_else(|| default_path(name_or_tag))
+}
+
+fn open_path(path: &str) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                io::Error::new(error.kind(), format!("get netns {path}: no such file"))
+            } else {
+                io::Error::new(error.kind(), format!("get netns {path}: {error}"))
+            }
+        })
+}
+
+fn check_netns_type(file: File) -> io::Result<File> {
+    // SAFETY: this ioctl takes only an open fd and returns the CLONE_NEW* type.
+    let kind = unsafe { libc::ioctl(file.as_raw_fd(), libc::NS_GET_NSTYPE) };
+    if kind == libc::CLONE_NEWNET {
+        return Ok(file);
     }
+    let error = if kind < 0 {
+        io::Error::other(format!(
+            "not a network namespace: {}",
+            io::Error::last_os_error()
+        ))
+    } else {
+        io::Error::new(io::ErrorKind::InvalidInput, "expected a network namespace")
+    };
+    Err(error)
+}
+
+/// Resolve on the calling thread, before handing work to the blocking pool.
+/// A cloned handle stays tied to the same namespace even if its owner shuts down.
+pub(crate) fn open(name_or_tag: &str, scope: Option<&DialScope>) -> io::Result<File> {
+    let namespaces = match scope {
+        Some(scope) => Some(scope.0.upgrade().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "network namespace manager stopped",
+            )
+        })?),
+        None => latest(),
+    };
+    if let Some(set) = namespaces {
+        let entries = set.entries.read().expect("netns entries");
+        if let Some(entry) = entries.get(name_or_tag) {
+            return entry.handle.try_clone();
+        }
+    }
+    open_path(&default_path(name_or_tag))
 }
 
 /// Run `block` inside the namespace, on a thread that belongs to nothing else.
@@ -111,23 +310,30 @@ where
     T: Send + 'static,
     F: FnOnce() -> io::Result<T> + Send + 'static,
 {
-    let path = resolve_path(name_or_tag);
-    std::thread::spawn(move || {
-        let file = std::fs::File::open(&path)
-            .map_err(|e| io::Error::other(format!("get netns {path}: {e}")))?;
-        // SAFETY: `file` is an open namespace handle for the duration of the call
-        if unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        block()
-    })
-    .join()
-    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    let scope = DialScope::current();
+    in_namespace_fd(open(name_or_tag, scope.as_ref())?, block)
+}
+
+pub(crate) fn in_namespace_fd<T, F>(file: File, block: F) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> io::Result<T> + Send + 'static,
+{
+    std::thread::Builder::new()
+        .spawn(move || {
+            // SAFETY: `file` is an open namespace handle for the duration of the call.
+            if unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            block()
+        })?
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 
 /// Start a process in a fresh network namespace and keep it alive. The path is
 /// `/proc/<pid>/ns/net`, which is what `nsenter -n -t <pid>` wants.
-fn start_holder(pid_file: Option<&str>) -> anyhow::Result<(String, u32)> {
+fn start_holder(pid_file: Option<&str>) -> anyhow::Result<(Holder, String, File)> {
     use std::os::unix::process::CommandExt as _;
 
     let exe = std::env::current_exe()?;
@@ -145,20 +351,195 @@ fn start_holder(pid_file: Option<&str>) -> anyhow::Result<(String, u32)> {
             Ok(())
         });
     }
-    let child = command.spawn()?;
-    let pid = child.id();
-    if let Some(path) = pid_file {
-        if let Some(parent) = std::path::Path::new(path).parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(path, format!("{pid}\n"))?;
-    }
-    holders().lock().expect("netns holders").push(child);
+    let holder = Holder {
+        child: command.spawn()?,
+        pid_path: pid_file.map(PathBuf::from),
+    };
+    let pid = holder.child.id();
     let path = format!("/proc/{pid}/ns/net");
+    let handle = open_path(&path)?;
     // the holder starts with loopback down and nothing else; the reference
     // brings `lo` up before anyone uses the namespace, and so do we
-    in_namespace(&path, loopback_up)?;
-    Ok((path, pid))
+    in_namespace_fd(handle.try_clone()?, loopback_up)?;
+    Ok((holder, path, handle))
+}
+
+struct Holder {
+    child: std::process::Child,
+    pid_path: Option<PathBuf>,
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        // The helper has no stop work beyond closing its descriptors. Kill
+        // before waiting so a stuck child cannot hold the instance open.
+        let _ = self.child.kill();
+        if let Err(error) = self.child.wait() {
+            crate::logging::warn(format_args!(
+                "network namespace holder {}: reap failed ({error})",
+                self.child.id()
+            ));
+        }
+    }
+}
+
+struct OwnedPidFile {
+    path: PathBuf,
+    file: File,
+    previous: Option<Vec<u8>>,
+    // Unset until the first write succeeds: a partial write still belongs
+    // to the rollback guard.
+    written: Option<Vec<u8>>,
+}
+
+impl OwnedPidFile {
+    fn create(path: &Path, pid: u32) -> io::Result<Self> {
+        let absolute = std::path::absolute(path)?;
+        let path = absolute.as_path();
+        if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        let (file, previous) = match options.clone().create_new(true).open(path) {
+            Ok(file) => {
+                let guard = Self {
+                    path: path.into(),
+                    file,
+                    previous: None,
+                    written: None,
+                };
+                lock_pid_file(&guard.file)?;
+                return guard.write_pid(pid);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let mut file = options.open(path)?;
+                lock_pid_file(&file)?;
+                let metadata = file.metadata()?;
+                // SAFETY: geteuid has no preconditions.
+                let owner = unsafe { libc::geteuid() };
+                if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != owner {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "existing pid file is not owned by this user",
+                    ));
+                }
+                let previous = read_pid_file(&mut file)?;
+                if !stale_holder_pid(&previous) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "existing pid file has a live or unrecognized PID",
+                    ));
+                }
+                (file, Some(previous))
+            }
+            Err(error) => return Err(error),
+        };
+        let guard = Self {
+            path: path.into(),
+            file,
+            previous,
+            written: None,
+        };
+        if !guard.is_current_path()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "pid file changed",
+            ));
+        }
+        guard.write_pid(pid)
+    }
+
+    fn write_pid(mut self, pid: u32) -> io::Result<Self> {
+        let bytes = format!("{pid}\n").into_bytes();
+        write_pid_file(&mut self.file, &bytes)?;
+        self.written = Some(bytes);
+        Ok(self)
+    }
+
+    fn commit(&mut self) {
+        self.previous = None;
+    }
+
+    fn is_current_path(&self) -> io::Result<bool> {
+        let ours = self.file.metadata()?;
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(current) => Ok(ours.dev() == current.dev() && ours.ino() == current.ino()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn cleanup(&mut self) -> io::Result<()> {
+        if !self.is_current_path()? {
+            return Ok(());
+        }
+        if let Some(written) = &self.written
+            && read_pid_file(&mut self.file)? != *written
+        {
+            return Ok(());
+        }
+        if let Some(previous) = &self.previous {
+            write_pid_file(&mut self.file, previous)
+        } else {
+            std::fs::remove_file(&self.path)
+        }
+    }
+}
+
+impl Drop for OwnedPidFile {
+    fn drop(&mut self) {
+        if let Err(error) = self.cleanup()
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            crate::logging::warn(format_args!(
+                "network namespace pid file {}: cleanup failed ({error})",
+                self.path.display()
+            ));
+        }
+    }
+}
+
+fn lock_pid_file(file: &File) -> io::Result<()> {
+    // SAFETY: file is an open descriptor held for the own/restore lifetime.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn read_pid_file(file: &mut File) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.rewind()?;
+    file.take(32).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn write_pid_file(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    file.rewind()?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)
+}
+
+fn stale_holder_pid(bytes: &[u8]) -> bool {
+    let Some(pid) = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|line| line.strip_suffix('\n'))
+        .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+        .filter(|&pid| pid > 1)
+    else {
+        return false;
+    };
+    if format!("{pid}\n").as_bytes() != bytes {
+        return false;
+    }
+    // SAFETY: signal zero checks existence without signaling the PID.
+    let absent = unsafe { libc::kill(pid, 0) != 0 };
+    absent && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// `ip link set lo up`, without `ip`: SIOCGIFFLAGS to read the flags, IFF_UP to
@@ -171,17 +552,17 @@ fn loopback_up() -> io::Result<()> {
     // SAFETY: `ifreq` is a live, correctly sized request for `lo`, and the
     // socket is only asked for its flags
     unsafe {
-        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let get = libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut ifreq);
+        let fd = OwnedFd::from_raw_fd(fd);
+        let get = libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut ifreq);
         if get < 0 {
             return Err(io::Error::last_os_error());
         }
         ifreq.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
-        let set = libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &ifreq);
-        libc::close(fd);
+        let set = libc::ioctl(fd.as_raw_fd(), libc::SIOCSIFFLAGS as _, &ifreq);
         if set < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -191,8 +572,6 @@ fn loopback_up() -> io::Result<()> {
 
 /// What the holder subcommand does: nothing, until stdin closes.
 pub fn hold() {
-    use std::io::Read as _;
-
     let mut buffer = [0u8; 1];
     loop {
         match std::io::stdin().read(&mut buffer) {
@@ -214,12 +593,187 @@ mod tests {
 
     #[test]
     fn a_tag_wins_over_a_name() {
-        let mut map = HashMap::new();
-        map.insert("vpn".to_string(), "/proc/42/ns/net".to_string());
-        *tags().write().expect("tags") = map;
-        assert_eq!(resolve_path("vpn"), "/proc/42/ns/net");
-        assert_eq!(resolve_path("other"), "/run/netns/other");
-        *tags().write().expect("tags") = HashMap::new();
+        let namespaces = prepare(&[Namespace {
+            kind: Kind::Default,
+            tag: "vpn".into(),
+            path: "/proc/self/ns/net".into(),
+            pid_file: None,
+        }])
+        .unwrap();
+        namespaces.scope().sync_scope(|| {
+            assert_eq!(resolve_path("vpn"), "/proc/self/ns/net");
+            assert_eq!(resolve_path("other"), "/run/netns/other");
+        });
+    }
+
+    #[test]
+    fn only_a_published_generation_replaces_the_active_namespace_manager() {
+        let mut registry = Registry::default();
+        let old = prepare(&[]).unwrap();
+        old.advertise(&mut registry);
+        let candidate = prepare(&[]).unwrap();
+        assert!(Arc::ptr_eq(&registry.latest().unwrap(), &old));
+        candidate.advertise(&mut registry);
+        assert!(Arc::ptr_eq(&registry.latest().unwrap(), &candidate));
+        drop(candidate);
+        assert!(Arc::ptr_eq(&registry.latest().unwrap(), &old));
+        drop(old);
+        assert!(registry.latest().is_none());
+    }
+
+    fn test_directory(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xrust-netns-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn fixture_holder(path: PathBuf) -> Holder {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read unused"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        Holder {
+            child,
+            pid_path: Some(path),
+        }
+    }
+
+    #[test]
+    fn default_namespace_requires_a_network_namespace_descriptor() {
+        let regular_file = std::env::current_exe().unwrap();
+        for path in [regular_file.as_path(), Path::new("/proc/self/ns/mnt")] {
+            let error = prepare(&[Namespace {
+                kind: Kind::Default,
+                tag: "wrong-type".into(),
+                path: path.to_string_lossy().into_owned(),
+                pid_file: None,
+            }])
+            .err()
+            .unwrap();
+            assert!(error.to_string().contains("network namespace"), "{error}");
+        }
+    }
+
+    #[test]
+    fn repeated_standalone_setup_keeps_the_same_holder() {
+        let dir = test_directory("standalone-repeat");
+        let path = dir.join("owned.pid");
+        let default_path = dir.join("existing");
+        std::os::unix::fs::symlink("/proc/self/ns/net", &default_path).unwrap();
+        let config = vec![
+            Namespace {
+                kind: Kind::Unshare,
+                tag: "same".into(),
+                path: String::new(),
+                pid_file: Some(path.to_string_lossy().into_owned()),
+            },
+            Namespace {
+                kind: Kind::Default,
+                tag: "external".into(),
+                path: default_path.to_string_lossy().into_owned(),
+                pid_file: None,
+            },
+        ];
+        let holder = fixture_holder(path.clone());
+        let pid = holder.child.id();
+        let namespace = Arc::new(NamespaceSet {
+            holders: vec![holder],
+            log: vec![format!("holder {pid}")],
+            ..Default::default()
+        });
+        namespace.publish_pid_files().unwrap();
+        let previous = registry()
+            .write()
+            .unwrap()
+            .standalone
+            .replace((config.clone(), Arc::clone(&namespace)));
+        let result = setup(&config);
+        std::fs::remove_file(default_path).unwrap();
+        let removed = setup(&config);
+        registry().write().unwrap().standalone = previous;
+        assert_eq!(result.unwrap(), [format!("holder {pid}")]);
+        assert!(removed.unwrap_err().to_string().contains("no such file"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{pid}\n"));
+        drop(namespace);
+        assert!(!path.exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_pid_file_publication_restores_stale_file_and_reaps_children() {
+        let dir = test_directory("rollback");
+        let stale_path = dir.join("stale.pid");
+        let live_path = dir.join("live.pid");
+        // Linux's pid_max cannot reach INT_MAX.
+        let stale = format!("{}\n", libc::pid_t::MAX);
+        let live = format!("{}\n", std::process::id());
+        std::fs::write(&stale_path, &stale).unwrap();
+        std::fs::write(&live_path, &live).unwrap();
+        let namespaces = NamespaceSet {
+            holders: vec![
+                fixture_holder(stale_path.clone()),
+                fixture_holder(live_path.clone()),
+            ],
+            ..Default::default()
+        };
+        let children: Vec<_> = namespaces
+            .holders
+            .iter()
+            .map(|holder| format!("/proc/{}", holder.child.id()))
+            .collect();
+        assert!(children.iter().all(|path| Path::new(path).exists()));
+        assert!(namespaces.publish_pid_files().is_err());
+        assert_eq!(std::fs::read_to_string(&stale_path).unwrap(), stale);
+        assert_eq!(std::fs::read_to_string(&live_path).unwrap(), live);
+        drop(namespaces);
+        assert!(children.iter().all(|path| !Path::new(path).exists()));
+        std::fs::remove_file(stale_path).unwrap();
+        std::fs::remove_file(live_path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn shutdown_removes_only_the_owned_pid_file() {
+        let dir = test_directory("owned");
+        let owned_path = dir.join("owned.pid");
+        let replaced_path = dir.join("replaced.pid");
+        let saved_path = dir.join("saved.pid");
+        let namespaces = NamespaceSet {
+            holders: vec![
+                fixture_holder(owned_path.clone()),
+                fixture_holder(replaced_path.clone()),
+            ],
+            ..Default::default()
+        };
+        assert!(!owned_path.exists());
+        assert!(!replaced_path.exists());
+        std::fs::write(&owned_path, format!("{}\n", libc::pid_t::MAX)).unwrap();
+        namespaces.publish_pid_files().unwrap();
+        for holder in &namespaces.holders {
+            assert_eq!(
+                std::fs::read_to_string(holder.pid_path.as_ref().unwrap()).unwrap(),
+                format!("{}\n", holder.child.id())
+            );
+        }
+        std::fs::rename(&replaced_path, &saved_path).unwrap();
+        std::fs::write(&replaced_path, "replacement").unwrap();
+        drop(namespaces);
+        assert!(!owned_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&replaced_path).unwrap(),
+            "replacement"
+        );
+        std::fs::remove_file(replaced_path).unwrap();
+        std::fs::remove_file(saved_path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

@@ -15,6 +15,9 @@ pub struct MmapView<'a> {
     pub(crate) dest_v6: &'a [Ipv6Entry],
     pub(crate) dest_ports: &'a [PortRangeEntry],
     pub(crate) string_table: &'a [u8],
+    // None for a raw view. MmapRuleSet supplies an empty slice for already
+    // monotone ends, or the prefix maxima for overlapping legacy ranges.
+    pub(super) port_max_ends: Option<&'a [u16]>,
 }
 
 impl<'a> MmapView<'a> {
@@ -80,6 +83,7 @@ impl<'a> MmapView<'a> {
             dest_v6,
             dest_ports,
             string_table,
+            port_max_ends: None,
         })
     }
 
@@ -104,12 +108,12 @@ impl<'a> MmapView<'a> {
         self.header.total_rules as usize
     }
 
-    /// Match a live connection context with 0 bytes heap allocation.
+    /// Match a live connection context against the stored tables.
     pub fn matches(&self, ctx: &ConnContext) -> bool {
         // 1. Match destination domain
         for host in domain_hosts(ctx) {
             #[allow(clippy::collapsible_if)]
-            if self.matches_domain(&host) {
+            if self.matches_normalized_domain(&host) {
                 return true;
             }
         }
@@ -123,58 +127,63 @@ impl<'a> MmapView<'a> {
         }
 
         // 3. Match destination Port
-        let port = ctx.destination.port();
-        port != 0 && self.matches_port(port)
+        self.matches_port(ctx.destination.port())
     }
 
     /// Match exact domain, suffix, or keyword.
     pub fn matches_domain(&self, domain: &str) -> bool {
-        let domain_lower = domain.to_ascii_lowercase();
+        if domain.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            self.matches_normalized_domain(&domain.to_ascii_lowercase())
+        } else {
+            self.matches_normalized_domain(domain)
+        }
+    }
 
-        // Exact domain binary search O(log N)
-        if !self.domains.is_empty() {
-            let found = self.domains.binary_search_by(|entry| {
-                entry
-                    .as_str(self.string_table)
-                    .unwrap_or("")
-                    .cmp(&domain_lower)
-            });
-            if found.is_ok() {
+    fn matches_normalized_domain(&self, domain: &str) -> bool {
+        let contains = |table: &[DomainEntry], name: &str| {
+            table
+                .binary_search_by(|entry| entry.as_str(self.string_table).unwrap_or("").cmp(name))
+                .is_ok()
+        };
+        if contains(self.domains, domain) {
+            return true;
+        }
+
+        if !self.suffixes.is_empty() {
+            // Plain table entries match the apex and label parents.
+            if contains(self.suffixes, domain)
+                || domain
+                    .match_indices('.')
+                    .any(|(at, _)| contains(self.suffixes, &domain[at + 1..]))
+            {
+                return true;
+            }
+            // Only search literal dot boundaries if the table has any. The
+            // first suffix in most historical tables already sorts past '.'.
+            let first = self.suffixes[0].as_str(self.string_table).unwrap_or("");
+            let dotted_at = if first < "." {
+                self.suffixes
+                    .partition_point(|entry| entry.as_str(self.string_table).unwrap_or("") < ".")
+            } else {
+                0
+            };
+            if self
+                .suffixes
+                .get(dotted_at)
+                .and_then(|entry| entry.as_str(self.string_table))
+                .is_some_and(|suffix| suffix.starts_with('.'))
+                && domain
+                    .match_indices('.')
+                    .any(|(at, _)| contains(&self.suffixes[dotted_at..], &domain[at..]))
+            {
                 return true;
             }
         }
 
-        // Domain suffix matching by walking label parents
-        if !self.suffixes.is_empty() {
-            let mut curr = domain_lower.as_str();
-            loop {
-                let found = self.suffixes.binary_search_by(|entry| {
-                    entry.as_str(self.string_table).unwrap_or("").cmp(curr)
-                });
-                if found.is_ok() {
-                    return true;
-                }
-                if let Some(pos) = curr.find('.') {
-                    curr = &curr[pos + 1..];
-                } else {
-                    break;
-                }
-            }
-        }
-
-        // Keyword search
-        if !self.keywords.is_empty() {
-            for entry in self.keywords {
-                if let Some(kw) = entry.as_str(self.string_table) {
-                    #[allow(clippy::collapsible_if)]
-                    if domain_lower.contains(kw) {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        false
+        self.keywords
+            .iter()
+            .filter_map(|entry| entry.as_str(self.string_table))
+            .any(|keyword| domain.contains(keyword))
     }
 
     /// Match IP against IPv4 and IPv6 CIDR tables.
@@ -215,11 +224,34 @@ impl<'a> MmapView<'a> {
 
     /// Match destination port against sorted port ranges.
     pub fn matches_port(&self, port: u16) -> bool {
-        if self.dest_ports.is_empty() {
-            return false;
-        }
-        // partition_point gives first range where start > port
         let idx = self.dest_ports.partition_point(|range| range.start <= port);
-        idx > 0 && port <= self.dest_ports[idx - 1].end
+        let Some(last) = idx.checked_sub(1) else {
+            return false;
+        };
+        match self.port_max_ends {
+            Some(ends) => port <= ends.get(last).copied().unwrap_or(self.dest_ports[last].end),
+            None => self.dest_ports[..idx]
+                .iter()
+                .rev()
+                .any(|range| port <= range.end),
+        }
+    }
+
+    /// Keep a lookup aid only for tables whose range ends decrease.
+    pub(super) fn build_port_max_ends(&self) -> Box<[u16]> {
+        if self
+            .dest_ports
+            .windows(2)
+            .all(|pair| pair[0].end <= pair[1].end)
+        {
+            return Box::default();
+        }
+        self.dest_ports
+            .iter()
+            .scan(0, |max_end, range| {
+                *max_end = (*max_end).max(range.end);
+                Some(*max_end)
+            })
+            .collect()
     }
 }

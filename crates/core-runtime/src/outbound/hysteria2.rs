@@ -5,8 +5,8 @@
 use portable_atomic::AtomicU64;
 use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -34,10 +34,12 @@ const DEFAULT_HANDSHAKE: Duration = Duration::from_secs(15);
 const DEFAULT_CONNECT: Duration = Duration::from_secs(5);
 
 type H3SendRequest = h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>;
+type Hy2Pool = tokio::sync::Mutex<Vec<Arc<Hy2Shared>>>;
 
 pub struct Hysteria2 {
     routing_mark: Option<u32>,
     server: String,
+    server_is_name: bool,
     port: u16,
     server_port_ranges: Vec<(u16, u16)>,
     hop_interval: Duration,
@@ -55,7 +57,10 @@ pub struct Hysteria2 {
     quic: QuicTunnelOptions,
     tls: TlsOptions,
     connect_timeout: Duration,
-    shared: tokio::sync::Mutex<Vec<Arc<Hy2Shared>>>,
+    pool: OnceLock<Arc<Hy2Pool>>,
+    // A hostname dial from a standalone router or a staged download can
+    // use process DNS. Its sessions are ineligible for adoption on reload.
+    unbound_pool: OnceLock<Box<Hy2Pool>>,
 }
 
 impl Hysteria2 {
@@ -180,6 +185,8 @@ impl Hysteria2 {
 
         let tls = TlsOptions::from_outbound(obj, &server, at)?
             .ok_or_else(|| anyhow::anyhow!("{at}: TLS is required for hysteria2"))?;
+        tls.require_quic_tls_version()
+            .map_err(|error| anyhow::anyhow!("{at}.tls.max_version: {error}"))?;
         let quic =
             QuicTunnelOptions::parse(obj, at, QuicTunnelDefaults::hysteria2_chrome_client())?;
         let connect_timeout = parse_duration(
@@ -190,6 +197,7 @@ impl Hysteria2 {
 
         Ok(Self {
             routing_mark: crate::outbound::dial::transport_routing_mark(obj)?,
+            server_is_name: crate::dns::transport::is_ip_literal(&server).is_none(),
             server,
             port,
             server_port_ranges,
@@ -205,7 +213,8 @@ impl Hysteria2 {
             quic,
             tls,
             connect_timeout,
-            shared: tokio::sync::Mutex::new(Vec::new()),
+            pool: OnceLock::new(),
+            unbound_pool: OnceLock::new(),
         })
     }
 
@@ -217,8 +226,25 @@ impl Hysteria2 {
         }
     }
 
+    fn transport_pool(&self) -> &Arc<Hy2Pool> {
+        self.pool.get_or_init(Arc::default)
+    }
+
+    /// Only publish the shared pool for compatible transports. A candidate
+    /// already used by a staged download keeps the pool its streams use.
+    pub(crate) fn reuse_sessions_from(&self, previous: &Self) {
+        if let Some(pool) = previous.pool.get() {
+            let _ = self.pool.set(Arc::clone(pool));
+        }
+    }
+
     async fn shared(&self) -> io::Result<Arc<Hy2Shared>> {
-        let mut pool = self.shared.lock().await;
+        let pool = if self.server_is_name && !crate::route::has_bound_dns_scope() {
+            self.unbound_pool.get_or_init(Box::default).as_ref()
+        } else {
+            self.transport_pool().as_ref()
+        };
+        let mut pool = pool.lock().await;
         // hopping happens inside the connection (relay), so only closed ones go
         pool.retain(|s| s.conn.close_reason().is_none());
         let best = pool.iter().min_by_key(|s| s.leases.load(Ordering::Relaxed));
@@ -1027,31 +1053,38 @@ mod tests {
     const CERT_PEM: &str = include_str!("../../../../tests/golden/certs/localhost.crt");
     const KEY_PEM: &str = include_str!("../../../../tests/golden/certs/localhost.key");
 
-    async fn start_test_client() -> Hysteria2 {
+    async fn test_client_config(listen: &str, salamander: bool) -> Value {
         let router = crate::route::Router::new(
             &serde_json::json!({"outbounds": [{"type": "direct", "tag": "direct"}]}),
         )
         .expect("router");
-        let cfg = serde_json::json!({
-            "type": "hysteria2", "tag": "hy2-in", "listen": "127.0.0.1", "listen_port": 0,
+        let mut cfg = serde_json::json!({
+            "type": "hysteria2", "tag": "hy2-in", "listen": listen, "listen_port": 0,
             "users": [{"name": "u", "password": "udp-pass"}],
             "tls": {"enabled": true, "certificate": CERT_PEM, "key": KEY_PEM}
         });
+        if salamander {
+            cfg["obfs"] = serde_json::json!({"type":"salamander","password":"obfs-fixture"});
+        }
         let server = crate::inbound::hysteria2::Hysteria2::bind(&cfg, router)
             .await
             .expect("bind hy2 inbound");
         let port = server.local_addr().expect("server addr").port();
         tokio::spawn(server.serve());
-        let cfg = serde_json::json!({
-            "type": "hysteria2", "tag": "hy2-out", "server": "127.0.0.1",
+        serde_json::json!({
+            "type": "hysteria2", "tag": "hy2-out", "server": listen,
             "server_port": port, "password": "udp-pass",
+            "obfs": cfg["obfs"],
             "tls": {"enabled": true, "insecure": true, "server_name": "localhost"}
-        });
+        })
+    }
+
+    async fn start_test_client() -> Hysteria2 {
+        let cfg = test_client_config("127.0.0.1", false).await;
         Hysteria2::build(cfg.as_object().unwrap(), "out").unwrap()
     }
 
-    async fn udp_test_pair() -> (Hysteria2, std::net::SocketAddr) {
-        let out = start_test_client().await;
+    async fn udp_echo() -> std::net::SocketAddr {
         let echo = tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("bind udp echo");
@@ -1062,7 +1095,244 @@ mod tests {
                 let _ = echo.send_to(&buf[..n], from).await;
             }
         });
-        (out, echo_addr)
+        echo_addr
+    }
+
+    async fn udp_test_pair() -> (Hysteria2, std::net::SocketAddr) {
+        (start_test_client().await, udp_echo().await)
+    }
+
+    #[tokio::test]
+    async fn hot_reload_keeps_compatible_hy2_tcp_and_udp_sessions() {
+        use crate::route::{Outbound, Router};
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, UdpSocket};
+
+        async fn session(router: &Router) -> std::sync::Weak<Hy2Shared> {
+            let inner = router.inner();
+            let index = inner.index_of("hy2-out").unwrap();
+            let Outbound::Hysteria2(outbound) = &inner.outbounds[index] else {
+                panic!("expected HY2 outbound");
+            };
+            let pool = outbound.transport_pool().lock().await;
+            assert_eq!(pool.len(), 1);
+            Arc::downgrade(&pool[0])
+        }
+
+        async fn echo_tcp(stream: &mut AnyStream, payload: &[u8]) {
+            stream.write_all(payload).await.unwrap();
+            let mut answer = vec![0; payload.len()];
+            stream.read_exact(&mut answer).await.unwrap();
+            assert_eq!(&answer, payload);
+        }
+
+        async fn echo_udp(socket: &UdpSocket, payload: &[u8]) {
+            socket.send(payload).await.unwrap();
+            let mut answer = [0; 64];
+            let len = socket.recv(&mut answer).await.unwrap();
+            assert_eq!(&answer[..len], payload);
+        }
+
+        // IPv6 Salamander uses the relay even on Linux, where IPv4 can use
+        // a native obfuscating socket.
+        for (listen, salamander) in [("127.0.0.1", false), ("127.0.0.1", true), ("::1", true)] {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                let mut config = test_client_config(listen, salamander).await;
+                config["tls"]["certificate"] = json!(CERT_PEM);
+                config["tls"]["insecure"] = json!(false);
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let tcp_target = Target::Ip(listener.local_addr().unwrap());
+                let echo = tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        tokio::spawn(async move {
+                            let (mut read, mut write) = stream.into_split();
+                            let _ = tokio::io::copy(&mut read, &mut write).await;
+                        });
+                    }
+                });
+                let udp_target = Target::Ip(udp_echo().await);
+                let mut root = json!({"outbounds":[config],"route":{"final":"hy2-out"}});
+                if !salamander {
+                    root["outbounds"][0]["server"] = json!("hy2.loopback.test");
+                    root["dns"] = json!({"servers":[{"type":"hosts","tag":"fixture","path":[],
+                        "predefined":{"hy2.loopback.test":"127.0.0.1"}}]});
+                }
+                let mut instance = crate::start(&root).await.unwrap();
+                let router = instance.router();
+                let mut tcp = router
+                    .connect(&tcp_target)
+                    .await
+                    .unwrap()
+                    .into_plain()
+                    .unwrap();
+                let udp = router
+                    .connect_udp_index(router.default_index(), &udp_target)
+                    .await
+                    .unwrap();
+                echo_tcp(&mut tcp, b"before reload").await;
+                echo_udp(&udp, b"before reload").await;
+                let original = session(&router).await;
+
+                if !salamander {
+                    // The staged download uses the candidate HY2 transport,
+                    // then fails, so the active pool must have stayed private.
+                    let reject = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let address = reject.local_addr().unwrap();
+                    let reject = tokio::spawn(async move {
+                        let (mut stream, _) = reject.accept().await.unwrap();
+                        stream
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await
+                            .unwrap();
+                    });
+                    let mut failed = root.clone();
+                    failed["route"]["rule_set"] = json!([{"type":"remote","tag":"unavailable",
+                        "format":"source","download_detour":"hy2-out","url":format!("http://{address}/rules")}]);
+                    assert!(instance.reload_in_place(&failed).await.is_err());
+                    reject.await.unwrap();
+                    assert!(original.ptr_eq(&session(&router).await));
+                    echo_udp(&udp, b"after rollback").await;
+                }
+
+                let mut next = root.clone();
+                next["outbounds"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(0, json!({"type":"direct","tag":"unused"}));
+                instance.reload_in_place(&next).await.unwrap();
+                echo_tcp(&mut tcp, b"same stream").await;
+                echo_udp(&udp, b"same datagram flow").await;
+                assert!(original.ptr_eq(&session(&router).await));
+                // TCP and UDP were both leasing the connection. Release one
+                // before testing reuse below the pool expansion threshold.
+                drop(tcp);
+                let mut fresh = router
+                    .connect(&tcp_target)
+                    .await
+                    .unwrap()
+                    .into_plain()
+                    .unwrap();
+                echo_tcp(&mut fresh, b"new stream").await;
+                assert!(original.ptr_eq(&session(&router).await), "reload redialled QUIC");
+
+                next["outbounds"][1]["connect_timeout"] = json!("4s");
+                instance.reload_in_place(&next).await.unwrap();
+                let mut fresh = router
+                    .connect(&tcp_target)
+                    .await
+                    .unwrap()
+                    .into_plain()
+                    .unwrap();
+                echo_tcp(&mut fresh, b"replacement stream").await;
+                assert!(
+                    !original.ptr_eq(&session(&router).await),
+                    "changed settings reused a pool"
+                );
+                drop(router);
+                instance.shutdown_wait().await;
+                echo.abort();
+            })
+            .await
+            .unwrap_or_else(|_| panic!("HY2 hot reload timed out ({listen}, Salamander {salamander})"));
+        }
+    }
+
+    #[tokio::test]
+    async fn hot_reload_checks_hy2_resolver_and_dial_dependencies() {
+        use crate::route::{Outbound, Router};
+        use serde_json::json;
+
+        fn pool(router: &Router) -> Arc<Hy2Pool> {
+            let inner = router.inner();
+            let index = inner.index_of("hy2-out").unwrap();
+            let Outbound::Hysteria2(outbound) = &inner.outbounds[index] else {
+                panic!("expected HY2 outbound");
+            };
+            Arc::clone(outbound.transport_pool())
+        }
+
+        let root = json!({
+            "dns": {"servers":[{"type":"udp","tag":"dns","server":"192.0.2.53"},
+                {"type":"udp","tag":"another-dns","server":"192.0.2.55"}]},
+            "route": {"final":"direct","default_domain_resolver":"dns"},
+            "outbounds": [
+                {"type":"direct","tag":"direct"},
+                {"type":"direct","tag":"other"},
+                {"type":"hysteria2","tag":"hy2-out","server":"node.test","server_port":443,
+                    "password":"fixture","tls":{"enabled":true,"server_name":"node.test"}}
+            ]
+        });
+        let mut instance = crate::start(&root).await.unwrap();
+        let router = instance.router();
+        let same_policy = pool(&router);
+        let mut next = root.clone();
+        next["route"]["rules"] = json!([{"domain":["test.invalid"],"outbound":"other"}]);
+        instance.reload_in_place(&next).await.unwrap();
+        assert!(Arc::ptr_eq(&same_policy, &pool(&router)));
+        instance.shutdown_wait().await;
+
+        for (pointer, value) in [
+            ("/dns/servers/0/server", json!("192.0.2.54")),
+            ("/route/final", json!("other")),
+            ("/route/default_domain_resolver", json!("another-dns")),
+            ("/outbounds/2/password", json!("changed-fixture")),
+        ] {
+            let mut instance = crate::start(&root).await.unwrap();
+            let router = instance.router();
+            let before = pool(&router);
+            let mut next = root.clone();
+            *next.pointer_mut(pointer).unwrap() = value;
+            instance.reload_in_place(&next).await.unwrap();
+            assert!(
+                !Arc::ptr_eq(&before, &pool(&router)),
+                "did not invalidate {pointer}"
+            );
+            instance.shutdown_wait().await;
+        }
+
+        let mut instance = crate::start(&root).await.unwrap();
+        let router = instance.router();
+        let before = pool(&router);
+        let mut next = root.clone();
+        next["route"]["default_mark"] = json!(7);
+        instance.reload_in_place(&next).await.unwrap();
+        assert!(!Arc::ptr_eq(&before, &pool(&router)));
+        instance.shutdown_wait().await;
+
+        let mut explicit = root.clone();
+        explicit["dns"]["servers"][0]["detour"] = json!("direct");
+        let mut instance = crate::start(&explicit).await.unwrap();
+        let router = instance.router();
+        let before = pool(&router);
+        explicit["outbounds"][0]["routing_mark"] = json!(13);
+        instance.reload_in_place(&explicit).await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&before, &pool(&router)),
+            "changed DNS detour was reused"
+        );
+        instance.shutdown_wait().await;
+
+        let mut detour = root.clone();
+        detour["outbounds"][2]["detour"] = json!("direct");
+        let mut trust = root.clone();
+        trust["outbounds"][2]["tls"]["certificate_path"] = json!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/golden/certs/localhost.crt"
+        ));
+        for config in [detour, trust] {
+            let mut instance = crate::start(&config).await.unwrap();
+            let router = instance.router();
+            let before = pool(&router);
+            instance.reload_in_place(&config).await.unwrap();
+            assert!(!Arc::ptr_eq(&before, &pool(&router)));
+            instance.shutdown_wait().await;
+        }
+
+        let standalone = Router::new(&root).unwrap();
+        let before = pool(&standalone);
+        standalone.reload(&root).await.unwrap();
+        assert!(!Arc::ptr_eq(&before, &pool(&standalone)));
     }
 
     #[tokio::test]
@@ -1072,7 +1342,7 @@ mod tests {
         let first = out.connect_udp(&target).await.expect("first UDP session");
         let second = out.connect_udp(&target).await.expect("second UDP session");
         let connection = {
-            let pool = out.shared.lock().await;
+            let pool = out.transport_pool().lock().await;
             assert_eq!(pool.len(), 1, "both sessions must share one connection");
             assert_eq!(pool[0].sessions.lock().unwrap().len(), 2);
             pool[0].conn.clone()
@@ -1142,7 +1412,7 @@ mod tests {
             streams.push(stream);
         }
         {
-            let pool = out.shared.lock().await;
+            let pool = out.transport_pool().lock().await;
             assert_eq!(pool.len(), 1);
             assert_eq!(
                 pool[0].leases.load(Ordering::Relaxed),
@@ -1194,7 +1464,7 @@ mod tests {
         drop(socks);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let pool = out.shared.lock().await.clone();
+            let pool = out.transport_pool().lock().await.clone();
             let sessions: usize = pool.iter().map(|s| s.sessions.lock().unwrap().len()).sum();
             let handles: usize = pool.iter().map(|s| s.handles.lock().unwrap().len()).sum();
             if sessions == 0 && handles == 0 {

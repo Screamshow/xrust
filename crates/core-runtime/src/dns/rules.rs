@@ -551,7 +551,7 @@ impl Rule {
         if !self.source_mac.is_empty() || !self.source_hostname.is_empty() {
             // the neighbour tables, when they are running at all
             let found = meta.source.and_then(|source| {
-                crate::route::neighbor::current().map(|resolver| {
+                crate::dns::neighbor_in_scope().map(|resolver| {
                     (
                         resolver.lookup_mac(source),
                         resolver.lookup_hostname(source),
