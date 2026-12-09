@@ -21,7 +21,7 @@ use tokio_rustls::client::TlsStream;
 use crate::inbound::AnyStream;
 
 const TLS_CONFIG_CACHE_CAPACITY: usize = 32;
-type TlsConfigKey = (bool, bool, bool, Vec<Vec<u8>>, Vec<String>, u64);
+type TlsConfigKey = (bool, bool, bool, bool, Vec<Vec<u8>>, Vec<String>, u64);
 type TlsConfigCache = lru::LruCache<TlsConfigKey, Arc<rustls::ClientConfig>>;
 
 fn new_tls_config_cache() -> std::sync::Mutex<TlsConfigCache> {
@@ -316,18 +316,9 @@ impl TlsOptions {
             _ => Vec::new(),
         };
 
-        let min_tls13 = match tls.get("min_version").and_then(Value::as_str) {
-            None | Some("") => false,
-            Some("1.2") => false,
-            Some("1.3") => true,
-            Some(other) => anyhow::bail!("{at}: tls.min_version {other:?} not supported"),
-        };
-        let max_tls12 = match tls.get("max_version").and_then(Value::as_str) {
-            None | Some("") => false,
-            Some("1.2") => true,
-            Some("1.3") => false,
-            Some(other) => anyhow::bail!("{at}: tls.max_version {other:?} not supported"),
-        };
+        let (min_tls13, max_tls12) =
+            core_config::validate::client_tls_versions(tls, &format!("{at}.tls"))
+                .map_err(anyhow::Error::msg)?;
 
         let mut ca_certs = Vec::new();
         if let Some(pem) = tls.get("certificate").and_then(Value::as_str) {
@@ -537,15 +528,8 @@ impl TlsOptions {
         };
 
         let connector = TlsConnector::from(self.client_config(versions, &alpn)?);
-        let name = if self.disable_sni {
-            rustls::pki_types::ServerName::IpAddress(rustls::pki_types::IpAddr::V4(
-                std::net::Ipv4Addr::UNSPECIFIED.into(),
-            ))
-        } else {
-            rustls::pki_types::ServerName::try_from(self.server_name.clone()).map_err(|_| {
-                io::Error::other(format!("invalid server_name {:?}", self.server_name))
-            })?
-        };
+        let name = ServerName::try_from(self.server_name.clone())
+            .map_err(|_| io::Error::other(format!("invalid server_name {:?}", self.server_name)))?;
         connector.connect(name, stream).await
     }
 
@@ -681,6 +665,7 @@ impl TlsOptions {
             self.min_tls13,
             self.max_tls12,
             self.insecure,
+            self.disable_sni,
             alpn.to_vec(),
             self.cipher_suites.clone(),
             ca.finish(),
@@ -717,6 +702,7 @@ impl TlsOptions {
                 .with_no_client_auth(),
         };
         config.alpn_protocols = alpn.to_vec();
+        config.enable_sni = !self.disable_sni;
         let config = Arc::new(config);
         // A concurrent miss may have installed this key while we built it.
         // Reuse that entry; eviction only drops the cache's reference, so
@@ -735,24 +721,7 @@ impl TlsOptions {
         &self,
         default_alpn: &[&[u8]],
     ) -> io::Result<core_tls::quic::QuicClientConfig> {
-        self.build_quic_config(default_alpn, false)
-    }
-
-    pub(crate) fn xhttp_quic_config(&self) -> io::Result<core_tls::quic::QuicClientConfig> {
-        if self.max_tls12 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "xhttp: HTTP/3 requires TLS 1.3",
-            ));
-        }
-        self.build_quic_config(&[b"h3"], self.disable_sni)
-    }
-
-    fn build_quic_config(
-        &self,
-        default_alpn: &[&[u8]],
-        disable_sni: bool,
-    ) -> io::Result<core_tls::quic::QuicClientConfig> {
+        self.require_quic_tls_version()?;
         self.refuse_reality("QUIC")?;
         let provider = if !self.cipher_suites.is_empty() {
             let suites: Vec<_> = self
@@ -790,10 +759,25 @@ impl TlsOptions {
         // cache: every hello is a full handshake with both key shares. A
         // rustls ticket would add pre_shared_key/early_data, and its key
         // exchange hint would shrink key_share to the group used last time.
-        config.enable_sni = !disable_sni;
+        config.enable_sni = !self.disable_sni;
         config.resumption = rustls::client::Resumption::disabled();
         core_tls::quic::QuicClientConfig::try_from_rustls(Arc::new(config))
             .map_err(|e| io::Error::other(format!("QUIC initial suite: {e}")))
+    }
+
+    pub(crate) fn require_quic_tls_version(&self) -> io::Result<()> {
+        if self.max_tls12 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "QUIC requires TLS 1.3",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "forkop-client-lite"))]
+    pub(crate) fn xhttp_quic_config(&self) -> io::Result<core_tls::quic::QuicClientConfig> {
+        self.quic_config(&[b"h3"])
     }
 
     /// The fingerprint this handshake would present, and the REALITY parameters
@@ -988,18 +972,14 @@ impl TlsOptions {
             .collect();
         let config = core_tls::client::Config {
             template: &template,
-            server_name: if self.disable_sni {
-                ""
-            } else {
-                &self.server_name
-            },
+            server_name: &self.server_name,
             alpn: &alpn,
             verifier: &*verifier,
             reality: seal,
             fragment: self.fragment,
             cipher_suites,
         };
-        let mut handshake = core_tls::client::Handshake::new(config)?;
+        let mut handshake = core_tls::client::Handshake::new_with_sni(config, !self.disable_sni)?;
         let mut stream = stream;
         let result = match &self.finalmask {
             Some(mask) => {
@@ -1326,6 +1306,223 @@ mod tests {
     fn options(value: Value) -> anyhow::Result<Option<TlsOptions>> {
         let obj = value.as_object().expect("an object").clone();
         TlsOptions::from_outbound(&obj, "example.com", "443")
+    }
+
+    #[test]
+    fn client_tls_version_limits_agree_at_check_and_runtime() {
+        let check = |tls: Value| {
+            let config = json!({"outbounds": [{"type": "vless", "tag": "up",
+                    "server": "example.com", "server_port": 443,
+                    "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                    "tls": tls}]});
+            core_config::check_str(&config.to_string())
+        };
+        for feature in [
+            json!({"min_version": "1.3"}),
+            json!({"utls": {"enabled": true}}),
+            json!({"reality": {"enabled": true}}),
+            json!({"fragment": true}),
+            json!({"record_fragment": true}),
+        ] {
+            let mut tls = feature;
+            tls["enabled"] = json!(true);
+            tls["max_version"] = json!("1.2");
+            let checked = check(tls.clone()).unwrap_err();
+            let runtime = options(json!({"tls": tls})).unwrap_err();
+            assert!(checked.contains(".max_version"), "{checked}");
+            assert!(runtime.to_string().contains(".max_version"), "{runtime}");
+        }
+        for stack in ["core", "own"] {
+            let tls = json!({"enabled": true, "stack": stack, "max_version": "1.2"});
+            assert!(check(tls.clone()).unwrap_err().contains(".max_version"));
+            assert!(options(json!({"tls": tls})).is_err());
+        }
+        for stack in [json!(17), json!("unknown")] {
+            let tls = json!({"enabled": true, "stack": stack});
+            assert!(check(tls).unwrap_err().contains(".stack"));
+        }
+        check(json!({"enabled": true, "stack": "rustls", "max_version": "1.2"})).unwrap();
+        let plain = json!({"enabled": true, "max_version": "1.2"});
+        check(plain.clone()).unwrap();
+        let plain = options(json!({"tls": plain})).unwrap().unwrap();
+        assert!(!plain.own_stack());
+        assert!(!plain.allows_tls13());
+        assert!(plain.quic_config(&[b"h3"]).is_err());
+    }
+
+    #[test]
+    fn dns_client_tls_version_limits_agree_at_check_and_runtime() {
+        #[cfg(feature = "forkop-client-lite")]
+        let kinds = ["tls", "https"];
+        #[cfg(not(feature = "forkop-client-lite"))]
+        let kinds = ["tls", "https", "quic", "h3"];
+
+        for kind in kinds {
+            for (tls, invalid_field) in [
+                (
+                    json!({"min_version": "1.3", "max_version": "1.2"}),
+                    Some("max_version"),
+                ),
+                (json!({"max_version": "unknown"}), Some("max_version")),
+                (
+                    json!({"enabled": true, "min_version": "unknown"}),
+                    Some("min_version"),
+                ),
+                (json!({"enabled": false, "max_version": "unknown"}), None),
+                (json!({"min_version": "1.2"}), None),
+            ] {
+                let dns = json!({"type": kind, "tag": "dns", "server": "example.com", "tls": tls});
+                let checked =
+                    core_config::check_str(&json!({"dns": {"servers": [&dns]}}).to_string());
+                let built = crate::dns::transport::ServerConfig::build(&dns, "dns.servers[0]");
+                if let Some(field) = invalid_field {
+                    let path = format!("dns.servers[0].tls.{field}");
+                    for error in [
+                        checked.unwrap_err(),
+                        built.map(drop).unwrap_err().to_string(),
+                    ] {
+                        assert!(error.contains(&path), "{kind}: {error}");
+                    }
+                } else {
+                    checked.unwrap();
+                    let enabled = tls.get("enabled").and_then(Value::as_bool) != Some(false);
+                    assert_eq!(built.unwrap().tls.is_some(), enabled, "{kind}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quic_transports_require_tls13_during_config_and_build() {
+        fn assert_result(checked: Result<(), String>, built: anyhow::Result<()>, accepted: bool) {
+            if accepted {
+                checked.unwrap();
+                built.unwrap();
+            } else {
+                for error in [checked.unwrap_err(), built.unwrap_err().to_string()] {
+                    assert!(error.contains(".tls.max_version"), "{error}");
+                    assert!(error.contains("requires TLS 1.3"), "{error}");
+                }
+            }
+        }
+
+        for (bounds, accepted) in [
+            (json!({}), true),
+            (json!({"min_version": "1.2"}), true),
+            (json!({"max_version": "1.2"}), false),
+        ] {
+            let mut tls = bounds.clone();
+            tls["enabled"] = json!(true);
+            let hy2 = json!({"type": "hysteria2", "tag": "hy2", "server": "example.com",
+                "server_port": 443, "password": "test", "tls": tls});
+            assert_result(
+                core_config::check_str(&json!({"outbounds": [&hy2]}).to_string()),
+                crate::outbound::hysteria2::Hysteria2::build(
+                    hy2.as_object().unwrap(),
+                    "outbounds[0]",
+                )
+                .map(drop),
+                accepted,
+            );
+
+            #[cfg(not(feature = "forkop-client-lite"))]
+            {
+                for kind in ["quic", "h3"] {
+                    let mut dns = json!({"type": kind, "tag": "dns", "server": "example.com"});
+                    if !bounds.as_object().unwrap().is_empty() {
+                        // DNS enables TLS implicitly when `tls.enabled` is absent.
+                        dns["tls"] = bounds.clone();
+                    }
+                    assert_result(
+                        core_config::check_str(&json!({"dns": {"servers": [&dns]}}).to_string()),
+                        crate::dns::transport::ServerConfig::build(&dns, "dns.servers[0]")
+                            .map(drop),
+                        accepted,
+                    );
+                }
+                tls["alpn"] = json!(["h3"]);
+                let mut xhttp = json!({"type": "vless", "tag": "vless", "server": "example.com",
+                    "server_port": 443, "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                    "tls": tls, "transport": {"type": "xhttp"}});
+                for split in [false, true] {
+                    if split {
+                        let tls = xhttp.as_object_mut().unwrap().remove("tls").unwrap();
+                        xhttp["transport"]["download_settings"] = json!({"server": "example.net",
+                            "server_port": 443, "tls": tls, "transport": {"type": "xhttp"}});
+                    }
+                    assert_result(
+                        core_config::check_str(&json!({"outbounds": [&xhttp]}).to_string()),
+                        crate::outbound::secure::Vless::build(
+                            xhttp.as_object().unwrap(),
+                            "outbounds[0]",
+                        )
+                        .map(drop),
+                        accepted,
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disable_sni_preserves_certificate_verification_on_both_stacks() {
+        core_tls::install_default_provider();
+        const CA: &str = include_str!("../../../tests/golden/certs/urltest-ca.crt");
+        const CERT: &[u8] = include_bytes!("../../../tests/golden/certs/urltest-valid.crt");
+        const KEY: &[u8] = include_bytes!("../../../tests/golden/certs/localhost.key");
+        let mut cert_pem = CERT;
+        let mut key_pem = KEY;
+        let certs = certs(&mut cert_pem).collect::<Result<Vec<_>, _>>().unwrap();
+        let key = private_key(&mut key_pem).unwrap().unwrap();
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap(),
+        );
+        for stack in ["core", "rustls"] {
+            // Alternating the setting also exercises the shared rustls config cache.
+            for (disable_sni, name) in [
+                (false, "localhost"),
+                (true, "localhost"),
+                (true, "wrong.example"),
+                (false, "localhost"),
+            ] {
+                let tls = options(json!({"tls": {
+                    "enabled": true, "stack": stack, "server_name": name,
+                    "disable_sni": disable_sni, "certificate": CA
+                }}))
+                .unwrap()
+                .unwrap();
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let server = async {
+                    let start = tokio_rustls::LazyConfigAcceptor::new(
+                        rustls::server::Acceptor::default(),
+                        server_io,
+                    )
+                    .await
+                    .unwrap();
+                    let expected_sni = (!disable_sni).then_some(name);
+                    assert_eq!(start.client_hello().server_name(), expected_sni, "{stack}");
+                    start.into_stream(server_config.clone()).await
+                };
+                let (client, server) = tokio::join!(tls.establish(client_io, &[]), server);
+                if name == "localhost" {
+                    assert!(
+                        client.is_ok(),
+                        "{stack}: trusted peer refused {:?}",
+                        client.err()
+                    );
+                    assert!(
+                        server.is_ok(),
+                        "{stack}: server handshake failed {:?}",
+                        server.err()
+                    );
+                } else {
+                    assert!(client.is_err(), "{stack}: wrong certificate name accepted");
+                }
+            }
+        }
     }
 
     /// No connection goes out without ALPN, as in Xray: `tls.alpn` wins,

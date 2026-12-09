@@ -6,6 +6,7 @@ pub mod neighbor;
 pub mod process;
 pub mod rule;
 pub mod rule_set;
+mod rule_set_cache;
 pub mod rule_set_index;
 pub mod rule_set_remote;
 pub mod sniff;
@@ -33,7 +34,6 @@ use crate::dns::{self, QueryMeta};
 use crate::inbound::Conn;
 use crate::logging;
 use crate::outbound::block::Block;
-use crate::outbound::chain::Chain;
 use crate::outbound::direct::Direct;
 use crate::outbound::hysteria2::Hysteria2;
 #[cfg(not(feature = "forkop-client-lite"))]
@@ -44,7 +44,7 @@ use crate::outbound::socks5::Socks5;
 #[cfg(not(feature = "forkop-client-lite"))]
 use crate::outbound::tailscale::Tailscale;
 use crate::outbound::urltest::Urltest;
-use crate::outbound::wireguard::WireGuard;
+use crate::outbound::wireguard::{PreparedWireGuardSockets, WireGuard};
 use crate::outbound::xray_balancer::XrayBalancer;
 use crate::outbound::xray_observatory::Observatory;
 
@@ -218,7 +218,7 @@ fn outbound_setup_budgets(root: &Value) -> anyhow::Result<Vec<std::time::Duratio
         let c = configs[i];
         let kind = c.get("type").and_then(Value::as_str).unwrap_or("");
         let mut budget = own[i];
-        if matches!(kind, "selector" | "urltest" | "chain" | "xray_balancer") {
+        if matches!(kind, "selector" | "urltest" | "xray_balancer") {
             let fallback = if kind == "xray_balancer" {
                 ["fallback", "default"]
                     .into_iter()
@@ -238,11 +238,7 @@ fn outbound_setup_budgets(root: &Value) -> anyhow::Result<Vec<std::time::Duratio
             let mut group = Duration::ZERO;
             for child in children {
                 let next = visit(child, configs, tags, own, first_handler, path, memo);
-                group = if kind == "chain" {
-                    group.saturating_add(next)
-                } else {
-                    group.max(next)
-                };
+                group = group.max(next);
             }
             budget = budget.max(group);
         }
@@ -288,7 +284,6 @@ pub enum Outbound {
     Urltest(Urltest),
     XrayBalancer(XrayBalancer),
     Selector(Selector),
-    Chain(Chain),
     #[cfg(not(feature = "forkop-client-lite"))]
     Tailscale(Tailscale),
 }
@@ -319,7 +314,6 @@ impl Outbound {
                     .await
             }
             Outbound::Selector(selector) => selector.connect(router, target).await,
-            Outbound::Chain(chain) => chain.connect(router, target).await,
             #[cfg(not(feature = "forkop-client-lite"))]
             Outbound::Tailscale(ts) => ts.connect(target).await.map(Conn::Plain),
         }
@@ -377,9 +371,6 @@ impl Outbound {
                 return router
                     .connect_udp_with_destination(group.pick(&router.inner())?, target)
                     .await;
-            }
-            Outbound::Chain(chain) => {
-                return chain.connect_udp_with_destination(router, target).await;
             }
             #[cfg(not(feature = "forkop-client-lite"))]
             Outbound::Tailscale(ts) => {
@@ -441,7 +432,9 @@ impl Outbound {
             "masque" => Ok(Outbound::Masque(Masque::build(obj, at)?)),
             "urltest" => Ok(Outbound::Urltest(Urltest::build(obj, at)?)),
             "selector" => Ok(Outbound::Selector(Selector::build(obj, at)?)),
-            "chain" => Ok(Outbound::Chain(Chain::build(obj, at)?)),
+            "chain" => {
+                anyhow::bail!("{at}: multi-hop chain outbound is unsupported; use explicit detours")
+            }
             other => Err(anyhow::anyhow!(
                 "{at}: outbound type {other:?} not implemented yet"
             )),
@@ -540,14 +533,8 @@ pub(crate) fn build_rule_sets_reusing(
                     } else {
                         rule_set_remote::default_tsrs_cache_path(&tags[0])
                     };
-                    if let Some(parent) = target_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    rule_set_remote::write_tsrs_if_changed(&target_path, &tsrs_bytes)?;
-                    let mmap_set = std::sync::Arc::new(mmap_set::MmapRuleSet::open_with_mode(
-                        &target_path,
-                        mode,
-                    )?);
+                    let mmap_set =
+                        Arc::new(registry.stage_mmap(&target_path, &tsrs_bytes, mode)?);
                     logging::info(format_args!(
                         "compiled and mmapped inline rule-set {}",
                         tags.join(",")
@@ -630,14 +617,8 @@ pub(crate) fn build_rule_sets_reusing(
                         } else {
                             rule_set_remote::default_tsrs_cache_path(&tags[0])
                         };
-                        if let Some(parent) = target_path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        rule_set_remote::write_tsrs_if_changed(&target_path, &tsrs_bytes)?;
-                        let mmap_set = std::sync::Arc::new(mmap_set::MmapRuleSet::open_with_mode(
-                            &target_path,
-                            mode,
-                        )?);
+                        let mmap_set =
+                            Arc::new(registry.stage_mmap(&target_path, &tsrs_bytes, mode)?);
                         logging::info(format_args!(
                             "compiled and mmapped rule-set {} ({} rules)",
                             tags.join(","),
@@ -791,16 +772,16 @@ fn parse_rule_set_payload(
     use_mmap: bool,
 ) -> anyhow::Result<rule_set::RuleSetSource> {
     use rule_set::RuleSetSource;
-    if entry.get("format").and_then(Value::as_str) == Some("tsrs") || data.starts_with(b"TSRS") {
-        return Ok(RuleSetSource::Json(Vec::new()));
+    if entry.get("format").and_then(Value::as_str) == Some("tsrs") {
+        // Real TSRS files are opened by the mmap path before this decoder.
+        anyhow::bail!("{at}: expected a TSRS rule-set file");
     }
     if is_srs_payload(data, entry) {
         return RuleSetSource::binary(data, use_mmap).map_err(|err| anyhow::anyhow!("{at}: {err}"));
     }
-    let text = std::str::from_utf8(data).map_err(|_| anyhow::anyhow!("{at}: not utf-8"))?;
-    let value: Value =
-        serde_json::from_str(text).map_err(|err| anyhow::anyhow!("{at}: parse source: {err}"))?;
-    Ok(RuleSetSource::Json(rule_set::source_rules(value)))
+    rule_set::parse_source(data)
+        .map(RuleSetSource::Json)
+        .map_err(|err| anyhow::anyhow!("{at}: {err}"))
 }
 
 const ROUTE_UNIMPL_FIELDS: &[&str] = &[
@@ -922,21 +903,217 @@ pub struct RouterInner {
     /// single record per proxy, replaced by every successful probe.
     pub(crate) delay_history: Vec<std::sync::Mutex<Option<(String, u32)>>>,
     setup_timeouts: Vec<std::time::Duration>,
+    // BoxInstance owns DNS. Hold a weak link here to avoid a router/DNS cycle.
+    // A bound policy can deliberately have no DNS section.
+    dns_service: std::sync::OnceLock<GenerationDns>,
     /// Lease files for the neighbour resolver, when anything reads it.
     neighbor_lease_files: Option<Vec<String>>,
+    neighbors: std::sync::OnceLock<Option<Arc<neighbor::NeighborResolver>>>,
     // Exact endpoint identity, kept private: these values contain keys.
     wireguard_configs: HashMap<String, (Value, Arc<WireGuard>)>,
+    #[cfg(not(feature = "forkop-client-lite"))]
+    untagged_tailscale: HashMap<usize, usize>,
     // Keep only digests of the configured XHTTP outbounds, keyed by their
     // current index. The old index is looked up by tag at reload time.
     xhttp_reload_keys: HashMap<usize, [u8; 32]>,
+    hy2_reload_keys: HashMap<usize, Hy2ReloadKey>,
 }
 
 pub struct Router {
     pub(crate) bittorrent_peers: sniff_bittorrent::observe::SharedPeers,
     connection_scope: Arc<()>,
+    probe: Option<ProbeContext>,
     inner: std::sync::RwLock<Arc<RouterInner>>,
     applied_config: std::sync::Mutex<Value>,
     selection_cache: std::sync::RwLock<Option<crate::cache_file::SharedCacheFile>>,
+    reload_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct ProbeContext {
+    live: std::sync::Weak<Router>,
+    dns: dns::ScopedDns,
+    bound_dns: bool,
+}
+
+struct GenerationDns {
+    service: Option<std::sync::Weak<dns::DnsService>>,
+    default_resolver: Option<Arc<str>>,
+}
+
+/// A routing and DNS snapshot belonging to one [`Router`].
+///
+/// Keep the snapshot for the lifetime of a route decision and its dial. A
+/// running reload can install a new generation while scoped operations wait
+/// for I/O. Numeric outbound IDs belong to the generation that assigned them.
+#[derive(Clone)]
+pub struct RoutingGeneration {
+    owner: Arc<()>,
+    inner: Arc<RouterInner>,
+    dns: dns::ScopedDns,
+    bound_dns: bool,
+}
+
+tokio::task_local! {
+    static ROUTING_GENERATION: RoutingGeneration;
+}
+
+impl RoutingGeneration {
+    pub(crate) fn inner(&self) -> &Arc<RouterInner> {
+        &self.inner
+    }
+
+    /// Poll `future` with this generation. A separate Tokio task must scope
+    /// its own future to use the same snapshot.
+    pub fn scope<T>(&self, future: impl Future<Output = T>) -> impl Future<Output = T> {
+        ROUTING_GENERATION.scope(self.clone(), future)
+    }
+}
+
+pub(crate) fn scoped_dns<T>(read: impl FnOnce(&dns::ScopedDns) -> T) -> Option<T> {
+    ROUTING_GENERATION
+        .try_with(|generation| read(&generation.dns))
+        .ok()
+}
+
+pub(crate) fn has_bound_dns_scope() -> bool {
+    ROUTING_GENERATION
+        .try_with(|generation| generation.bound_dns)
+        .unwrap_or(false)
+}
+
+/// Tokio child tasks don't inherit task-local values. DNS exchanges may dial
+/// a detour inside a child, so they explicitly inherit their caller's scope.
+pub(crate) fn inherit_generation<T>(future: impl Future<Output = T>) -> impl Future<Output = T> {
+    let generation = ROUTING_GENERATION.try_with(Clone::clone).ok();
+    async move {
+        match generation {
+            Some(generation) => generation.scope(future).await,
+            None => future.await,
+        }
+    }
+}
+
+#[derive(Default)]
+struct EndpointChanges {
+    started: Vec<Arc<WireGuard>>,
+    displaced: Vec<Arc<WireGuard>>,
+}
+
+impl EndpointChanges {
+    async fn rollback(&mut self) -> anyhow::Result<()> {
+        for endpoint in &self.started {
+            endpoint.suspend_listener().await;
+        }
+        self.started.clear();
+
+        let mut errors = Vec::new();
+        for endpoint in &self.displaced {
+            if let Err(error) = endpoint.restore_listener().await {
+                errors.push(error.to_string());
+            }
+        }
+        self.displaced.clear();
+        anyhow::ensure!(
+            errors.is_empty(),
+            "restore WireGuard listeners: {}",
+            errors.join("; ")
+        );
+        Ok(())
+    }
+}
+
+pub(crate) struct EndpointReload {
+    changes: EndpointChanges,
+    lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl EndpointReload {
+    pub(crate) async fn start(&mut self, old: &RouterInner, new: &RouterInner) -> io::Result<()> {
+        self.start_with_preflight(old, new, WireGuard::prepare_listener_sockets)
+            .await
+    }
+
+    pub(crate) async fn start_with_preflight(
+        &mut self,
+        old: &RouterInner,
+        new: &RouterInner,
+        mut preflight: impl FnMut(&WireGuard) -> io::Result<PreparedWireGuardSockets>,
+    ) -> io::Result<()> {
+        let listeners = |inner: &RouterInner| {
+            inner
+                .outbounds
+                .iter()
+                .filter_map(|outbound| match outbound {
+                    Outbound::WireGuard(endpoint) if endpoint.listen_port() != 0 => {
+                        Some((endpoint.listen_port(), Arc::clone(endpoint)))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let old = listeners(old).into_iter().collect::<HashMap<_, _>>();
+        let mut ports = HashSet::new();
+        let new = listeners(new);
+        for (port, _) in &new {
+            if !ports.insert(*port) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("multiple WireGuard endpoints listen on UDP port {port}"),
+                ));
+            }
+        }
+
+        let mut replacements = Vec::new();
+        for (port, endpoint) in new {
+            if let Some(previous) = old.get(&port) {
+                if !Arc::ptr_eq(previous, &endpoint) {
+                    let sockets = preflight(&endpoint)?;
+                    replacements.push((Arc::clone(previous), endpoint, sockets));
+                }
+            } else {
+                self.changes.started.push(Arc::clone(&endpoint));
+                endpoint.start_listen().await?;
+            }
+        }
+        // Check all unrelated listeners and replacement socket options
+        // before interrupting any active endpoint.
+        for (previous, endpoint, sockets) in replacements {
+            self.changes.displaced.push(Arc::clone(&previous));
+            previous.suspend_listener().await;
+            self.changes.started.push(Arc::clone(&endpoint));
+            endpoint.start_prepared_listener(sockets).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn rollback(&mut self, error: anyhow::Error) -> anyhow::Error {
+        match self.changes.rollback().await {
+            Ok(()) => error,
+            Err(restore_error) => error.context(restore_error),
+        }
+    }
+
+    pub(crate) fn commit(&mut self) {
+        self.changes = EndpointChanges::default();
+    }
+}
+
+impl Drop for EndpointReload {
+    fn drop(&mut self) {
+        if self.changes.started.is_empty() && self.changes.displaced.is_empty() {
+            return;
+        }
+        // Cancellation must still restore the running generation before a
+        // subsequent reload can try to bind any of these ports.
+        let mut changes = std::mem::take(&mut self.changes);
+        let lock = self.lock.take();
+        tokio::spawn(async move {
+            let _lock = lock;
+            if let Err(error) = changes.rollback().await {
+                logging::error(format_args!("{error:#}"));
+            }
+        });
+    }
 }
 
 fn xhttp_reload_key(outbound: &Value, resolver_policy: &[u8; 32]) -> Option<[u8; 32]> {
@@ -954,6 +1131,85 @@ fn xhttp_reload_key(outbound: &Value, resolver_policy: &[u8; 32]) -> Option<[u8;
         return None;
     }
     Some(crate::json_digest(&(outbound, resolver_policy)).into())
+}
+
+fn hy2_resolver_key(
+    root: &Value,
+    default_outbound: Option<&Value>,
+    resolver_policy: &[u8; 32],
+) -> Option<[u8; 32]> {
+    // The DNS policy already covers explicit detours and their dial defaults.
+    // Remote servers without a detour use the router's default outbound.
+    let implicit_detour = root
+        .pointer("/dns/servers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|server| {
+            matches!(
+                server.get("type").and_then(Value::as_str),
+                Some("udp" | "tcp" | "tls" | "https" | "quic" | "h3")
+            ) && server
+                .get("detour")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+                && !server
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .and_then(dns::transport::is_ip_literal)
+                    .is_some_and(|ip| ip.is_loopback())
+        });
+    let direct = if implicit_detour {
+        let outbound = default_outbound?;
+        // A group or a proxy may replace its selected dial path at runtime.
+        if outbound.get("type").and_then(Value::as_str) != Some("direct")
+            || outbound
+                .get("detour")
+                .and_then(Value::as_str)
+                .is_some_and(|tag| !tag.is_empty())
+        {
+            return None;
+        }
+        Some(outbound)
+    } else {
+        None
+    };
+    Some(crate::json_digest(&(resolver_policy, direct)).into())
+}
+
+#[derive(PartialEq, Eq)]
+struct Hy2ReloadKey {
+    digest: [u8; 32],
+    requires_bound_dns: bool,
+}
+
+fn hy2_reload_key(
+    outbound: &Value,
+    dial_policy: &[u8; 32],
+    resolver_policy: Option<&[u8; 32]>,
+) -> Option<Hy2ReloadKey> {
+    // A configured detour is not supported by this raw UDP transport. A CA
+    // path alone also does not establish that the loaded trust is unchanged.
+    if outbound
+        .get("detour")
+        .and_then(Value::as_str)
+        .is_some_and(|tag| !tag.is_empty())
+        || outbound
+            .pointer("/tls/certificate_path")
+            .is_some_and(|value| !value.is_null())
+    {
+        return None;
+    }
+    let server = outbound.get("server")?.as_str()?;
+    let resolver = if dns::transport::is_ip_literal(server).is_none() {
+        Some(resolver_policy?)
+    } else {
+        None
+    };
+    Some(Hy2ReloadKey {
+        digest: crate::json_digest(&(outbound, dial_policy, resolver)).into(),
+        requires_bound_dns: resolver.is_some(),
+    })
 }
 
 /// Identity of each watched outbound and its reachable dial dependencies.
@@ -1134,6 +1390,8 @@ impl RouterInner {
         let mut outbounds = Vec::with_capacity(outbounds_list.len());
         let mut tags = HashMap::new();
         let mut wireguard_configs = HashMap::new();
+        #[cfg(not(feature = "forkop-client-lite"))]
+        let mut untagged_tailscale = HashMap::new();
         for (i, obj) in outbounds_list.iter().enumerate() {
             let tag = obj.get("tag").and_then(Value::as_str).unwrap_or_default();
             if !tag.is_empty() {
@@ -1181,7 +1439,28 @@ impl RouterInner {
                     "{at}: openconnect client is not implemented yet (config check parity only)"
                 ),
                 #[cfg(not(feature = "forkop-client-lite"))]
-                "tailscale" => Outbound::Tailscale(Tailscale::build(map, &at)?),
+                "tailscale" => {
+                    let mut endpoint = Tailscale::build(map, &at)?;
+                    let tag = map
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .filter(|tag| !tag.is_empty());
+                    if let Some(old) = previous {
+                        let index = match tag {
+                            Some(tag) => old.tags.get(tag),
+                            None => old.untagged_tailscale.get(&i),
+                        };
+                        if let Some(index) = index
+                            && let Outbound::Tailscale(previous) = &old.outbounds[*index]
+                        {
+                            endpoint.reuse_runtime_from(previous);
+                        }
+                    }
+                    if tag.is_none() {
+                        untagged_tailscale.insert(i, outbounds.len());
+                    }
+                    Outbound::Tailscale(endpoint)
+                }
                 _ => anyhow::bail!("{at}: unknown endpoint type: {ty}"),
             };
             let tag = map
@@ -1216,7 +1495,6 @@ impl RouterInner {
                 Outbound::Selector(selector) => selector.resolve(&tags)?,
                 Outbound::Urltest(urltest) => urltest.resolve(&tags)?,
                 Outbound::XrayBalancer(group) => group.resolve(&tags, first_handler)?,
-                Outbound::Chain(chain) => chain.resolve(&tags)?,
                 _ => {}
             }
         }
@@ -1295,6 +1573,35 @@ impl RouterInner {
             None => 0,
         };
 
+        let mut hy2_reload_keys = HashMap::new();
+        if outbounds
+            .iter()
+            .any(|outbound| matches!(outbound, Outbound::Hysteria2(_)))
+        {
+            let dial_policy = crate::json_digest(&(
+                root.pointer("/route/default_mark"),
+                root.pointer("/route/default_interface"),
+                defaults.auto_detect_interface,
+                bind_iface.as_deref(),
+                root.get("network_namespaces"),
+            ))
+            .into();
+            let resolver_policy = resolver_policy
+                .as_ref()
+                .and_then(|policy| hy2_resolver_key(root, outbounds_list.get(default), policy));
+            for &index in tags.values() {
+                if matches!(outbounds[index], Outbound::Hysteria2(_))
+                    && let Some(key) = hy2_reload_key(
+                        &outbounds_list[index],
+                        &dial_policy,
+                        resolver_policy.as_ref(),
+                    )
+                {
+                    hy2_reload_keys.insert(index, key);
+                }
+            }
+        }
+
         let lease_files: Vec<String> = root
             .get("route")
             .and_then(|route| route.get("dhcp_lease_files"))
@@ -1371,17 +1678,62 @@ impl RouterInner {
             probe_tasks: std::sync::Mutex::new(Vec::new()),
             delay_history,
             setup_timeouts,
+            dns_service: Default::default(),
             neighbor_lease_files,
+            neighbors: Default::default(),
             wireguard_configs,
+            #[cfg(not(feature = "forkop-client-lite"))]
+            untagged_tailscale,
             xhttp_reload_keys,
+            hy2_reload_keys,
         })
+    }
+
+    pub(crate) fn bind_dns_service(&self, service: Option<&Arc<dns::DnsService>>) {
+        let policy = GenerationDns {
+            service: service.map(Arc::downgrade),
+            default_resolver: self
+                .defaults
+                .default_domain_resolver
+                .as_deref()
+                .map(Arc::from),
+        };
+        assert!(self.dns_service.set(policy).is_ok());
+    }
+
+    fn dns_policy(&self) -> (dns::ScopedDns, bool) {
+        let neighbors = self.neighbors.get();
+        match self.dns_service.get() {
+            Some(policy) => (
+                dns::ScopedDns::for_generation(
+                    policy.service.as_ref().and_then(std::sync::Weak::upgrade),
+                    policy.default_resolver.clone(),
+                    neighbors.cloned().flatten(),
+                ),
+                true,
+            ),
+            None => {
+                let policy = dns::ScopedDns::current();
+                let policy = match neighbors {
+                    Some(neighbors) => policy.with_neighbor(neighbors.clone()),
+                    None => policy,
+                };
+                (policy, false)
+            }
+        }
+    }
+
+    fn prepare_neighbors(&self) -> Option<Arc<neighbor::NeighborResolver>> {
+        self.neighbors
+            .get_or_init(|| self.neighbor_lease_files.as_deref().map(neighbor::prepare))
+            .clone()
     }
 
     /// Install the process-wide settings this inner was built with.
     fn publish(&self) {
         crate::dns::set_default_domain_resolver(self.defaults.default_domain_resolver.clone());
-        if let Some(lease_files) = &self.neighbor_lease_files {
-            neighbor::ensure(lease_files);
+        if let Some(neighbors) = self.prepare_neighbors() {
+            neighbor::install(neighbors);
         }
     }
 
@@ -1550,56 +1902,179 @@ impl Router {
         previous: &Router,
         check_deferred_srs: bool,
     ) -> anyhow::Result<Arc<Self>> {
-        let previous = previous.inner();
+        let previous = previous.current_inner();
         let inner = RouterInner::build_reusing(root, Some(&previous), check_deferred_srs)?;
         Ok(Arc::new(Self {
             inner: std::sync::RwLock::new(Arc::new(inner)),
             bittorrent_peers: Default::default(),
             connection_scope: Arc::new(()),
+            probe: None,
             applied_config: std::sync::Mutex::new(serde_json::json!({"generation": 0})),
             selection_cache: std::sync::RwLock::new(None),
+            reload_lock: Default::default(),
         }))
     }
 
     pub fn new(root: &Value) -> anyhow::Result<Arc<Router>> {
-        let inner = RouterInner::build(root)?;
+        let router = Self::prepare_startup(root)?;
+        let inner = router.inner();
         inner.publish();
-        let router = Arc::new(Router {
-            inner: std::sync::RwLock::new(Arc::new(inner)),
-            bittorrent_peers: Default::default(),
-            connection_scope: Arc::new(()),
-            applied_config: std::sync::Mutex::new(serde_json::json!({"generation": 0})),
-            selection_cache: std::sync::RwLock::new(None),
-        });
-        router.start_probes(&router.inner());
+        inner.rule_sets().publish_local_cache();
+        router.start_probes(&inner);
         Ok(router)
     }
 
+    pub(crate) fn prepare_startup(root: &Value) -> anyhow::Result<Arc<Self>> {
+        let inner = RouterInner::build(root)?;
+        Ok(Arc::new(Self {
+            inner: std::sync::RwLock::new(Arc::new(inner)),
+            bittorrent_peers: Default::default(),
+            connection_scope: Arc::new(()),
+            probe: None,
+            applied_config: std::sync::Mutex::new(serde_json::json!({"generation": 0})),
+            selection_cache: std::sync::RwLock::new(None),
+            reload_lock: Default::default(),
+        }))
+    }
+
+    pub(crate) fn prepare_startup_neighbors(&self) -> Option<Arc<neighbor::NeighborResolver>> {
+        self.current_inner().prepare_neighbors()
+    }
+
+    pub(crate) fn finish_startup(
+        self: &Arc<Self>,
+        neighbors: Option<Arc<neighbor::NeighborResolver>>,
+    ) {
+        if let Some(neighbors) = neighbors {
+            neighbor::install(neighbors);
+        }
+        let inner = self.current_inner();
+        inner.rule_sets().publish_local_cache();
+        self.start_probes(&inner);
+    }
+
     pub fn inner(&self) -> Arc<RouterInner> {
+        self.in_generation(|generation| Arc::clone(&generation.inner))
+            .unwrap_or_else(|| self.current_inner())
+    }
+
+    fn current_inner(&self) -> Arc<RouterInner> {
         self.inner.read().expect("router inner lock").clone()
+    }
+
+    fn in_generation<T>(&self, read: impl FnOnce(&RoutingGeneration) -> T) -> Option<T> {
+        if self.probe.is_some() {
+            // An explicit probe snapshot always keeps its own generation.
+            // Its DNS detours through the original router inherit that generation.
+            return None;
+        }
+        ROUTING_GENERATION
+            .try_with(|generation| {
+                Arc::ptr_eq(&generation.owner, &self.connection_scope).then(|| read(generation))
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// Capture the current routing and DNS generation. Carry the snapshot
+    /// from a route decision through the operations that consume it.
+    ///
+    /// ```
+    /// use core_runtime::route::{ConnContext, Decision, Router};
+    ///
+    /// async fn dial_routed(router: &Router, context: &mut ConnContext) -> std::io::Result<()> {
+    ///     router.generation().scope(async {
+    ///         if let Decision::Outbound(index) = router.route_raw(context).await? {
+    ///             let _connection = router.connect_index(index, &context.destination).await?;
+    ///         }
+    ///         Ok(())
+    ///     }).await
+    /// }
+    /// ```
+    pub fn generation(&self) -> RoutingGeneration {
+        self.in_generation(Clone::clone).unwrap_or_else(|| {
+            // Upgrade the old DNS pointer while the old inner cannot be
+            // replaced. Once captured, neither lookup is needed during I/O.
+            let inner = self.inner.read().expect("router inner lock");
+            self.generation_of(&inner)
+        })
+    }
+
+    fn generation_of(&self, inner: &Arc<RouterInner>) -> RoutingGeneration {
+        let (dns, bound_dns) = self.probe.as_ref().map_or_else(
+            || inner.dns_policy(),
+            |probe| (probe.dns.clone(), probe.bound_dns),
+        );
+        RoutingGeneration {
+            owner: Arc::clone(&self.connection_scope),
+            inner: Arc::clone(inner),
+            dns,
+            bound_dns,
+        }
     }
 
     /// Probes use numeric outbound IDs, including in nested detours.
     /// Keep every lookup within the generation that assigned those IDs.
-    pub(crate) fn probe_snapshot(&self, inner: Arc<RouterInner>) -> Arc<Self> {
+    pub(crate) fn probe_snapshot(self: &Arc<Self>, generation: RoutingGeneration) -> Arc<Self> {
         Arc::new(Self {
-            inner: std::sync::RwLock::new(inner),
+            inner: std::sync::RwLock::new(generation.inner),
             bittorrent_peers: Default::default(),
-            connection_scope: Arc::clone(&self.connection_scope),
+            connection_scope: generation.owner,
+            probe: Some(ProbeContext {
+                live: Arc::downgrade(self),
+                dns: generation.dns,
+                bound_dns: generation.bound_dns,
+            }),
             applied_config: std::sync::Mutex::new(Value::Null),
             selection_cache: std::sync::RwLock::new(None),
+            reload_lock: Default::default(),
         })
     }
 
+    /// A retired probe can finish, but it cannot change the live group's
+    /// selection or interrupt connections in the replacement generation.
+    pub(crate) fn while_current_probe(&self, update: impl FnOnce()) {
+        let Some(probe) = &self.probe else {
+            return update();
+        };
+        if let Some(live) = probe.live.upgrade() {
+            let _ = live.while_current(&self.current_inner(), update);
+        }
+    }
+
+    pub(crate) fn while_current<T>(
+        &self,
+        snapshot: &Arc<RouterInner>,
+        update: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let active = self.inner.read().expect("router inner lock");
+        Arc::ptr_eq(&active, snapshot).then(update)
+    }
+
+    pub(crate) async fn prepare_endpoint_reload(&self) -> EndpointReload {
+        EndpointReload {
+            changes: EndpointChanges::default(),
+            lock: Some(Arc::clone(&self.reload_lock).lock_owned().await),
+        }
+    }
+
     fn start_probes(self: &Arc<Self>, inner: &Arc<RouterInner>) {
+        if inner.xray_observatories.is_empty()
+            && !inner
+                .outbounds
+                .iter()
+                .any(|outbound| matches!(outbound, Outbound::Urltest(_)))
+        {
+            return;
+        }
+        let snapshot = self.probe_snapshot(self.generation_of(inner));
         let mut tasks = inner.probe_tasks.lock().expect("probe tasks");
         for outbound in &inner.outbounds {
             if let Outbound::Urltest(urltest) = outbound {
-                tasks.push(urltest.spawn(Arc::clone(self)));
+                tasks.push(urltest.spawn(Arc::clone(&snapshot)));
             }
         }
         if !inner.xray_observatories.is_empty() {
-            let snapshot = self.probe_snapshot(Arc::clone(inner));
             tasks.extend(
                 inner
                     .xray_observatories
@@ -1638,7 +2113,7 @@ impl Router {
             return;
         };
         let mut store = store.lock().expect("selection cache");
-        let inner = self.inner();
+        let inner = self.current_inner();
         // At most one record per active selector. No history of removed groups
         // or members survives startup or a successfully applied hot reload.
         store.retain_selected(|tag, member| {
@@ -1798,11 +2273,23 @@ impl Router {
         Box::pin(async move { inner.start_endpoints().await })
     }
 
+    pub(crate) async fn stop_runtime(&self) {
+        let _reload = self.reload_lock.lock().await;
+        let inner = self.current_inner();
+        crate::stop_tasks(inner.take_probe_tasks()).await;
+        for outbound in &inner.outbounds {
+            if let Outbound::WireGuard(endpoint) = outbound {
+                endpoint.suspend_listener().await;
+            }
+        }
+    }
+
     pub fn connect<'a>(
         &'a self,
         target: &'a Target,
     ) -> Pin<Box<dyn Future<Output = io::Result<Conn>> + Send + 'a>> {
-        self.connect_index(self.default_index(), target)
+        let generation = self.generation();
+        self.connect_in_generation(generation.inner.default, target, generation)
     }
 
     pub fn connect_index<'a>(
@@ -1810,15 +2297,33 @@ impl Router {
         index: usize,
         target: &'a Target,
     ) -> Pin<Box<dyn Future<Output = io::Result<Conn>> + Send + 'a>> {
-        let inner = self.inner();
+        self.connect_in_generation(index, target, self.generation())
+    }
+
+    fn connect_in_generation<'a>(
+        &'a self,
+        index: usize,
+        target: &'a Target,
+        generation: RoutingGeneration,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Conn>> + Send + 'a>> {
         Box::pin(async move {
-            let resolved = inner.resolve_balancer(index)?;
-            let Some(outbound) = inner.outbounds.get(resolved) else {
-                return Err(io::Error::other("outbound index out of range"));
-            };
-            tokio::time::timeout(inner.setup_timeouts[index], outbound.connect(self, target))
+            generation
+                .scope(async {
+                    let inner = &generation.inner;
+                    let resolved = inner.resolve_balancer(index)?;
+                    let Some(outbound) = inner.outbounds.get(resolved) else {
+                        return Err(io::Error::other("outbound index out of range"));
+                    };
+                    tokio::time::timeout(
+                        inner.setup_timeouts[index],
+                        outbound.connect(self, target),
+                    )
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "outbound setup timeout")
+                    })?
+                })
                 .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "outbound setup timeout"))?
         })
     }
 
@@ -1836,18 +2341,25 @@ impl Router {
         index: usize,
         target: &'a Target,
     ) -> Pin<Box<dyn Future<Output = io::Result<UdpConnection>> + Send + 'a>> {
-        let inner = self.inner();
+        let generation = self.generation();
         Box::pin(async move {
-            let resolved = inner.resolve_balancer(index)?;
-            let Some(outbound) = inner.outbounds.get(resolved) else {
-                return Err(io::Error::other("outbound index out of range"));
-            };
-            tokio::time::timeout(
-                inner.setup_timeouts[index],
-                outbound.connect_udp_with_destination(self, target),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "outbound setup timeout"))?
+            generation
+                .scope(async {
+                    let inner = &generation.inner;
+                    let resolved = inner.resolve_balancer(index)?;
+                    let Some(outbound) = inner.outbounds.get(resolved) else {
+                        return Err(io::Error::other("outbound index out of range"));
+                    };
+                    tokio::time::timeout(
+                        inner.setup_timeouts[index],
+                        outbound.connect_udp_with_destination(self, target),
+                    )
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "outbound setup timeout")
+                    })?
+                })
+                .await
         })
     }
 
@@ -1855,12 +2367,20 @@ impl Router {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        self.inner().route_walk(Some(client), ctx).await
+        let generation = self.generation();
+        generation
+            .scope(generation.inner.route_walk(Some(client), ctx))
+            .await
     }
 
     pub async fn route_raw(&self, ctx: &mut ConnContext) -> io::Result<Decision> {
-        self.inner()
-            .route_walk::<tokio::net::TcpStream>(None, ctx)
+        let generation = self.generation();
+        generation
+            .scope(
+                generation
+                    .inner
+                    .route_walk::<tokio::net::TcpStream>(None, ctx),
+            )
             .await
     }
 
@@ -1874,8 +2394,13 @@ impl Router {
         ctx: &mut ConnContext,
         packet: &[&[u8]],
     ) -> io::Result<Decision> {
-        self.inner()
-            .route_walk_packet::<tokio::net::TcpStream>(None, ctx, Some(packet))
+        let generation = self.generation();
+        generation
+            .scope(generation.inner.route_walk_packet::<tokio::net::TcpStream>(
+                None,
+                ctx,
+                Some(packet),
+            ))
             .await
     }
 
@@ -1891,7 +2416,25 @@ impl Router {
         self: &Arc<Self>,
         new_inner: Arc<RouterInner>,
     ) -> anyhow::Result<()> {
-        let old_inner = self.inner();
+        let old_inner = self.current_inner();
+
+        // The fallible staging phase is complete. A failed reload never
+        // exposes the running HY2 pool to the candidate's bootstrap dials.
+        for (tag, &index) in &new_inner.tags {
+            if let Some(key) = new_inner.hy2_reload_keys.get(&index)
+                && (!key.requires_bound_dns
+                    || (new_inner.dns_service.get().is_some()
+                        && old_inner.dns_service.get().is_some()))
+                && let Some(old_index) = old_inner.tags.get(tag)
+                && old_inner.hy2_reload_keys.get(old_index) == Some(key)
+                && let (Outbound::Hysteria2(next), Outbound::Hysteria2(old)) = (
+                    &new_inner.outbounds[index],
+                    &old_inner.outbounds[*old_index],
+                )
+            {
+                next.reuse_sessions_from(old);
+            }
+        }
 
         // 1. Preserve delay history by tag across reloads
         for (tag, &old_idx) in &old_inner.tags {
@@ -1919,6 +2462,7 @@ impl Router {
         }
 
         // 3. Stop old probe tasks
+        old_inner.rule_sets().retire_cache_writes();
         let old_tasks = old_inner.take_probe_tasks();
         for task in old_tasks {
             task.abort();
@@ -1945,6 +2489,7 @@ impl Router {
         // 4. Atomically install new inner router
         new_inner.publish();
         *self.inner.write().expect("router inner lock") = Arc::clone(&new_inner);
+        new_inner.rule_sets().publish_local_cache();
         self.prune_selection_cache();
 
         self.start_probes(&new_inner);
@@ -1953,8 +2498,15 @@ impl Router {
     }
 
     pub async fn reload(self: &Arc<Self>, root: &Value) -> anyhow::Result<()> {
-        let new_inner = RouterInner::build_reusing(root, Some(&self.inner()), false)?;
-        self.apply_inner(new_inner).await
+        let mut endpoints = self.prepare_endpoint_reload().await;
+        let old_inner = self.current_inner();
+        let new_inner = RouterInner::build_reusing(root, Some(&old_inner), false)?;
+        if let Err(error) = endpoints.start(&old_inner, &new_inner).await {
+            return Err(endpoints.rollback(error.into()).await);
+        }
+        self.apply_inner(new_inner).await?;
+        endpoints.commit();
+        Ok(())
     }
 }
 
@@ -1995,7 +2547,7 @@ fn prepare(ctx: &mut ConnContext, want_process: bool) -> io::Result<()> {
     }
     // `route.find_neighbor`: the client's own identity, for the
     // `source_mac_address` / `source_hostname` rule items
-    if let Some(resolver) = neighbor::current() {
+    if let Some(resolver) = dns::neighbor_in_scope() {
         ctx.source_mac = resolver.lookup_mac(ctx.source.ip());
         ctx.source_hostname = resolver.lookup_hostname(ctx.source.ip());
     }
@@ -2081,6 +2633,8 @@ async fn action_resolve(ctx: &mut ConnContext, action: &ResolveAction) -> io::Re
         ctx.ip_version = Some(if addrs[0].is_ipv6() { 6 } else { 4 });
     }
     if let Some(&ip) = addrs.first() {
+        ctx.route_original_destination
+            .get_or_insert_with(|| ctx.destination.clone());
         if ctx.domain.is_none()
             && let Target::Domain(ref h, _) = ctx.destination
         {
@@ -2103,6 +2657,82 @@ where
 {
     let dns =
         dns::current().ok_or_else(|| io::Error::other("hijack-dns: dns service not configured"))?;
+    serve_tcp_dns(client, ctx, TcpDnsPolicy::Fixed(dns)).await
+}
+
+pub(crate) async fn hijack_routed_dns<S>(
+    client: &mut S,
+    ctx: &ConnContext,
+    router: &Router,
+    generation: RoutingGeneration,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // Keep an identity between frames, and keep the full snapshot only while
+    // evaluating and answering a complete query.
+    let policy = TcpDnsPolicy::Routed {
+        router,
+        previous: Arc::downgrade(generation.inner()),
+    };
+    drop(generation);
+    serve_tcp_dns(client, ctx, policy).await
+}
+
+enum TcpDnsPolicy<'a> {
+    Fixed(Arc<dns::DnsService>),
+    Routed {
+        router: &'a Router,
+        previous: std::sync::Weak<RouterInner>,
+    },
+}
+
+impl TcpDnsPolicy<'_> {
+    async fn exchange(
+        &mut self,
+        ctx: &ConnContext,
+        meta: &QueryMeta,
+        query: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        let (router, previous) = match self {
+            Self::Fixed(dns) => return dns.exchange(meta, query, true).await,
+            Self::Routed { router, previous } => (*router, previous),
+        };
+        let generation = router.generation();
+        generation
+            .scope(async {
+                if previous.as_ptr() != Arc::as_ptr(generation.inner()) {
+                    let mut recheck = ctx.clone();
+                    if let Some(original) = recheck.route_original_destination.take() {
+                        recheck.destination = original;
+                    }
+                    recheck.destination_addresses.clear();
+                    recheck.source_mac = None;
+                    recheck.source_hostname = None;
+                    if router.route_raw(&mut recheck).await? != Decision::HijackDns {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "hijack-dns: route changed",
+                        ));
+                    }
+                    *previous = Arc::downgrade(generation.inner());
+                }
+                let dns = dns::current()
+                    .ok_or_else(|| io::Error::other("hijack-dns: dns service not configured"))?;
+                dns.exchange(meta, query, true).await
+            })
+            .await
+    }
+}
+
+async fn serve_tcp_dns<S>(
+    client: &mut S,
+    ctx: &ConnContext,
+    mut policy: TcpDnsPolicy<'_>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut buf = ctx.sniff_prefix.clone();
     let mut chunk = vec![0u8; 4096];
     loop {
@@ -2149,11 +2779,12 @@ where
             source: Some(ctx.source.ip()),
             network: Some("tcp".to_string()),
         };
-        let resp = dns.exchange(&meta, &query, true).await?;
+        let resp = policy.exchange(ctx, &meta, &query).await?;
         let mut framed = Vec::with_capacity(2 + resp.len());
         framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
         framed.extend_from_slice(&resp);
         client.write_all(&framed).await?;
+        client.flush().await?;
     }
 }
 
@@ -2167,15 +2798,78 @@ mod tests {
             {"type":"vless","tag":"slow","connect_timeout":"30s"},
             {"type":"selector","tag":"group","outbounds":["plain","slow"]},
             {"type":"urltest","tag":"auto","outbounds":["group"]},
-            {"type":"vless","tag":"via","connect_timeout":"2s","detour":"slow"},
-            {"type":"chain","tag":"chain","outbounds":["plain","slow"]}
+            {"type":"vless","tag":"via","connect_timeout":"2s","detour":"slow"}
         ]}))
         .unwrap();
-        assert_eq!(budgets, [15, 45, 45, 45, 62, 60].map(Duration::from_secs));
+        assert_eq!(budgets, [15, 45, 45, 45, 62].map(Duration::from_secs));
     }
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn multi_hop_chain_is_rejected_at_router_construction() {
+        let text = include_str!("../../../../tests/golden/lx/chain_basic.json");
+        let root = serde_json::from_str(text).unwrap();
+        let Err(error) = Router::new(&root) else {
+            panic!("expected an unsupported chain error");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("multi-hop chain outbound is unsupported")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_endpoint_reload_restores_the_original_listener() {
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let root = json!({
+            "endpoints": [{
+                "type": "wireguard",
+                "tag": "wg",
+                "private_key": "ERERERERERERERERERERERERERERERERERERERERERE=",
+                "address": ["10.66.66.1/24"],
+                "listen_port": port,
+                "peers": []
+            }],
+            "outbounds": [{"type": "direct", "tag": "d"}],
+            "route": {"final": "d"}
+        });
+        let instance = crate::start(&root).await.unwrap();
+        let router = instance.router();
+        let old = router.inner();
+        let Outbound::WireGuard(previous) = &old.outbounds[old.tags["wg"]] else {
+            panic!("expected the original WireGuard endpoint");
+        };
+        let mut changed = root;
+        changed["endpoints"][0]["mtu"] = json!(1300);
+        let prepared = Router::prepare(&changed, &router, false).unwrap();
+        let new = prepared.inner();
+        let Outbound::WireGuard(replacement) = &new.outbounds[new.tags["wg"]] else {
+            panic!("expected the replacement WireGuard endpoint");
+        };
+        let mut reload = router.prepare_endpoint_reload().await;
+        reload.start(&old, &new).await.unwrap();
+        assert!(previous.start_listen().await.is_err());
+
+        drop(reload);
+        let guard = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            router.prepare_endpoint_reload(),
+        )
+        .await
+        .expect("cancelled reload still owns the reload lock");
+        previous.start_listen().await.unwrap();
+        assert!(replacement.start_listen().await.is_err());
+        assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_err());
+        drop(guard);
+        instance.shutdown_wait().await;
+    }
 
     #[test]
     fn route_defaults_parse_string_and_object_resolver() {
@@ -2382,9 +3076,9 @@ mod tests {
         let router = Router::new(&json!({"outbounds":[{"type":"direct","tag":"primary"},
             {"type":"direct","tag":"removed"}]}))
         .unwrap();
-        let inner = router.inner();
-        let index = inner.index_of("removed").unwrap();
-        let probe = router.probe_snapshot(inner);
+        let generation = router.generation();
+        let index = generation.inner().index_of("removed").unwrap();
+        let probe = router.probe_snapshot(generation);
         router
             .reload(&json!({"outbounds":[{"type":"direct","tag":"primary"}]}))
             .await
@@ -2394,6 +3088,38 @@ mod tests {
         probe.record_delay(index, 23);
         assert_eq!(probe.delay_history(index).unwrap().1, 23);
         assert!(router.delay_history(index).is_none());
+        probe.while_current_probe(|| panic!("a retired probe must not switch the live group"));
+    }
+
+    #[tokio::test]
+    async fn routing_generation_keeps_its_neighbor_resolver() {
+        let config = |leases: &str| {
+            json!({"route":{"find_neighbor":true,"dhcp_lease_files":[leases]},
+                "outbounds":[{"type":"direct","tag":"direct"}]})
+        };
+        let router = Router::new(&config("first-generation.leases")).unwrap();
+        let first = router.generation();
+        let old_neighbor = first
+            .scope(async { dns::neighbor_in_scope().unwrap() })
+            .await;
+        router
+            .reload(&config("second-generation.leases"))
+            .await
+            .unwrap();
+        let new_neighbor = router
+            .generation()
+            .scope(async { dns::neighbor_in_scope().unwrap() })
+            .await;
+        let pinned_neighbor = first
+            .scope(async { dns::neighbor_in_scope().unwrap() })
+            .await;
+        let recaptured_neighbor = router
+            .generation_of(first.inner())
+            .scope(async { dns::neighbor_in_scope().unwrap() })
+            .await;
+        assert!(!Arc::ptr_eq(&old_neighbor, &new_neighbor));
+        assert!(Arc::ptr_eq(&old_neighbor, &pinned_neighbor));
+        assert!(Arc::ptr_eq(&old_neighbor, &recaptured_neighbor));
     }
 
     #[tokio::test]
@@ -2646,5 +3372,22 @@ mod tests {
         );
 
         crate::dns::set_service(None);
+    }
+
+    #[test]
+    fn local_rule_set_payload_requires_the_declared_container() {
+        let source = json!({"format": "source"});
+        let source = source.as_object().unwrap();
+        let tsrs = json!({"format": "tsrs"});
+        let tsrs = tsrs.as_object().unwrap();
+        let valid_empty = br#"{"version":3,"rules":[]}"#;
+        let at = "route.rule_set[0]";
+
+        assert!(parse_rule_set_payload(br#"{"rules":{}}"#, source, at, false).is_err());
+        assert!(parse_rule_set_payload(valid_empty, tsrs, at, false).is_err());
+        assert!(matches!(
+            parse_rule_set_payload(valid_empty, source, at, false),
+            Ok(rule_set::RuleSetSource::Json(rules)) if rules.is_empty()
+        ));
     }
 }

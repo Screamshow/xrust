@@ -12,7 +12,7 @@ use crate::outbound::urltest::parse_duration;
 pub const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
 pub const DEFAULT_LISTEN_PORT: u16 = 41641;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TailscaleConfig {
     pub luci_access: bool,
     pub ssh_access: bool,

@@ -495,6 +495,40 @@ pub fn from_hex(s: &str, out: &mut [u8]) -> Result<(), ()> {
     Ok(())
 }
 
+fn read_persisted_keys(directory: &Path) -> io::Result<(StaticSecret, StaticSecret)> {
+    let content = fs::read_to_string(directory.join("tailscale.state"))?;
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tailscale: invalid or legacy key state; explicit identity reset required",
+        )
+    };
+    let state: PersistedState = serde_json::from_str(&content).map_err(|_| invalid())?;
+    if state.version != 1 {
+        return Err(invalid());
+    }
+    let decode = |key: &str| {
+        let mut bytes = [0u8; 32];
+        from_hex(key, &mut bytes).map_err(|_| invalid())?;
+        Ok::<_, io::Error>(StaticSecret::from(bytes))
+    };
+    Ok((decode(&state.machine_key)?, decode(&state.node_key)?))
+}
+
+pub(super) type PublicIdentity = ([u8; 32], [u8; 32]);
+
+pub(super) fn public_identity(machine: &StaticSecret, node: &StaticSecret) -> PublicIdentity {
+    (
+        PublicKey::from(machine).to_bytes(),
+        PublicKey::from(node).to_bytes(),
+    )
+}
+
+pub(super) fn read_persisted_identity(directory: &Path) -> io::Result<PublicIdentity> {
+    let (machine, node) = read_persisted_keys(directory)?;
+    Ok(public_identity(&machine, &node))
+}
+
 /// Loads or creates persistent/ephemeral machine key and node key.
 pub fn load_or_create_keys(
     state_dir: Option<&Path>,
@@ -502,26 +536,8 @@ pub fn load_or_create_keys(
 ) -> io::Result<(StaticSecret, StaticSecret)> {
     if !ephemeral && let Some(dir) = state_dir {
         let state_file = dir.join("tailscale.state");
-        match fs::read_to_string(&state_file) {
-            Ok(content) => {
-                let invalid = || {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "tailscale: invalid or legacy key state; explicit identity reset required",
-                    )
-                };
-                let state: PersistedState =
-                    serde_json::from_str(&content).map_err(|_| invalid())?;
-                if state.version != 1 {
-                    return Err(invalid());
-                }
-                let decode = |key: &str| {
-                    let mut bytes = [0u8; 32];
-                    from_hex(key, &mut bytes).map_err(|_| invalid())?;
-                    Ok::<_, io::Error>(StaticSecret::from(bytes))
-                };
-                return Ok((decode(&state.machine_key)?, decode(&state.node_key)?));
-            }
+        match read_persisted_keys(dir) {
+            Ok(keys) => return Ok(keys),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
@@ -619,6 +635,26 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn reload_identity_reads_existing_keys_and_detects_a_reset() {
+        let dir = StateDir::new();
+        assert_eq!(
+            read_persisted_identity(&dir.0).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let (machine, node) = load_or_create_keys(Some(&dir.0), false).unwrap();
+        let original = public_identity(&machine, &node);
+        assert_eq!(read_persisted_identity(&dir.0).unwrap(), original);
+
+        fs::remove_file(dir.0.join("tailscale.state")).unwrap();
+        assert_eq!(
+            read_persisted_identity(&dir.0).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        load_or_create_keys(Some(&dir.0), false).unwrap();
+        assert_ne!(read_persisted_identity(&dir.0).unwrap(), original);
     }
 
     #[test]

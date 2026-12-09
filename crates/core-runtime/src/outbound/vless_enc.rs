@@ -455,7 +455,7 @@ impl ClientInstance {
                     out_buf: Vec::new(),
                     out_pos: 0,
                     out_flush: false,
-                    out_claimed: 0,
+                    write_closed: false,
                     out_nonce: [0u8; 12],
                     in_nonce: [0u8; 12],
                     is_0rtt: true,
@@ -606,7 +606,7 @@ impl ClientInstance {
             out_buf: Vec::new(),
             out_pos: 0,
             out_flush: false,
-            out_claimed: 0,
+            write_closed: false,
             out_nonce: [0u8; 12],
             in_nonce,
             is_0rtt: false,
@@ -691,14 +691,11 @@ pub struct EncryptedConn {
     /// header of the record whose body is still arriving — parsed once so
     /// a resumed read does not de-xor it with an already-advanced keystream
     rec: Option<([u8; RECORD_HEADER], usize)>,
-    /// record bytes the kernel has not taken yet, and whether an
-    /// interrupted flush is what the conn still owes the caller
+    /// One accepted record or Direct XOR chunk and its pending transport flush.
     out_buf: Vec<u8>,
     out_pos: usize,
     out_flush: bool,
-    /// Plaintext represented by the staged record, even if the caller grows
-    /// its buffer while our write/flush is Pending (the pooled relay does).
-    out_claimed: usize,
+    write_closed: bool,
     out_nonce: [u8; 12],
     in_nonce: [u8; 12],
     is_0rtt: bool,
@@ -734,7 +731,7 @@ impl EncryptedConn {
     }
 
     pub(crate) fn enable_vision_direct_write(&mut self) -> bool {
-        if self.out_pos < self.out_buf.len() || self.out_flush || self.out_claimed != 0 {
+        if self.out_pos < self.out_buf.len() || self.out_flush || self.write_closed {
             return false;
         }
         self.direct.write = true;
@@ -765,6 +762,33 @@ impl EncryptedConn {
             xor_stream(ctr, &mut self.out_skip, &mut out[start..]);
         }
         Ok(())
+    }
+
+    fn fail_write(&mut self, error: io::Error) -> Poll<io::Result<()>> {
+        self.out_buf.clear();
+        self.out_pos = 0;
+        self.out_flush = false;
+        self.write_closed = true;
+        Poll::Ready(Err(error))
+    }
+
+    fn poll_drain_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.out_pos < self.out_buf.len() {
+            match ready!(Pin::new(&mut self.inner).poll_write(cx, &self.out_buf[self.out_pos..])) {
+                Ok(0) => return self.fail_write(io::ErrorKind::WriteZero.into()),
+                Ok(n) => self.out_pos += n,
+                Err(error) => return self.fail_write(error),
+            }
+        }
+        self.out_buf.clear();
+        self.out_pos = 0;
+        if self.out_flush {
+            if let Err(error) = ready!(Pin::new(&mut self.inner).poll_flush(cx)) {
+                return self.fail_write(error);
+            }
+            self.out_flush = false;
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -823,45 +847,24 @@ impl AsyncWrite for EncryptedConn {
             return Poll::Ready(Ok(0));
         }
         let this = &mut *self;
+        if this.write_closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        ready!(this.poll_drain_out(cx))?;
+        let take = buf.len().min(RECORD_MAX);
         if this.direct.write {
-            if this.xor_out_ctr.is_none() {
+            let Some(ctr) = &mut this.xor_out_ctr else {
                 return Pin::new(&mut this.inner).poll_write(cx, buf);
-            }
-            if this.out_pos >= this.out_buf.len() {
-                this.out_buf.clear();
-                this.out_buf
-                    .extend_from_slice(&buf[..buf.len().min(RECORD_MAX)]);
-                xor_direct(
-                    this.xor_out_ctr.as_mut().expect("checked"),
-                    &mut this.direct.write_skip,
-                    &mut this.direct.write_header,
-                    &mut this.out_buf,
-                    false,
-                );
-                this.out_pos = 0;
-                this.out_claimed = this.out_buf.len();
-            }
-            while this.out_pos < this.out_buf.len() {
-                let n = ready!(
-                    Pin::new(&mut this.inner).poll_write(cx, &this.out_buf[this.out_pos..])
-                )?;
-                if n == 0 {
-                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                }
-                this.out_pos += n;
-            }
-            this.out_buf.clear();
-            this.out_pos = 0;
-            return Poll::Ready(Ok(std::mem::take(&mut this.out_claimed)));
-        }
-        // an interrupted flush is answered before anything new is built —
-        // rebuilding here would put a duplicate record on the wire
-        if this.out_flush {
-            ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
-            this.out_flush = false;
-            return Poll::Ready(Ok(std::mem::take(&mut this.out_claimed)));
-        }
-        if this.out_pos >= this.out_buf.len() {
+            };
+            this.out_buf.extend_from_slice(&buf[..take]);
+            xor_direct(
+                ctr,
+                &mut this.direct.write_skip,
+                &mut this.direct.write_header,
+                &mut this.out_buf,
+                false,
+            );
+        } else {
             // nothing staged: pre_write (0-RTT client hello) leads, then the
             // record is built straight into the same buffer — no intermediate
             // Vec, no second copy of the payload
@@ -870,41 +873,40 @@ impl AsyncWrite for EncryptedConn {
             }
             let pre_write = this.pre_write.take();
             let mut staged = std::mem::take(&mut this.out_buf);
-            staged.clear();
             if let Some(pre) = &pre_write {
                 staged.extend_from_slice(pre);
             }
             if let Err(err) = this.poll_build_record_into(buf, &mut staged) {
                 this.pre_write = pre_write;
+                staged.clear();
                 this.out_buf = staged;
                 return Poll::Ready(Err(err));
             }
             this.out_buf = staged;
-            this.out_pos = 0;
-            this.out_claimed = buf.len().min(RECORD_MAX);
+            this.out_flush = true;
         }
-        while this.out_pos < this.out_buf.len() {
-            match Pin::new(&mut this.inner).poll_write(cx, &this.out_buf[this.out_pos..]) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Poll::Ready(Ok(n)) => this.out_pos += n,
-            }
+        if let Poll::Ready(Err(error)) = this.poll_drain_out(cx) {
+            return Poll::Ready(Err(error));
         }
-        this.out_buf.clear();
-        this.out_pos = 0;
-        this.out_flush = true;
-        ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
-        this.out_flush = false;
-        Poll::Ready(Ok(std::mem::take(&mut this.out_claimed)))
+        Poll::Ready(Ok(take))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = &mut *self;
+        let record_flush = this.out_flush;
+        ready!(this.poll_drain_out(cx))?;
+        if record_flush {
+            Poll::Ready(Ok(()))
+        } else {
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(_cx)
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        ready!(this.poll_drain_out(cx))?;
+        this.write_closed = true;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -1290,6 +1292,7 @@ mod tests {
         let mut client_conn = client.await.unwrap().expect("client handshake");
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         client_conn.write_all(b"ping-record").await.unwrap();
+        client_conn.flush().await.unwrap();
         let mut rec = [0u8; RECORD_HEADER];
         conn.read_exact(&mut rec).await.unwrap();
         let l = decode_header(&rec).expect("header");
@@ -1410,8 +1413,42 @@ mod tests {
         echo_roundtrip(client_io, server_io).await;
     }
 
+    fn record_writer(inner: AnyStream) -> EncryptedConn {
+        EncryptedConn {
+            inner,
+            united_key: vec![0x42; 96],
+            aead: Some((
+                b"test".to_vec(),
+                Some(RecordAead::new(b"test", &[0x42; 96], true)),
+            )),
+            peer_aead: None,
+            peer_padding: None,
+            pre_write: None,
+            raw: BytesMut::new(),
+            stage: Vec::new(),
+            rec: None,
+            out_buf: Vec::new(),
+            out_pos: 0,
+            out_flush: false,
+            write_closed: false,
+            out_nonce: [0; 12],
+            in_nonce: [0; 12],
+            is_0rtt: false,
+            ticket_cache: None,
+            xor_out_ctr: None,
+            xor_in_ctr: None,
+            out_skip: 0,
+            in_skip: 0,
+            direct: VisionDirect::default(),
+        }
+    }
+
+    fn paused_transport(conn: &mut EncryptedConn) -> &mut Chunked<tokio::io::DuplexStream> {
+        (*conn.inner).as_any_mut().downcast_mut().unwrap()
+    }
+
     #[tokio::test]
-    async fn pending_record_claims_only_the_original_plaintext() {
+    async fn pending_record_and_flush_do_not_consume_the_next_buffer() {
         for pending_flush in [false, true] {
             let (a, mut b) = tokio::io::duplex(4096);
             let inner = Box::new(Chunked {
@@ -1421,44 +1458,32 @@ mod tests {
                 w_ok: pending_flush,
                 f_ok: !pending_flush,
             });
-            let mut conn = EncryptedConn {
-                inner,
-                united_key: vec![0x42; 96],
-                aead: Some((
-                    b"test".to_vec(),
-                    Some(RecordAead::new(b"test", &[0x42; 96], true)),
-                )),
-                peer_aead: None,
-                peer_padding: None,
-                pre_write: None,
-                raw: BytesMut::new(),
-                stage: Vec::new(),
-                rec: None,
-                out_buf: Vec::new(),
-                out_pos: 0,
-                out_flush: false,
-                out_claimed: 0,
-                out_nonce: [0; 12],
-                in_nonce: [0; 12],
-                is_0rtt: false,
-                ticket_cache: None,
-                xor_out_ctr: None,
-                xor_in_ctr: None,
-                out_skip: 0,
-                in_skip: 0,
-                direct: VisionDirect::default(),
-            };
-            let first =
-                std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut conn).poll_write(cx, b"abc")))
-                    .await;
-            assert!(first.is_pending());
-            // The relay can append new client bytes during Pending. They
-            // must remain unclaimed until a subsequent encrypted record.
-            let n = std::future::poll_fn(|cx| Pin::new(&mut conn).poll_write(cx, b"abcdef"))
-                .await
-                .unwrap();
-            assert_eq!(n, 3);
+            let mut conn = record_writer(inner);
+            conn.pre_write = Some(b"preface".to_vec());
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                Pin::new(&mut conn).poll_write(&mut cx, b"abc"),
+                Poll::Ready(Ok(3))
+            ));
+            let transport = paused_transport(&mut conn);
+            if pending_flush {
+                transport.f_ok = false;
+            } else {
+                transport.w_ok = false;
+            }
+            assert!(
+                Pin::new(&mut conn)
+                    .poll_write(&mut cx, b"discarded")
+                    .is_pending()
+            );
+            if pending_flush {
+                conn.flush().await.unwrap();
+            }
             conn.write_all(b"def").await.unwrap();
+            conn.shutdown().await.unwrap();
+            let mut preface = [0; 7];
+            b.read_exact(&mut preface).await.unwrap();
+            assert_eq!(&preface, b"preface");
             let aead = RecordAead::new(b"test", &[0x42; 96], true);
             for (nonce, expected) in [(1, b"abc"), (2, b"def")] {
                 let mut header = [0; 5];
@@ -1469,6 +1494,46 @@ mod tests {
                 counter[11] = nonce;
                 assert_eq!(aead.open(&counter, &record, &header).unwrap(), expected);
             }
+            assert_eq!(b.read(&mut [0]).await.unwrap(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn pending_direct_xor_does_not_advance_the_cancelled_input() {
+        let (a, mut peer) = tokio::io::duplex(128);
+        let mut conn = record_writer(Box::new(Chunked {
+            inner: a,
+            per: 128,
+            r_ok: true,
+            w_ok: false,
+            f_ok: true,
+        }));
+        let key = [0x42; 96];
+        let iv = [0x17; 16];
+        conn.xor_out_ctr = Some(new_ctr(&key, &iv));
+        assert!(conn.enable_vision_direct_write());
+
+        let plain = [23, 3, 3, 0, 2, b'a', b'b', 23, 3, 3, 0, 1, b'c'];
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut conn).poll_write(&mut cx, &plain[..2]),
+            Poll::Ready(Ok(2))
+        ));
+        paused_transport(&mut conn).w_ok = false;
+        assert!(
+            Pin::new(&mut conn)
+                .poll_write(&mut cx, b"discarded")
+                .is_pending()
+        );
+        conn.write_all(&plain[2..]).await.unwrap();
+        conn.shutdown().await.unwrap();
+
+        let mut expected = plain;
+        let mut ctr = new_ctr(&key, &iv);
+        ctr.apply_keystream(&mut expected[..5]);
+        ctr.apply_keystream(&mut expected[7..12]);
+        let mut actual = Vec::new();
+        peer.read_to_end(&mut actual).await.unwrap();
+        assert_eq!(actual.as_slice(), expected.as_slice());
     }
 }

@@ -169,6 +169,17 @@ impl ClashApi {
         self,
         router: Arc<Router>,
     ) -> anyhow::Result<(SocketAddr, JoinHandle<()>)> {
+        let (addr, serve) = self.prepare_listener(router).await?;
+        Ok((addr, tokio::spawn(serve)))
+    }
+
+    pub(crate) async fn prepare_listener(
+        self,
+        router: Arc<Router>,
+    ) -> anyhow::Result<(
+        SocketAddr,
+        impl std::future::Future<Output = ()> + Send + 'static,
+    )> {
         // reference order: the dashboard is in place before the listener opens
         #[cfg(not(feature = "forkop-client-lite"))]
         self.ensure_external_ui(&router).await;
@@ -181,8 +192,7 @@ impl ClashApi {
                 "clash-api: {addr} has no secret; any host that reaches it controls the proxy"
             ));
         }
-        let handle = tokio::spawn(serve(listener, Arc::new(self), router));
-        Ok((addr, handle))
+        Ok((addr, serve(listener, Arc::new(self), router)))
     }
 
     /// Reference `checkAndDownloadExternalUI`: create the directory, and when
@@ -1312,7 +1322,11 @@ async fn handle_proxy_route(
     query: &[(String, String)],
     cors: &[String],
 ) -> std::io::Result<bool> {
-    let inner = router.inner();
+    let generation = delay.then(|| router.generation());
+    let inner = generation.as_ref().map_or_else(
+        || router.inner(),
+        |generation| Arc::clone(generation.inner()),
+    );
     let Some(index) = inner.index_of(name) else {
         respond_json(stream, 404, "Not Found", &not_found(), cors).await?;
         return Ok(true);
@@ -1416,7 +1430,8 @@ async fn handle_proxy_route(
             if url.is_empty() {
                 url = DEFAULT_DELAY_URL.to_string();
             }
-            delay_test(stream, router, inner, index, &url, timeout, group, cors).await?;
+            let probe = router.probe_snapshot(generation.expect("delay routing generation"));
+            delay_test(stream, router, probe, index, &url, timeout, group, cors).await?;
             Ok(true)
         }
         _ => {
@@ -1527,7 +1542,6 @@ fn clash_type_name(outbound: &Outbound) -> &'static str {
         Outbound::Urltest(_) => "URLTest",
         Outbound::XrayBalancer(_) => "LoadBalance",
         Outbound::Selector(_) => "Selector",
-        Outbound::Chain(_) => "Chain",
         #[cfg(not(feature = "forkop-client-lite"))]
         Outbound::Tailscale(_) => "Tailscale",
     }
@@ -1550,7 +1564,7 @@ fn udp_capable(outbound: &Outbound) -> bool {
 async fn delay_test(
     stream: &mut TcpStream,
     router: &Arc<Router>,
-    inner: Arc<crate::route::RouterInner>,
+    probe_router: Arc<Router>,
     index: usize,
     url: &str,
     timeout: i16,
@@ -1559,7 +1573,7 @@ async fn delay_test(
 ) -> std::io::Result<()> {
     let deadline = Duration::from_millis(timeout.max(0) as u64);
     crate::logging::debug(format_args!("delay[{index}]: start probing {url}"));
-    let probe_router = router.probe_snapshot(Arc::clone(&inner));
+    let inner = probe_router.inner();
     fn visit(
         inner: &crate::route::RouterInner,
         index: usize,

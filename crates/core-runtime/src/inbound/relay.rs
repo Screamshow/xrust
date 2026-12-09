@@ -9,8 +9,8 @@
 //!
 //! A direction takes its pipe only when the first byte shows up, so an idle
 //! connection costs two sockets and nothing else. When a pipe cannot be had
-//! (fd limit) that one direction drops to a small buffered loop instead of
-//! failing the connection.
+//! (fd limit), or the kernel rejects splice on either socket, that direction
+//! drops to a small buffered loop instead of failing the connection.
 //!
 //! A Vision upstream on TLS over TCP joins once its download is Direct: see
 //! `relay_vision`.
@@ -35,8 +35,7 @@ const CHUNK: usize = 1024 * 1024;
 /// What a fresh pipe asks for: starts at 1 MiB so single-stream and short
 /// transfers immediately hit line rate without a 4-splice ramp.
 const PIPE_START: usize = 1024 * 1024;
-/// Chunk of the buffered fallback, deliberately small: it only runs when fds
-/// are scarce, and so is memory.
+/// Small chunk for the buffered fallback.
 const FALLBACK_CHUNK: usize = 16 * 1024;
 
 /// A non-blocking pipe pair that closes with its owner.
@@ -57,6 +56,19 @@ impl Pipe {
         };
         let _ = unsafe { libc::fcntl(pipe.write, libc::F_SETPIPE_SZ, PIPE_START as libc::c_int) };
         Ok(pipe)
+    }
+
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = unsafe { libc::read(self.read, buf.as_mut_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
     }
 }
 
@@ -89,6 +101,13 @@ fn splice(from: RawFd, to: RawFd, len: usize) -> io::Result<usize> {
     }
 }
 
+fn splice_unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+    )
+}
+
 fn shutdown_write(stream: &TcpStream) {
     // the peer may already be gone; the half-close is a courtesy, not a duty
     let _ = socket2::SockRef::from(stream).shutdown(std::net::Shutdown::Write);
@@ -100,9 +119,8 @@ async fn write_all(stream: &TcpStream, mut data: &[u8]) -> io::Result<()> {
         let n = match stream.try_write(data) {
             Ok(n) => n,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                stream
-                    .async_io(Interest::WRITABLE, || stream.try_write(data))
-                    .await?
+                stream.writable().await?;
+                continue;
             }
             Err(e) => return Err(e),
         };
@@ -155,6 +173,7 @@ async fn one_way(
     head: bool,
     close: bool,
     count: impl Fn(u64),
+    mut splice_io: impl FnMut(RawFd, RawFd, usize) -> io::Result<usize>,
 ) -> io::Result<()> {
     if head {
         skip_vless_head(from).await?;
@@ -162,15 +181,22 @@ async fn one_way(
     // an idle connection takes no pipe: wait for the first byte
     from.readable().await?;
     let Ok(pipe) = Pipe::new() else {
-        return one_way_buffered(from, to, close, count).await;
+        return one_way_buffered(from, to, close, count, None).await;
     };
     let (from_fd, to_fd) = (from.as_raw_fd(), to.as_raw_fd());
     loop {
-        let n = match splice(from_fd, pipe.write, CHUNK) {
-            Ok(n) => n,
+        let read = match splice_io(from_fd, pipe.write, CHUNK) {
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                from.async_io(Interest::READABLE, || splice(from_fd, pipe.write, CHUNK))
-                    .await?
+                from.async_io(Interest::READABLE, || splice_io(from_fd, pipe.write, CHUNK))
+                    .await
+            }
+            result => result,
+        };
+        let n = match read {
+            Ok(n) => n,
+            Err(e) if splice_unsupported(&e) => {
+                drop(pipe);
+                return one_way_buffered(from, to, close, count, None).await;
             }
             Err(e) => return Err(e),
         };
@@ -182,11 +208,18 @@ async fn one_way(
         }
         let mut left = n;
         while left > 0 {
-            let m = match splice(pipe.read, to_fd, left) {
-                Ok(m) => m,
+            let write = match splice_io(pipe.read, to_fd, left) {
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    to.async_io(Interest::WRITABLE, || splice(pipe.read, to_fd, left))
-                        .await?
+                    to.async_io(Interest::WRITABLE, || splice_io(pipe.read, to_fd, left))
+                        .await
+                }
+                result => result,
+            };
+            let m = match write {
+                Ok(m) => m,
+                Err(e) if splice_unsupported(&e) => {
+                    count((n - left) as u64);
+                    return one_way_buffered(from, to, close, count, Some((pipe, left))).await;
                 }
                 Err(e) => return Err(e),
             };
@@ -205,14 +238,28 @@ async fn one_way_buffered(
     to: &TcpStream,
     close: bool,
     count: impl Fn(u64),
+    pending: Option<(Pipe, usize)>,
 ) -> io::Result<()> {
     let mut buf = vec![0u8; FALLBACK_CHUNK];
+    // Send the bytes already removed from the source before reading any more.
+    if let Some((pipe, mut left)) = pending {
+        while left != 0 {
+            let limit = left.min(buf.len());
+            let n = pipe.read(&mut buf[..limit])?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            write_all(to, &buf[..n]).await?;
+            count(n as u64);
+            left -= n;
+        }
+    }
     loop {
         let n = match from.try_read(&mut buf) {
             Ok(n) => n,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                from.async_io(Interest::READABLE, || from.try_read(&mut buf))
-                    .await?
+                from.readable().await?;
+                continue;
             }
             Err(e) => return Err(e),
         };
@@ -224,6 +271,100 @@ async fn one_way_buffered(
         }
         write_all(to, &buf[..n]).await?;
         count(n as u64);
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, accepted) = tokio::try_join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        )
+        .unwrap();
+        (client, accepted.0)
+    }
+
+    async fn transfer_with_splice<F>(make_splice: impl FnOnce(RawFd, RawFd) -> F)
+    where
+        F: FnMut(RawFd, RawFd, usize) -> io::Result<usize>,
+    {
+        let (mut sender, from) = tcp_pair().await;
+        let (to, mut receiver) = tcp_pair().await;
+        let payload: Vec<u8> = (0..96 * 1024).map(|i| (i % 239) as u8).collect();
+        let moved = Cell::new(0);
+        let mut inject = make_splice(from.as_raw_fd(), to.as_raw_fd());
+        let mut splice_calls = 0;
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                async {
+                    sender.write_all(&payload).await?;
+                    sender.shutdown().await
+                },
+                one_way(
+                    &from,
+                    &to,
+                    false,
+                    true,
+                    |n| moved.set(moved.get() + n),
+                    |src, dst, len| {
+                        splice_calls += 1;
+                        inject(src, dst, len)
+                    },
+                ),
+                receiver.read_to_end(&mut received),
+            )
+        })
+        .await
+        .expect("buffered relay did not forward EOF")
+        .unwrap();
+        assert!(splice_calls >= 2);
+        assert_eq!(received, payload);
+        assert_eq!(moved.get(), payload.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn splice_falls_back_when_readiness_retry_rejects_source() {
+        transfer_with_splice(|source, _| {
+            let mut retried = false;
+            move |from, _, _| {
+                assert_eq!(from, source);
+                if !std::mem::replace(&mut retried, true) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Err(io::Error::from_raw_os_error(libc::EINVAL))
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn splice_fallback_forwards_remaining_pipe_bytes_after_a_short_write() {
+        transfer_with_splice(|_, sink| {
+            let mut partially_written = false;
+            move |from, to, len| {
+                if to != sink {
+                    return splice(from, to, len);
+                }
+                if partially_written {
+                    return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                }
+                assert!(len > 1);
+                let moved = splice(from, to, len.min(5))?;
+                assert!(moved > 0 && moved < len);
+                partially_written = true;
+                Ok(moved)
+            }
+        })
+        .await;
     }
 }
 
@@ -254,40 +395,43 @@ pub(super) async fn relay(
     drop(prefix);
     let upload_fin = matches!(kind, RelayUpstream::Direct);
     let vless_head = matches!(kind, RelayUpstream::VlessPending);
-    let both = async {
-        tokio::try_join!(
-            async {
-                // a VLESS upstream is not told the upload ended, as Xray's
-                // client does not tell it (see `VlessStream::poll_shutdown`)
-                one_way(client, upstream, false, upload_fin, |n| {
+    tokio::try_join!(
+        async {
+            // a VLESS upstream is not told the upload ended, as Xray's
+            // client does not tell it (see `VlessStream::poll_shutdown`)
+            one_way(
+                client,
+                upstream,
+                false,
+                upload_fin,
+                |n| {
                     if let Some(tracker) = tracker {
                         tracker.add_upload(n)
                     }
-                })
-                .await
-                .inspect(|()| half.finish())
-            },
-            async {
-                one_way(upstream, client, vless_head, true, |n| {
+                },
+                splice,
+            )
+            .await
+            .inspect(|()| half.finish())
+        },
+        async {
+            one_way(
+                upstream,
+                client,
+                vless_head,
+                true,
+                |n| {
                     if let Some(tracker) = tracker {
                         tracker.add_download(n)
                     }
-                })
-                .await
-                .inspect(|()| half.finish())
-            },
-        )
-        .map(|_| ())
-    };
-    let Some(tracker) = tracker else {
-        return both.await;
-    };
-    let signal = tracker.close_signal();
-    tokio::select! {
-        biased;
-        result = both => result,
-        _ = signal.wait() => Err(super::closed_by_api()),
-    }
+                },
+                splice,
+            )
+            .await
+            .inspect(|()| half.finish())
+        },
+    )
+    .map(|_| ())
 }
 
 /// Download of a Vision connection. Vision lets the server stop outer TLS

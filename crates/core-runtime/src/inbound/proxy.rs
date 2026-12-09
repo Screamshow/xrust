@@ -279,6 +279,7 @@ where
     }
     if command == VLESS_COMMAND_MUX {
         stream.write_all(&RESPONSE_HEAD).await?;
+        stream.flush().await?;
         let framed: AnyStream = if flow == "xtls-rprx-vision" {
             Box::new(crate::outbound::vision::VisionStream::new(
                 Box::new(stream),
@@ -296,6 +297,7 @@ where
         // on the first `WriteTo`, and a client waiting for it before its first
         // read would otherwise wait forever.
         stream.write_all(&RESPONSE_HEAD).await?;
+        stream.flush().await?;
         let (reader, writer) = tokio::io::split(stream);
         return relay_stream_datagrams(
             reader,
@@ -310,6 +312,7 @@ where
     if command == COMMAND_MUX || crate::inbound::mux::is_mux_target(&destination) {
         logging::info(format_args!("vless [{}] inbound mux session", user.name));
         stream.write_all(&RESPONSE_HEAD).await?;
+        stream.flush().await?;
         return crate::inbound::mux::serve_mux(Box::new(stream), peer, local, &tag, &router).await;
     }
     if command != COMMAND_TCP {
@@ -326,6 +329,7 @@ where
     // in the socket buffer, which a client cannot tell apart -- except when the
     // route below fails, and then a close is what it sees either way.
     stream.write_all(&RESPONSE_HEAD).await?;
+    stream.flush().await?;
     // Vision frames the payload both ways; the framing is symmetric, so the
     // client's own stream type does for the server too. It is not a bare
     // socket, so the relay takes the buffered path.
@@ -423,6 +427,7 @@ async fn serve_xudp(
             writer
                 .write_all(&[0, 4, metadata[0], metadata[1], 3, 2])
                 .await?;
+            writer.flush().await?;
             continue;
         }
         if status == 1 {

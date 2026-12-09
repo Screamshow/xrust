@@ -83,6 +83,7 @@ async fn preserves_large_upload_under_backpressure_and_reports_rejection() {
                     }),
                     first_connection: None,
                     h1_client: None,
+                    #[cfg(not(feature = "forkop-client-lite"))]
                     h3_client: None,
                 };
                 let worker = tokio::spawn(packet_upload_worker(reader, writer, failure.clone(), flushed.clone(), std::sync::Arc::new(tokio::sync::Notify::new())));

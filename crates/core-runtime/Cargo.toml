@@ -93,6 +93,7 @@ lru.workspace = true
 portable-atomic = "1"
 
 [dev-dependencies]
+h2 = { workspace = true, features = ["xrust-test-util"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]

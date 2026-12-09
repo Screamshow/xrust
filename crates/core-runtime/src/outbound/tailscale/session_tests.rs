@@ -37,9 +37,18 @@ async fn client(peer: &fixture::Peer) -> Tailscale {
         rx,
         Some(mesh),
     );
+    let runtime = OnceCell::new();
+    assert!(
+        runtime
+            .set(TailscaleRuntime {
+                shared,
+                persistent_identity: None
+            })
+            .is_ok()
+    );
     Tailscale {
         cfg,
-        shared: Arc::new(AsyncMutex::new(Some(shared))),
+        shared: Arc::new(runtime),
     }
 }
 

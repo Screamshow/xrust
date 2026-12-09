@@ -6,6 +6,7 @@
 //! like `route/rule.RuleSetItem`.
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::Arc;
 use std::sync::RwLock;
 
@@ -75,6 +76,11 @@ impl RuleSet {
         Self::from_source(tags, RuleSetSource::Json(rules))
     }
 
+    /// Compile compact decoded SRS rules with the runtime matcher.
+    pub fn from_srs_rules(tags: Vec<String>, rules: Vec<DecodedRule>) -> anyhow::Result<Self> {
+        Self::from_source(tags, RuleSetSource::Srs(rules))
+    }
+
     pub(crate) fn from_source(tags: Vec<String>, rules: RuleSetSource) -> anyhow::Result<Self> {
         Ok(Self {
             tags,
@@ -115,6 +121,14 @@ impl RuleSet {
             } else {
                 body.index.matches(ctx) || body.fallbacks.matches(ctx)
             }
+        })
+    }
+
+    /// Match a compiled source or SRS set against a domain/IP diagnostic query.
+    /// An IP target also provides the source IP. Ports and transport are absent.
+    pub fn matches_query(&self, ctx: &ConnContext) -> bool {
+        self.with(|body| {
+            body.index.matches_context::<true>(ctx) || body.fallbacks.matches_context::<true>(ctx)
         })
     }
 
@@ -220,7 +234,8 @@ impl RuleSetIndexClone {
 #[derive(Debug, Default)]
 pub struct RuleSetRegistry {
     sets: HashMap<String, Arc<RuleSet>>,
-    remotes: Option<Arc<tokio::sync::Mutex<super::rule_set_remote::RemoteRegistry>>>,
+    remotes: Option<super::rule_set_remote::RemoteRegistry>,
+    local_cache: std::sync::Mutex<super::rule_set_cache::CacheWrites>,
     /// Inline and local sets by what they were built from, so a hot reload
     /// can share a set whose declaration and file did not change.
     origins: HashMap<RuleSetOrigin, Arc<RuleSet>>,
@@ -301,6 +316,23 @@ impl RuleSetRegistry {
         }
     }
 
+    pub(super) fn stage_mmap(
+        &mut self,
+        path: &std::path::Path,
+        bytes: &[u8],
+        mode: super::mmap_set::MmapMode,
+    ) -> std::io::Result<super::mmap_set::MmapRuleSet> {
+        self.local_cache
+            .get_mut()
+            .expect("local rule-set cache")
+            .prepare_mmap(path, bytes, mode)
+    }
+
+    pub(crate) fn publish_local_cache(&self) {
+        let writes = std::mem::take(&mut *self.local_cache.lock().expect("local rule-set cache"));
+        writes.publish(None);
+    }
+
     /// Insert a set and remember what it was built from.
     pub(crate) fn insert_built(&mut self, set: Arc<RuleSet>, origin: Option<RuleSetOrigin>) {
         if let Some(origin) = origin {
@@ -359,7 +391,7 @@ impl RuleSetRegistry {
     /// Remote sets fetch during start; the registry keeps their state.
     pub fn attach_remotes(&mut self, remotes: super::rule_set_remote::RemoteRegistry) {
         if !remotes.is_empty() {
-            self.remotes = Some(Arc::new(tokio::sync::Mutex::new(remotes)));
+            self.remotes = Some(remotes);
         }
     }
 
@@ -369,19 +401,38 @@ impl RuleSetRegistry {
         router: &Arc<crate::route::Router>,
         cache: Option<crate::cache_file::SharedCacheFile>,
     ) -> anyhow::Result<()> {
-        let Some(remotes) = &self.remotes else {
-            return Ok(());
-        };
-        remotes
-            .lock()
-            .await
-            .start_all(router, cache.as_ref())
-            .await?;
-        remotes
-            .lock()
-            .await
-            .spawn_updaters(Arc::clone(router), cache);
+        let prepared = self.prepare_remote(router, cache.as_ref()).await?;
+        self.finish_remote(prepared, router, cache);
         Ok(())
+    }
+
+    pub(crate) async fn prepare_remote(
+        &self,
+        router: &crate::route::Router,
+        cache: Option<&crate::cache_file::SharedCacheFile>,
+    ) -> anyhow::Result<Option<super::rule_set_remote::PreparedRemotes>> {
+        match &self.remotes {
+            Some(remotes) => remotes.prepare_all(router, cache).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn finish_remote(
+        &self,
+        prepared: Option<super::rule_set_remote::PreparedRemotes>,
+        router: &Arc<crate::route::Router>,
+        cache: Option<crate::cache_file::SharedCacheFile>,
+    ) {
+        if let (Some(remotes), Some(prepared)) = (&self.remotes, prepared) {
+            remotes.finish_preparation(prepared, router, cache.as_ref());
+            remotes.spawn_updaters(Arc::clone(router), cache);
+        }
+    }
+
+    pub(crate) fn retire_cache_writes(&self) {
+        if let Some(remotes) = &self.remotes {
+            remotes.retire_cache_writes();
+        }
     }
 
     /// `RuleSetItem.Start`: every referenced tag must exist.
@@ -535,12 +586,41 @@ pub(crate) fn list(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// The `rules` array of a source rule-set, moved out rather than cloned.
-pub(crate) fn source_rules(mut source: Value) -> Vec<Value> {
-    match source.get_mut("rules").map(Value::take) {
+/// Decode the source container and move its rules out without cloning them.
+pub(crate) fn parse_source(data: &[u8]) -> io::Result<Vec<Value>> {
+    let invalid = |message: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("rule-set source: {message}"),
+        )
+    };
+    let source =
+        serde_json::from_slice(data).map_err(|error| invalid(format!("decode failed: {error}")))?;
+    let Value::Object(mut object) = source else {
+        return Err(invalid("expected an object".into()));
+    };
+    let versioned = if let Some(version) = object.remove("version") {
+        if !version
+            .as_u64()
+            .is_some_and(|number| (1..=u64::from(srs::VERSION_CURRENT)).contains(&number))
+        {
+            return Err(invalid("invalid or unsupported version".into()));
+        }
+        true
+    } else {
+        false
+    };
+    let rules = match object.remove("rules") {
         Some(Value::Array(rules)) => rules,
-        _ => Vec::new(),
+        // A version-only source (optionally with null rules) denotes an empty
+        // list. Other sources must carry an explicit array.
+        Some(Value::Null) | None if versioned && object.is_empty() => Vec::new(),
+        _ => return Err(invalid("expected a rules array".into())),
+    };
+    if let Some(index) = rules.iter().position(|rule| !rule.is_object()) {
+        return Err(invalid(format!("rules[{index}] must be an object")));
     }
+    Ok(rules)
 }
 
 /// `list`, taking the value: the strings are moved out, not cloned.

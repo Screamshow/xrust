@@ -35,6 +35,7 @@ impl BrutalConfig {
         }
     }
 
+    #[cfg(not(feature = "forkop-client-lite"))]
     pub(super) fn loss_compensation(mut self, enabled: bool) -> Self {
         self.compensate_loss = enabled;
         self

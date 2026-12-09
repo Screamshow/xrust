@@ -19,7 +19,7 @@ pub struct Header {
     pub domains_offset: u32, // byte offset to sorted DomainEntry table
     pub domains_count: u32,  // count of exact domain entries
 
-    pub suffixes_offset: u32, // byte offset to sorted SuffixEntry table
+    pub suffixes_offset: u32, // byte offset to sorted DomainEntry table for literal suffixes
     pub suffixes_count: u32,  // count of domain suffix entries
 
     pub keywords_offset: u32, // byte offset to KeywordEntry table
@@ -89,6 +89,7 @@ pub struct Ipv6Entry {
 }
 
 /// 4-byte inclusive port range `[start, end]`. Single port has `start == end`.
+/// Entries are sorted by start and may overlap or contain other ranges.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PortRangeEntry {

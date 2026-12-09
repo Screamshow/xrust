@@ -171,7 +171,8 @@ fn text_frame(payload: &[u8]) -> Vec<u8> {
 pub async fn accept<W: AsyncWrite + Unpin>(stream: &mut W, client_key: &str) -> io::Result<()> {
     stream
         .write_all(handshake_head(client_key).as_bytes())
-        .await
+        .await?;
+    stream.flush().await
 }
 
 /// Write one text frame carrying `payload`.
@@ -182,6 +183,27 @@ pub async fn write_text<W: AsyncWrite + Unpin>(stream: &mut W, payload: &[u8]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accept_flushes_the_upgrade_response() {
+        use tokio::io::{AsyncReadExt, BufWriter, duplex};
+
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let expected = handshake_head(key);
+        let (raw, mut peer) = duplex(expected.len());
+        let mut writer = BufWriter::new(raw);
+        accept(&mut writer, key).await.unwrap();
+
+        let mut received = vec![0; expected.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            peer.read_exact(&mut received),
+        )
+        .await
+        .expect("receive the upgrade response")
+        .unwrap();
+        assert_eq!(received, expected.as_bytes());
+    }
 
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs

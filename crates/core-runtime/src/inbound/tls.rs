@@ -7,7 +7,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -367,21 +367,7 @@ impl ServerTls {
             .application
             .take()
             .ok_or_else(|| io::Error::other("the handshake left no application keys"))?;
-        Ok(TlsStream {
-            inner: stream,
-            sealer,
-            opener,
-            raw: Vec::new(),
-            rd: 0,
-            pend_at: 0,
-            pend_end: 0,
-            wbuf: Vec::new(),
-            wpos: 0,
-            taken: 0,
-            eof: false,
-            closed: false,
-            alpn,
-        })
+        Ok(TlsStream::new(stream, sealer, opener, alpn))
     }
 }
 
@@ -429,23 +415,54 @@ pub struct TlsStream<S> {
     /// cannot be reordered or interleaved
     wbuf: Vec<u8>,
     wpos: usize,
-    /// how many bytes of the caller's buffer this call has already sealed, and
-    /// therefore owes back once they are on the wire
-    taken: usize,
     eof: bool,
-    /// close_notify is due to go out once, at shutdown
-    closed: bool,
+    write_state: WriteState,
     /// The ALPN protocol chosen by the server handshake, if any.
     pub alpn: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteState {
+    Open,
+    Closing,
+    NotifyQueued,
+    Flushed,
+    Shutdown,
+    Failed,
+}
+
 impl<S> TlsStream<S> {
+    fn new(inner: S, sealer: Sealer, opener: Opener, alpn: Option<Vec<u8>>) -> Self {
+        Self {
+            inner,
+            sealer,
+            opener,
+            raw: Vec::new(),
+            rd: 0,
+            pend_at: 0,
+            pend_end: 0,
+            wbuf: Vec::new(),
+            wpos: 0,
+            eof: false,
+            write_state: WriteState::Open,
+            alpn,
+        }
+    }
+
     pub fn get_ref(&self) -> &S {
         &self.inner
     }
 
     pub fn into_inner(self) -> S {
         self.inner
+    }
+
+    fn fail_write(&mut self, error: io::Error) -> io::Error {
+        // A truncated record cannot be followed by another TLS record.
+        self.write_state = WriteState::Failed;
+        self.wbuf.clear();
+        self.wpos = 0;
+        error
     }
 
     /// Push whatever is left of the sealed records into the transport.
@@ -457,21 +474,32 @@ impl<S> TlsStream<S> {
         // an empty slice reads as `Ok(0)`, which is the one thing a socket does
         // answer with without having written anything.
         while self.wpos < self.wbuf.len() {
-            match Pin::new(&mut self.inner).poll_write(cx, &self.wbuf[self.wpos..]) {
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
+            let n = match ready!(Pin::new(&mut self.inner).poll_write(cx, &self.wbuf[self.wpos..]))
+            {
+                Ok(0) => {
+                    return Poll::Ready(Err(self.fail_write(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "the transport took no bytes of a sealed record",
-                    )));
+                    ))));
                 }
-                Poll::Ready(Ok(n)) => self.wpos += n,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                Poll::Pending => return Poll::Pending,
-            }
+                Ok(n) => n,
+                Err(error) => return Poll::Ready(Err(self.fail_write(error))),
+            };
+            self.wpos += n;
         }
         self.wbuf.clear();
         self.wpos = 0;
         Poll::Ready(Ok(()))
+    }
+
+    fn flush_transport(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        S: AsyncWrite + Unpin,
+    {
+        match ready!(Pin::new(&mut self.inner).poll_flush(cx)) {
+            Ok(()) => Poll::Ready(Ok(())),
+            Err(error) => Poll::Ready(Err(self.fail_write(error))),
+        }
     }
 }
 
@@ -571,57 +599,210 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        // A record holds 2^14 bytes of plaintext and no more (RFC 8446 §5.1), so
-        // a caller with a megabyte in hand gets a short write and comes back for
-        // the rest. That is what `AsyncWrite` allows, and it is the only honest
-        // answer: sealing the whole buffer anyway puts a length in the header
-        // that does not describe it.
-        if me.taken == 0 {
-            let take = buf
-                .len()
-                .min(WRITE_RECORDS * core_tls::record::MAX_FRAGMENT);
-            for piece in buf[..take].chunks(core_tls::record::MAX_FRAGMENT) {
-                if let Err(err) =
-                    me.sealer
-                        .seal_into(ContentType::ApplicationData, piece, &mut me.wbuf)
-                {
-                    return Poll::Ready(Err(err));
-                }
+        if me.write_state != WriteState::Open {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        ready!(me.drain_out(cx))?;
+
+        let take = buf
+            .len()
+            .min(WRITE_RECORDS * core_tls::record::MAX_FRAGMENT);
+        for piece in buf[..take].chunks(core_tls::record::MAX_FRAGMENT) {
+            if let Err(error) =
+                me.sealer
+                    .seal_into(ContentType::ApplicationData, piece, &mut me.wbuf)
+            {
+                return Poll::Ready(Err(me.fail_write(error)));
             }
-            me.taken = take;
         }
-        match me.drain_out(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            Poll::Pending => return Poll::Pending,
+        // This call owns the accepted plaintext even if the socket stalls.
+        // Only draining an earlier batch may make a new write pending.
+        if let Poll::Ready(Err(error)) = me.drain_out(cx) {
+            return Poll::Ready(Err(error));
         }
-        // only now are the promised bytes actually on the transport
-        Poll::Ready(Ok(std::mem::take(&mut me.taken)))
+        Poll::Ready(Ok(take))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let me = self.get_mut();
-        // poll_write only reports ready once the whole batch is out, so there is
-        // never a part-written record to flush around
-        Pin::new(&mut me.inner).poll_flush(cx)
+        match me.write_state {
+            WriteState::Failed => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            WriteState::Flushed | WriteState::Shutdown => return Poll::Ready(Ok(())),
+            _ => {}
+        }
+        ready!(me.drain_out(cx))?;
+        me.flush_transport(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let me = self.get_mut();
-        // A close_notify is what tells the client the tunnel ended cleanly
-        // instead of the transport dying under it. rustls treats its absence as
-        // a truncation and complains.
-        if !me.closed {
-            me.closed = true;
-            let _ = me
-                .sealer
-                .seal_into(ContentType::Alert, &CLOSE_NOTIFY, &mut me.wbuf);
+        match me.write_state {
+            WriteState::Open => me.write_state = WriteState::Closing,
+            WriteState::Failed => return Pin::new(&mut me.inner).poll_shutdown(cx),
+            WriteState::Shutdown => return Poll::Ready(Ok(())),
+            _ => {}
         }
-        match me.drain_out(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            Poll::Pending => return Poll::Pending,
+        if me.write_state != WriteState::Flushed {
+            ready!(me.drain_out(cx))?;
+            if me.write_state == WriteState::Closing {
+                if let Err(error) =
+                    me.sealer
+                        .seal_into(ContentType::Alert, &CLOSE_NOTIFY, &mut me.wbuf)
+                {
+                    return Poll::Ready(Err(me.fail_write(error)));
+                }
+                me.write_state = WriteState::NotifyQueued;
+                ready!(me.drain_out(cx))?;
+            }
+            ready!(me.flush_transport(cx))?;
+            me.write_state = WriteState::Flushed;
         }
-        Pin::new(&mut me.inner).poll_shutdown(cx)
+        match ready!(Pin::new(&mut me.inner).poll_shutdown(cx)) {
+            Ok(()) => {
+                me.write_state = WriteState::Shutdown;
+                Poll::Ready(Ok(()))
+            }
+            Err(error) => Poll::Ready(Err(me.fail_write(error))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_tls::rustls::CipherSuite;
+    use core_tls::tls13::TrafficKeys;
+    use std::task::Waker;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+
+    fn test_stream(inner: DuplexStream) -> (TlsStream<DuplexStream>, Opener) {
+        let suite = CipherSuite::TLS13_AES_128_GCM_SHA256;
+        let keys = TrafficKeys {
+            key: vec![0x31; 16],
+            iv: [0x42; 12],
+        };
+        (
+            TlsStream::new(
+                inner,
+                Sealer::new(suite, keys.clone()),
+                Opener::new(suite, keys.clone()),
+                None,
+            ),
+            Opener::new(suite, keys),
+        )
+    }
+
+    async fn read_record(peer: &mut DuplexStream, opener: &mut Opener) -> (ContentType, Vec<u8>) {
+        let mut header = [0; 5];
+        peer.read_exact(&mut header).await.unwrap();
+        let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let mut record = header.to_vec();
+        record.resize(5 + len, 0);
+        peer.read_exact(&mut record[5..]).await.unwrap();
+        let (kind, plain) = opener.open_in_place(&mut record).unwrap();
+        (kind, record[5..5 + plain].to_vec())
+    }
+
+    #[tokio::test]
+    async fn bounded_server_tls_write_cancellation_uses_current_buffer() {
+        let (raw, mut peer) = duplex(8);
+        let (mut stream, mut opener) = test_stream(raw);
+        let first = b"first body";
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, first),
+            Poll::Ready(Ok(n)) if n == first.len()
+        ));
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write(&mut cx, b"discard this pending write")
+                .is_pending()
+        );
+        assert!(Pin::new(&mut stream).poll_flush(&mut cx).is_pending());
+        assert_eq!(stream.sealer.seq(), 1);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async {
+                    assert_eq!(stream.write(b"x").await.unwrap(), 1);
+                    stream.flush().await.unwrap();
+                },
+                async {
+                    assert_eq!(
+                        read_record(&mut peer, &mut opener).await,
+                        (ContentType::ApplicationData, first.to_vec())
+                    );
+                    assert_eq!(
+                        read_record(&mut peer, &mut opener).await,
+                        (ContentType::ApplicationData, b"x".to_vec())
+                    );
+                }
+            );
+        })
+        .await
+        .expect("drain both accepted writes");
+        assert_eq!(stream.sealer.seq(), 2);
+    }
+
+    #[tokio::test]
+    async fn bounded_server_tls_shutdown_drains_and_sends_one_alert() {
+        let (raw, mut peer) = duplex(257);
+        let (mut stream, mut opener) = test_stream(raw);
+        let max_fragment = core_tls::record::MAX_FRAGMENT;
+        let accepted = WRITE_RECORDS * max_fragment;
+        let data = vec![0x5a; accepted + 3];
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &data),
+            Poll::Ready(Ok(n)) if n == accepted
+        ));
+        assert!(Pin::new(&mut stream).poll_shutdown(&mut cx).is_pending());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"late"),
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async {
+                    stream.shutdown().await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    assert_eq!(
+                        stream.write(b"closed").await.unwrap_err().kind(),
+                        io::ErrorKind::BrokenPipe
+                    );
+                },
+                async {
+                    for expected in data[..accepted].chunks(max_fragment) {
+                        let (kind, plain) = read_record(&mut peer, &mut opener).await;
+                        assert_eq!(kind, ContentType::ApplicationData);
+                        assert_eq!(plain.as_slice(), expected);
+                    }
+                    assert_eq!(
+                        read_record(&mut peer, &mut opener).await,
+                        (ContentType::Alert, CLOSE_NOTIFY.to_vec())
+                    );
+                    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+                }
+            );
+        })
+        .await
+        .expect("drain the accepted batch and close_notify");
+        assert_eq!(stream.sealer.seq(), WRITE_RECORDS as u64 + 1);
+    }
+
+    #[tokio::test]
+    async fn server_tls_transport_error_does_not_send_new_records() {
+        let (raw, peer) = duplex(8);
+        let (mut stream, _) = test_stream(raw);
+        assert_eq!(stream.write(b"first").await.unwrap(), 5);
+        drop(peer);
+        assert!(stream.flush().await.is_err());
+        assert_eq!(
+            stream.write(b"next").await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let _ = stream.shutdown().await;
+        assert_eq!(stream.sealer.seq(), 1);
     }
 }

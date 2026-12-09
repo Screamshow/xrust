@@ -109,6 +109,11 @@ macro_rules! ready {
 
 #[cfg_attr(feature = "unstable", allow(missing_docs))]
 mod codec;
+
+#[cfg(feature = "xrust-test-util")]
+#[doc(hidden)]
+pub use crate::codec::idle_write_buffer_activity;
+
 mod error;
 mod hpack;
 

@@ -50,7 +50,8 @@ fn xhttp_h2_builder() -> h2::client::Builder {
     let mut builder = super::h2io::client_builder();
     builder
         .recycle_received_data(true)
-        .trim_quiet_open_streams(true);
+        .trim_quiet_open_streams(true)
+        .release_idle_write_buffer(true);
     apply_xhttp_h2_settings(&mut builder, crate::env_var("H2_CONN_WINDOW").is_some());
     builder
 }
@@ -438,6 +439,8 @@ impl DownloadSettings {
         if transport.contains_key("download_settings") {
             anyhow::bail!("{at}.transport.download_settings: nested downloads are unsupported");
         }
+        core_config::validate::validate_xhttp_client_tls(settings.get("tls"), at)
+            .map_err(anyhow::Error::msg)?;
         Ok(Self {
             server: server.to_string(),
             port,
@@ -4554,6 +4557,156 @@ mod tests {
             upload_task.abort();
             result.unwrap_or_else(|_| panic!("{mode} deadlocked on the sole H2 stream"));
         }
+    }
+
+    #[test]
+    fn wire_h2_packet_up_resumes_dormant_dedicated_post_writer() {
+        const CHILD: &str = "XRUST_TEST_DEDICATED_DORMANT_WRITER";
+        if std::env::var_os(CHILD).is_some() {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(check_dormant_dedicated_post_writer());
+            return;
+        }
+
+        // The H2 counters are process-wide. The child runs only this test.
+        let name = module_path!().split_once("::").unwrap().1;
+        let test = format!("{name}::wire_h2_packet_up_resumes_dormant_dedicated_post_writer");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated child failed: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    async fn check_dormant_dedicated_post_writer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let (client, download_peer) = tokio::io::duplex(64 * 1024);
+            let (upload_client, upload_peer) = tokio::io::duplex(64 * 1024);
+            let (get_path_tx, get_path_rx) = oneshot::channel();
+            let (finish_get, keep_get_open) = oneshot::channel();
+            let download_driver = tokio::spawn(async move {
+                let mut h2 = h2::server::Builder::new()
+                    .max_concurrent_streams(1)
+                    .handshake::<_, Bytes>(download_peer)
+                    .await
+                    .unwrap();
+                let (req, mut respond) = h2.accept().await.unwrap().unwrap();
+                assert_eq!(req.method(), http::Method::GET);
+                get_path_tx.send(req.uri().path().to_owned()).unwrap();
+                let mut body = respond
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                tokio::spawn(async move {
+                    keep_get_open.await.unwrap();
+                    body.send_data(Bytes::from_static(b"still open"), true)
+                        .unwrap();
+                });
+                while h2.accept().await.is_some() {}
+            });
+
+            let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+            let upload_driver = tokio::spawn(async move {
+                let mut h2 = h2::server::Builder::new()
+                    .max_concurrent_streams(1)
+                    .handshake::<_, Bytes>(upload_peer)
+                    .await
+                    .unwrap();
+                while let Some(request) = h2.accept().await {
+                    let (mut req, mut respond) = request.unwrap();
+                    let seen = seen_tx.clone();
+                    tokio::spawn(async move {
+                        assert_eq!(req.method(), http::Method::POST);
+                        let mut payload = Vec::new();
+                        while let Some(bytes) = req.body_mut().data().await {
+                            let bytes = bytes.unwrap();
+                            req.body_mut()
+                                .flow_control()
+                                .release_capacity(bytes.len())
+                                .unwrap();
+                            payload.extend_from_slice(&bytes);
+                        }
+                        respond
+                            .send_response(http::Response::new(()), true)
+                            .unwrap();
+                        seen.send((req.uri().path().to_owned(), payload)).unwrap();
+                    });
+                }
+            });
+
+            let dial_count = Arc::new(AtomicUsize::new(0));
+            let dialer: Arc<Dialer> = Arc::new({
+                let dial_count = Arc::clone(&dial_count);
+                let socket = Mutex::new(Some(upload_client));
+                move || {
+                    dial_count.fetch_add(1, Ordering::SeqCst);
+                    let socket = socket.lock().unwrap().take();
+                    Box::pin(async move {
+                        let socket = socket.expect("opened unnecessary third H2 socket");
+                        Ok(Box::new(socket) as AnyStream)
+                    })
+                }
+            });
+            let c = cfg(json!({
+                "mode": "packet-up", "path": "/xhttp", "sc_max_each_post_bytes": 4,
+                "xmux": {"max_connections": 1, "h_keep_alive_period": -1}
+            }));
+            let mut session = super::connect(Box::new(client), true, true, "srv", 443, &c, dialer)
+                .await
+                .unwrap();
+            let get_path = get_path_rx.await.unwrap();
+            session.write_all(b"ping").await.unwrap();
+            session.flush().await.unwrap();
+            assert_eq!(
+                seen_rx.recv().await.unwrap(),
+                (format!("{get_path}/0"), b"ping".to_vec())
+            );
+            assert_eq!(dial_count.load(Ordering::SeqCst), 1);
+
+            // The download GET is still active, so only the upload writer can be released.
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if h2::idle_write_buffer_activity().0 != 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("dedicated writer did not become dormant");
+            assert_eq!(h2::idle_write_buffer_activity(), (32 * 1024, 0));
+
+            session.write_all(b"pong").await.unwrap();
+            session.flush().await.unwrap();
+            assert_eq!(
+                seen_rx.recv().await.unwrap(),
+                (format!("{get_path}/1"), b"pong".to_vec())
+            );
+            assert_eq!(h2::idle_write_buffer_activity(), (32 * 1024, 32 * 1024));
+            assert_eq!(dial_count.load(Ordering::SeqCst), 1);
+            finish_get.send(()).unwrap();
+            let mut reply = [0; 10];
+            session.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"still open");
+            drop(session);
+            download_driver.abort();
+            upload_driver.abort();
+        })
+        .await
+        .expect("dedicated packet-up reuse timed out");
     }
 
     async fn wire_h2_split_roundtrip(mode: &str) {

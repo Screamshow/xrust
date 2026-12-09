@@ -159,6 +159,7 @@ use brutal::BrutalConfig;
 #[cfg(test)]
 mod brutal_wire_tests;
 
+#[cfg(not(feature = "forkop-client-lite"))]
 pub(crate) fn xhttp_brutal_controller(
     bytes_per_second: u64,
     compensate_loss: bool,
@@ -1204,6 +1205,18 @@ impl Drop for SalamanderRelay {
     }
 }
 
+fn path_mtu_rejected(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::EMSGSIZE)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 /// Unified QUIC relay supporting port hopping, salamander obfs, and gecko fragmentation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_hop_relay(
@@ -1285,7 +1298,7 @@ pub(crate) async fn spawn_hop_relay(
         let mut buf = vec![0u8; 65_535];
         let mut sealed = Vec::with_capacity(2048);
         let mut message_id = 0u8;
-        loop {
+        'relay: loop {
             let Ok(n) = sock_ep_up.recv(&mut buf).await else {
                 break;
             };
@@ -1318,16 +1331,26 @@ pub(crate) async fn spawn_hop_relay(
                     } else {
                         frame
                     };
-                    if sock_srv_up.send_to(&packet, dst).await.is_err() {
+                    if let Err(error) = sock_srv_up.send_to(&packet, dst).await {
+                        if path_mtu_rejected(&error) {
+                            continue 'relay;
+                        }
                         return;
                     }
                 }
-            } else if let Some(ref pw) = pw_up {
+                continue;
+            }
+            let packet: &[u8] = if let Some(ref pw) = pw_up {
                 salamander_seal_into(pw, datagram, &mut sealed);
-                if sock_srv_up.send_to(&sealed, dst).await.is_err() {
-                    break;
-                }
-            } else if sock_srv_up.send_to(datagram, dst).await.is_err() {
+                &sealed
+            } else {
+                datagram
+            };
+            // Treat an oversized datagram like loss. Quinn can then deliver a
+            // smaller probe over the same relay to recover from the MTU drop.
+            if let Err(error) = sock_srv_up.send_to(packet, dst).await
+                && !path_mtu_rejected(&error)
+            {
                 break;
             }
         }
@@ -1341,8 +1364,10 @@ pub(crate) async fn spawn_hop_relay(
         let mut buf = vec![0u8; 65_535];
         let mut reassembler = GeckoReassembler::new();
         loop {
-            let Ok((n, src)) = sock_srv_down.recv_from(&mut buf).await else {
-                break;
+            let (n, src) = match sock_srv_down.recv_from(&mut buf).await {
+                Ok(packet) => packet,
+                Err(error) if path_mtu_rejected(&error) => continue,
+                Err(_) => break,
             };
             if src.ip() != server_ip {
                 continue;
@@ -1452,8 +1477,8 @@ pub(crate) async fn resolve_host(host: &str, port: u16) -> io::Result<SocketAddr
     if let Some(ip) = crate::dns::transport::is_ip_literal(host) {
         return Ok(SocketAddr::new(ip, port));
     }
-    if let Some(dns) = crate::dns::current() {
-        let addrs = match crate::dns::default_domain_resolver() {
+    if let Some((dns, resolver)) = crate::dns::current_policy() {
+        let addrs = match resolver {
             Some(tag) => dns.resolve_via(&tag, host).await?,
             None => dns.resolve(host).await?,
         };
@@ -1850,6 +1875,59 @@ mod tests {
         })
         .await
         .expect("Gecko relay traffic timed out");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn salamander_relay_survives_oversized_egress_datagram() {
+        let endpoint = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_address = server.local_addr().unwrap();
+        let password = b"relay-mtu-test";
+        let relay = spawn_salamander_relay(
+            server_address,
+            password.to_vec(),
+            endpoint.local_addr().unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // Force a real EMSGSIZE on loopback without changing the host MTU.
+        // A maximum-size IPv4 payload fits until the relay adds the salt.
+        let oversized = vec![0x40; HY2_MAX_UDP];
+        let sealed = salamander_seal(password, &oversized);
+        assert_eq!(
+            endpoint
+                .send_to(&sealed, server_address)
+                .await
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EMSGSIZE)
+        );
+        endpoint.send_to(&oversized, relay.local).await.unwrap();
+        endpoint
+            .send_to(b"smaller probe", relay.local)
+            .await
+            .unwrap();
+
+        let mut buf = [0; 128];
+        let (len, peer) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+            .await
+            .expect("the relay must keep forwarding after EMSGSIZE")
+            .unwrap();
+        assert_eq!(
+            salamander_open(password, &buf[..len]).unwrap(),
+            b"smaller probe"
+        );
+        server
+            .send_to(&salamander_seal(password, b"ack"), peer)
+            .await
+            .unwrap();
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), endpoint.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..len], b"ack");
     }
 
     #[test]

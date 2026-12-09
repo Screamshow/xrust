@@ -344,6 +344,7 @@ pub struct Builder {
     recycle_received_data: bool,
     /// xrust: see `trim_quiet_open_streams`
     trim_quiet_open_streams: bool,
+    release_idle_write_buffer: bool,
 
     /// xrust: see `pseudo_header_order`
     pseudo_order: crate::frame::PseudoOrder,
@@ -684,6 +685,7 @@ impl Builder {
             recv_min_refresh: None,
             recycle_received_data: false,
             trim_quiet_open_streams: false,
+            release_idle_write_buffer: false,
             pseudo_order: crate::frame::PseudoOrder::default(),
             stream_id: 1.into(),
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
@@ -1155,6 +1157,13 @@ impl Builder {
         self
     }
 
+    /// Release the empty write backing allocation after five seconds with no streams.
+    /// Restore its capacity when the next frame is actually encoded.
+    pub fn release_idle_write_buffer(&mut self, enabled: bool) -> &mut Self {
+        self.release_idle_write_buffer = enabled;
+        self
+    }
+
     /// Release grown, drained codec buffers after a pause in DATA or headers,
     /// even while a long-lived stream remains open.
     pub fn trim_quiet_open_streams(&mut self, enabled: bool) -> &mut Self {
@@ -1408,6 +1417,7 @@ where
         let mut codec = Codec::new(io);
         codec.set_recycle_data(builder.recycle_received_data);
         codec.set_trim_quiet_open_streams(builder.trim_quiet_open_streams);
+        codec.set_release_idle_write_buffer(builder.release_idle_write_buffer);
         if builder.go_client_writes {
             // the preface goes out in one write with SETTINGS, below
             codec.buffer_raw(PREFACE);

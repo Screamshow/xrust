@@ -22,7 +22,7 @@ jobs:
     name: Forkop client (minimum Rust)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Check router profile with the declared minimum compiler
         run: |
           msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
@@ -33,7 +33,7 @@ jobs:
     name: Test (Linux)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -57,7 +57,7 @@ jobs:
     name: check vs sing-box-lx
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       # run.sh refuses to start without a binary, so this build is not optional.
       - name: Build xrust
@@ -87,7 +87,7 @@ jobs:
           - target: aarch64-unknown-linux-musl
           - target: mipsel-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target != 'mipsel-unknown-linux-musl' && matrix.target || '' }}
@@ -118,7 +118,7 @@ jobs:
           size=$(stat -c%s "target/${{ matrix.target }}/release/xrust")
           echo "size=$size bytes"
           test "$size" -le "$(bash scripts/openwrt_size_budget.sh '${{ matrix.target }}')"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: xrust-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/xrust

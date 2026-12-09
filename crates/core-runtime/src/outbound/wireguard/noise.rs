@@ -818,7 +818,7 @@ impl Session {
         self.send_counter <= REJECT_AFTER_MESSAGES
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(feature = "forkop-client-lite")))]
     pub(in crate::outbound) fn can_reserve_seals(&self, count: usize) -> bool {
         count == 0
             || self
