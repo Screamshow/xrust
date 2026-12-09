@@ -31,7 +31,7 @@ smoltcp = { path = "vendor/smoltcp" }
 quinn-proto = { path = "vendor/quinn-proto" }
 
 [workspace.package]
-version = "0.0.64"
+version = "0.0.65"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/Screamshow/xrust"
@@ -52,7 +52,6 @@ base64 = "0.22"
 # tickets, shadowsocks-2022 subkey -- never a packet, so the SIMD backend
 # would only touch handshakes. Deliberately left alone.
 blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
-brotli = "9"
 bytes = "1"
 chacha20poly1305 = "0.10"
 ml-kem = "0.2"

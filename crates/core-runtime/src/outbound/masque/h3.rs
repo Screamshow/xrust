@@ -142,15 +142,8 @@ impl H3Conn {
         client_config.transport_config(Arc::new(transport));
         endpoint.set_default_client_config(client_config);
 
-        // A disabled SNI still needs a syntactic server name; the custom
-        // verifier never consults it (and IP names carry no SNI extension).
-        let sni = if tls.server_name().is_empty() {
-            "0.0.0.0"
-        } else {
-            tls.server_name()
-        };
         let connecting = endpoint
-            .connect(server, sni)
+            .connect(server, tls.server_name())
             .map_err(|e| io::Error::other(format!("masque h3: {e}")))?;
         let conn = match handshake_budget {
             Some(budget) => tokio::time::timeout(budget, connecting)
@@ -883,6 +876,12 @@ mod tests {
                 .unwrap()
                 .await
                 .unwrap();
+            let handshake = connection
+                .handshake_data()
+                .unwrap()
+                .downcast::<core_tls::quic::HandshakeData>()
+                .unwrap();
+            assert_eq!(handshake.server_name, None);
             let mut control = connection.open_uni().await.unwrap();
             // Control stream, SETTINGS: ENABLE_CONNECT_PROTOCOL=1 (0x8),
             // H3_DATAGRAM=1 (0x33). Independent RFC wire constants.
@@ -914,7 +913,9 @@ mod tests {
                 );
             }
         });
-        let object = serde_json::json!({"tls":{"server_name":"localhost","certificate":CERT}});
+        let object = serde_json::json!({"tls":{
+            "server_name":"localhost", "certificate":CERT, "disable_sni":true
+        }});
         let tls = MasqueTls::new(
             object.as_object().unwrap(),
             &Profile::standard(),

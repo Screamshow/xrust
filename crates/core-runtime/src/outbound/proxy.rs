@@ -125,6 +125,7 @@ impl HttpOut {
         }
         request.push_str("\r\n");
         stream.write_all(request.as_bytes()).await?;
+        stream.flush().await?;
         let mut response = Vec::with_capacity(128);
         let mut byte = [0u8; 1];
         loop {
@@ -326,7 +327,7 @@ mod tests {
         for (fingerprint, tls12_only, require_tls13, peer_tls12_only) in [
             (true, false, false, false),
             (false, false, false, false),
-            (true, true, false, false),
+            (false, true, false, false),
             (true, false, false, true),
             (true, false, true, true),
         ] {

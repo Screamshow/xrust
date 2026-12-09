@@ -1,4 +1,5 @@
 use core_runtime::cache_file::{CacheFile, CacheFileOptions};
+use core_runtime::dns::DnsService;
 use core_runtime::dns::transport::{FakeIpStore, IpPrefix};
 use core_runtime::inbound::Target;
 use core_runtime::route::ConnContext;
@@ -355,6 +356,221 @@ fn assert_pair(cache: &Mutex<CacheFile>, domain: &str, ip: IpAddr) {
         Some(domain.as_bytes().to_vec()),
         "reverse record of {ip}"
     );
+}
+
+fn dns_config(pools: &[serde_json::Value]) -> serde_json::Value {
+    let mut servers = vec![json!({"type": "local", "tag": "local"})];
+    servers.extend_from_slice(pools);
+    json!({"dns": {"servers": servers}})
+}
+
+fn dns_pool(dns: &DnsService, tag: &str) -> Arc<FakeIpStore> {
+    dns.server(tag).unwrap().store.clone().unwrap()
+}
+
+#[test]
+fn disjoint_fakeip_pools_keep_their_records_and_cursors_after_reopen() {
+    let (path, options) = reload_cache("fakeip-two-pools");
+    let (mut first, mut second) = (
+        json!({"type": "fakeip", "tag": "a", "inet4_range": "198.18.0.0/24", "inet6_range": "fd00::/64"}),
+        json!({"type": "fakeip", "tag": "b", "inet4_range": "198.19.0.0/24", "inet6_range": "fd01::/64"}),
+    );
+    let cfg = dns_config(&[first.clone(), second.clone()]);
+    core_config::check_str(&cfg.to_string()).unwrap();
+    let cache = Arc::new(Mutex::new(
+        CacheFile::open(options.clone()).unwrap().unwrap(),
+    ));
+    let dns = DnsService::build(&cfg).unwrap().unwrap();
+    dns.attach_cache(Some(cache.clone()));
+    let mut mappings = Vec::new();
+    for (tag, count) in [("a", 3), ("b", 6)] {
+        let pool = dns_pool(&dns, tag);
+        for v6 in [false, true] {
+            let ip = pool.create("shared.example", v6).unwrap();
+            mappings.push((tag, ip));
+            for n in 1..count {
+                pool.create(&format!("other-{n}.example"), v6).unwrap();
+            }
+        }
+    }
+    cache.lock().unwrap().flush().unwrap();
+    drop((dns, cache));
+
+    // Namespace identity follows the ranges when tags and server order change.
+    first["tag"] = json!("renamed");
+    first["inet4_range"] = json!("198.18.0.8/24");
+    second["tag"] = json!("a");
+    let dns = DnsService::build(&dns_config(&[second, first]))
+        .unwrap()
+        .unwrap();
+    let cache = Arc::new(Mutex::new(CacheFile::open(options).unwrap().unwrap()));
+    dns.attach_cache(Some(cache.clone()));
+    for (old_tag, expected) in mappings {
+        let tag = if old_tag == "a" { "renamed" } else { "a" };
+        let pool = dns_pool(&dns, tag);
+        assert_eq!(
+            dns.fakeip_domain(expected).as_deref(),
+            Some("shared.example")
+        );
+        assert_eq!(
+            pool.create("shared.example", expected.is_ipv6()).unwrap(),
+            expected
+        );
+    }
+    for (tag, v4, v6) in [
+        ("renamed", "198.18.0.5", "fd00::5"),
+        ("a", "198.19.0.8", "fd01::8"),
+    ] {
+        let pool = dns_pool(&dns, tag);
+        assert_eq!(
+            pool.create("next.example", false).unwrap(),
+            v4.parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            pool.create("next.example", true).unwrap(),
+            v6.parse::<IpAddr>().unwrap()
+        );
+    }
+    assert!(cache.lock().unwrap().raw_keys("fakeip_domain4").is_empty());
+    drop((dns, cache));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn fakeip_single_multi_single_migration_keeps_legacy_records_and_current_cursor() {
+    let (path, options) = reload_cache("fakeip-layout-migration");
+    let primary = json!({"type": "fakeip", "tag": "a", "inet4_range": "198.18.0.8/24"});
+    let secondary = json!({"type": "fakeip", "tag": "b", "inet4_range": "198.19.0.0/24"});
+    let single = dns_config(std::slice::from_ref(&primary));
+    let multi = dns_config(&[secondary, primary]);
+    let open = || {
+        Arc::new(Mutex::new(
+            CacheFile::open(options.clone()).unwrap().unwrap(),
+        ))
+    };
+    let start = |cfg: &serde_json::Value, cache: &Arc<Mutex<CacheFile>>| {
+        let dns = DnsService::build(cfg).unwrap().unwrap();
+        dns.attach_cache(Some(cache.clone()));
+        dns
+    };
+
+    let cache = open();
+    let dns = start(&single, &cache);
+    let legacy = dns_pool(&dns, "a").create("same.example", false).unwrap();
+    assert_pair(&cache, "same.example", legacy);
+    cache.lock().unwrap().put("foreign", b"key", vec![1]);
+    cache.lock().unwrap().flush().unwrap();
+    drop((dns, cache));
+
+    let cache = open();
+    let dns = start(&multi, &cache);
+    let a = dns_pool(&dns, "a");
+    let b = dns_pool(&dns, "b");
+    assert_eq!(a.create("same.example", false).unwrap(), legacy);
+    let other = b.create("same.example", false).unwrap();
+    assert_ne!(other, legacy);
+    let after_expansion = a.create("added.example", false).unwrap();
+    cache.lock().unwrap().flush().unwrap();
+    drop((a, b, dns, cache));
+
+    let cache = open();
+    let dns = start(&single, &cache);
+    assert_pair(&cache, "same.example", legacy);
+    assert_pair(&cache, "added.example", after_expansion);
+    {
+        let file = cache.lock().unwrap();
+        let metadata = file.get("fakeip_address", b"fakeip_metadata").unwrap();
+        assert_eq!(&metadata[..7], &[0, 5, 198, 18, 0, 8, 24]);
+    }
+    let third = dns_pool(&dns, "a").create("third.example", false).unwrap();
+    assert_eq!(third, "198.18.0.4".parse::<IpAddr>().unwrap());
+    assert_pair(&cache, "third.example", third);
+    cache.lock().unwrap().flush().unwrap();
+    drop((dns, cache));
+
+    let cache = open();
+    let dns = start(&multi, &cache);
+    assert_eq!(
+        dns_pool(&dns, "a").create("third.example", false).unwrap(),
+        third
+    );
+    assert_eq!(
+        dns_pool(&dns, "b").create("same.example", false).unwrap(),
+        other
+    );
+    assert_eq!(cache.lock().unwrap().get("foreign", b"key"), Some(vec![1]));
+    drop((dns, cache));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn overlapping_fakeip_networks_are_rejected_by_check_and_build() {
+    for (field, first, second) in [
+        ("inet4_range", "198.18.0.33/15", "198.19.0.0/24"),
+        ("inet6_range", "fd00:1::/32", "fd00:1:2::/48"),
+    ] {
+        let mut a = json!({"type": "fakeip", "tag": "a"});
+        a[field] = json!(first);
+        let mut b = json!({"type": "fakeip", "tag": "b"});
+        b[field] = json!(second);
+        let cfg = dns_config(&[a, b]);
+        let expected =
+            format!("dns.servers[2].{field}: FakeIP range overlaps dns.servers[1].{field}");
+        assert_eq!(
+            core_config::check_str(&cfg.to_string()).unwrap_err(),
+            expected
+        );
+        assert_eq!(DnsService::build(&cfg).err().unwrap().to_string(), expected);
+    }
+}
+
+#[tokio::test]
+async fn retired_fakeip_pool_cannot_overwrite_a_readded_pool() {
+    for multiple in [false, true] {
+        let (path, options) = reload_cache(if multiple {
+            "fakeip-retired-scoped"
+        } else {
+            "fakeip-retired-legacy"
+        });
+        let config = |range: &str| {
+            let mut pools = vec![json!({"type":"fakeip","tag":"main","inet4_range":range})];
+            if multiple {
+                pools.push(json!({"type":"fakeip","tag":"extra","inet4_range":"198.19.64.0/29"}));
+            }
+            let mut cfg = dns_config(&pools);
+            cfg["experimental"] = json!({
+                "cache_file":{
+                    "enabled":true, "path":path, "store_fakeip":true
+                }
+            });
+            cfg
+        };
+        let original = config("198.18.96.0/29");
+        let mut instance = core_runtime::start(&original).await.unwrap();
+        let retired = dns_pool(&instance.dns().unwrap(), "main");
+        instance
+            .reload_in_place(&config("198.18.100.0/29"))
+            .await
+            .unwrap();
+        instance.reload_in_place(&original).await.unwrap();
+        let current = dns_pool(&instance.dns().unwrap(), "main");
+        assert!(!Arc::ptr_eq(&retired, &current));
+        let current_ip = current.create("live.test", false).unwrap();
+        assert_eq!(retired.create("retired.test", false).unwrap(), current_ip);
+        instance.shutdown_wait().await;
+        let shutdown_ip = current.create("after-shutdown.test", false).unwrap();
+
+        let reopened = Arc::new(Mutex::new(CacheFile::open(options).unwrap().unwrap()));
+        let restored = DnsService::build(&original).unwrap().unwrap();
+        restored.attach_cache(Some(reopened));
+        assert_eq!(
+            restored.fakeip_domain(current_ip).as_deref(),
+            Some("live.test")
+        );
+        assert!(restored.fakeip_domain(shutdown_ip).is_none());
+        drop(restored);
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 // A hot reload migrates the pool from memory and then attaches the same cache.

@@ -172,6 +172,18 @@ struct PortRanges(Vec<(u16, u16)>);
 impl PortRanges {
     fn build(&mut self) {
         self.0.sort_unstable();
+        let mut kept = 0;
+        for read in 0..self.0.len() {
+            let (start, end) = self.0[read];
+            if kept > 0 && start <= self.0[kept - 1].1 {
+                let previous_end = &mut self.0[kept - 1].1;
+                *previous_end = (*previous_end).max(end);
+            } else {
+                self.0[kept] = (start, end);
+                kept += 1;
+            }
+        }
+        self.0.truncate(kept);
     }
 
     fn contains(&self, port: u16) -> bool {
@@ -245,7 +257,11 @@ impl Fallbacks {
     }
 
     pub fn matches(&self, ctx: &ConnContext) -> bool {
-        self.rules.iter().any(|rule| rule.matches(ctx))
+        self.matches_context::<false>(ctx)
+    }
+
+    pub(super) fn matches_context<const QUERY: bool>(&self, ctx: &ConnContext) -> bool {
+        self.rules.iter().any(|rule| rule.matches::<QUERY>(ctx))
     }
 }
 
@@ -275,6 +291,7 @@ enum FallbackRule {
 
 impl FallbackRule {
     fn compile(rule: DecodedRule) -> anyhow::Result<Self> {
+        check_supported_criteria(&rule.fields)?;
         let DecodedRule {
             fields: mut object,
             domains,
@@ -309,19 +326,19 @@ impl FallbackRule {
         )?)))
     }
 
-    fn matches(&self, ctx: &ConnContext) -> bool {
+    fn matches<const QUERY: bool>(&self, ctx: &ConnContext) -> bool {
         match self {
             FallbackRule::Never => false,
-            FallbackRule::Plain(rule) => rule.matches(ctx),
+            FallbackRule::Plain(rule) => rule.matches::<QUERY>(ctx),
             FallbackRule::Logical {
                 all,
                 inverted,
                 rules,
             } => {
                 let matched = if *all {
-                    !rules.is_empty() && rules.iter().all(|rule| rule.matches(ctx))
+                    !rules.is_empty() && rules.iter().all(|rule| rule.matches::<QUERY>(ctx))
                 } else {
-                    rules.iter().any(|rule| rule.matches(ctx))
+                    rules.iter().any(|rule| rule.matches::<QUERY>(ctx))
                 };
                 matched != *inverted
             }
@@ -434,7 +451,7 @@ impl PlainRule {
         Ok(rule)
     }
 
-    fn matches(&self, ctx: &ConnContext) -> bool {
+    fn matches<const QUERY: bool>(&self, ctx: &ConnContext) -> bool {
         // Destination criteria (domain or IP)
         if !self.query_types.is_empty()
             && !ctx
@@ -477,6 +494,9 @@ impl PlainRule {
 
         // Source IP criteria
         if self.has_source_ip {
+            if QUERY && !matches!(ctx.destination, Target::Ip(_)) {
+                return self.inverted;
+            }
             let matched_source = match ctx.source.ip() {
                 IpAddr::V4(v4) => self.source_v4.contains(v4.into()),
                 IpAddr::V6(v6) => self.source_v6.contains(v6.into()),
@@ -489,8 +509,9 @@ impl PlainRule {
         // Destination port criteria
         if self.has_dest_ports {
             let port = ctx.destination.port();
-            let port_matched = self.dest_ports.binary_search(&port).is_ok()
-                || self.dest_port_ranges.contains(port);
+            let port_matched = !QUERY
+                && (self.dest_ports.binary_search(&port).is_ok()
+                    || self.dest_port_ranges.contains(port));
             if !port_matched {
                 return self.inverted;
             }
@@ -499,15 +520,17 @@ impl PlainRule {
         // Source port criteria
         if self.has_source_ports {
             let source_port = ctx.source.port();
-            let port_matched = self.source_ports.binary_search(&source_port).is_ok()
-                || self.source_port_ranges.contains(source_port);
+            let port_matched = !QUERY
+                && (self.source_ports.binary_search(&source_port).is_ok()
+                    || self.source_port_ranges.contains(source_port));
             if !port_matched {
                 return self.inverted;
             }
         }
 
         // Network criteria
-        if self.has_network && !self.networks.iter().any(|known| **known == *ctx.network) {
+        if self.has_network && (QUERY || !self.networks.iter().any(|known| **known == *ctx.network))
+        {
             return self.inverted;
         }
 
@@ -558,6 +581,13 @@ fn source_rule(rule: Value) -> Option<DecodedRule> {
         domains: None,
         children: None,
     })
+}
+
+fn check_supported_criteria(fields: &serde_json::Map<String, Value>) -> anyhow::Result<()> {
+    if let Some(field) = core_config::validate::unsupported_headless_criterion(fields) {
+        anyhow::bail!("unsupported headless rule criterion: {field}");
+    }
+    Ok(())
 }
 
 impl RuleSetIndex {
@@ -616,6 +646,7 @@ impl RuleSetIndex {
         rule: DecodedRule,
         compact_pool: &mut Option<Box<CompactDomainRules>>,
     ) -> anyhow::Result<()> {
+        check_supported_criteria(&rule.fields)?;
         if let Some(domains) = rule.domains {
             // Bound per-host work when a binary file contains many separate
             // domain rules. Keep the largest trie packed and merge the rest
@@ -696,6 +727,10 @@ impl RuleSetIndex {
 
     /// The pooled part of the set.
     pub fn matches(&self, ctx: &ConnContext) -> bool {
+        self.matches_context::<false>(ctx)
+    }
+
+    pub(super) fn matches_context<const QUERY: bool>(&self, ctx: &ConnContext) -> bool {
         if self.empty {
             return false;
         }
@@ -737,23 +772,29 @@ impl RuleSetIndex {
         // their own -- `poolable` decides that -- so each of them stands alone
         // here, which is exactly the `any` the rule set already was.
         let port = ctx.destination.port();
-        if self.dest_ports.binary_search(&port).is_ok() || self.dest_port_ranges.contains(port) {
-            return true;
-        }
-        let source = ctx.source.ip();
-        if match source {
-            IpAddr::V4(v4) => self.source_v4.contains(v4.into()),
-            IpAddr::V6(v6) => self.source_v6.contains(v6.into()),
-        } {
-            return true;
-        }
-        let source_port = ctx.source.port();
-        if self.source_ports.binary_search(&source_port).is_ok()
-            || self.source_port_ranges.contains(source_port)
+        if !QUERY
+            && (self.dest_ports.binary_search(&port).is_ok()
+                || self.dest_port_ranges.contains(port))
         {
             return true;
         }
-        self.networks.iter().any(|known| **known == *ctx.network)
+        let source = ctx.source.ip();
+        if (!QUERY || matches!(ctx.destination, Target::Ip(_)))
+            && match source {
+                IpAddr::V4(v4) => self.source_v4.contains(v4.into()),
+                IpAddr::V6(v6) => self.source_v6.contains(v6.into()),
+            }
+        {
+            return true;
+        }
+        let source_port = ctx.source.port();
+        if !QUERY
+            && (self.source_ports.binary_search(&source_port).is_ok()
+                || self.source_port_ranges.contains(source_port))
+        {
+            return true;
+        }
+        !QUERY && self.networks.iter().any(|known| **known == *ctx.network)
     }
 
     /// `domain_suffix`: the host equals the suffix, or ends with `.` plus it.

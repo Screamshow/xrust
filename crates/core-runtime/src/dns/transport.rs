@@ -2,20 +2,22 @@
 //! h3 (DoH over HTTP/3) / fakeip — one exchange per query.
 
 use portable_atomic::AtomicU64;
+use std::borrow::Cow;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::inbound::AnyStream;
-use std::sync::{Mutex, RwLock};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
+use crate::cache_file::{FAKEIP_ADDRESS_BUCKET, FAKEIP_METADATA_KEY, SharedCacheFile};
+use crate::inbound::AnyStream;
 use crate::outbound::transport::h2io::{H2Io, H2Stream};
 use crate::outbound::urltest::parse_duration;
 use crate::tls_client::TlsOptions;
@@ -219,6 +221,14 @@ impl IpPrefix {
     pub fn is_v4(&self) -> bool {
         self.addr.is_ipv4()
     }
+
+    fn masked(self) -> Self {
+        let addr = match self.addr {
+            IpAddr::V4(ip) => Ipv4Addr::from_bits(mask_v4(ip.to_bits(), self.bits)).into(),
+            IpAddr::V6(ip) => Ipv6Addr::from_bits(mask_v6(ip.to_bits(), self.bits)).into(),
+        };
+        Self { addr, ..self }
+    }
 }
 
 fn mask_v4(addr: u32, bits: u8) -> u32 {
@@ -266,8 +276,8 @@ fn broadcast_v6(net: Ipv6Addr, bits: u8) -> Ipv6Addr {
 pub struct FakeIpStore {
     v4: Option<IpPrefix>,
     v6: Option<IpPrefix>,
+    prefix_metadata: Vec<u8>,
     state: Mutex<FakeIpState>,
-    cache: RwLock<Option<crate::cache_file::SharedCacheFile>>,
 }
 
 /// Fake-ip maps are keyed by things that never stop arriving (names) or get
@@ -281,34 +291,74 @@ struct FakeIpState {
     addr_to_domain: std::collections::HashMap<IpAddr, String>,
     domain_to_v4: lru::LruCache<String, Ipv4Addr>,
     domain_to_v6: lru::LruCache<String, Ipv6Addr>,
+    cache: Option<FakeIpCache>,
+}
+
+#[derive(PartialEq, Eq)]
+struct FakeIpBuckets {
+    address: Cow<'static, str>,
+    domain4: Cow<'static, str>,
+    domain6: Cow<'static, str>,
+}
+
+const LEGACY_FAKEIP_BUCKETS: FakeIpBuckets = FakeIpBuckets {
+    address: Cow::Borrowed(FAKEIP_ADDRESS_BUCKET),
+    domain4: Cow::Borrowed("fakeip_domain4"),
+    domain6: Cow::Borrowed("fakeip_domain6"),
+};
+
+impl FakeIpBuckets {
+    fn scoped(v4: Option<IpPrefix>, v6: Option<IpPrefix>) -> Self {
+        let cidr = |prefix: Option<IpPrefix>| prefix.map_or_else(|| "-".into(), |p| p.to_cidr());
+        let suffix = format!("{}:{}", cidr(v4), cidr(v6));
+        Self {
+            address: format!("xrust_fakeip_v1_address:{suffix}").into(),
+            domain4: format!("xrust_fakeip_v1_domain4:{suffix}").into(),
+            domain6: format!("xrust_fakeip_v1_domain6:{suffix}").into(),
+        }
+    }
+
+    fn domain(&self, v6: bool) -> &str {
+        if v6 { &self.domain6 } else { &self.domain4 }
+    }
+
+    fn names(&self) -> [&str; 3] {
+        [&self.address, &self.domain4, &self.domain6]
+    }
+}
+
+struct FakeIpCache {
+    file: SharedCacheFile,
+    buckets: FakeIpBuckets,
+    prefix_metadata: Vec<u8>,
+}
+
+impl FakeIpCache {
+    fn owns(&self, file: &crate::cache_file::CacheFile) -> bool {
+        self.buckets != LEGACY_FAKEIP_BUCKETS
+            || file.fakeip_legacy_owner_matches(&self.prefix_metadata)
+    }
 }
 
 impl FakeIpStore {
     pub fn new(v4: Option<IpPrefix>, v6: Option<IpPrefix>) -> Self {
-        let cur4 = v4.and_then(|p| {
-            if p.is_v4() {
-                let IpAddr::V4(net) = p.addr else {
-                    unreachable!()
-                };
-                Some(Ipv4Addr::from(u32::from(net) + 1))
-            } else {
-                None
-            }
+        let v4 = v4.filter(|p| p.is_v4() && p.bits <= 30);
+        let v6 = v6.filter(|p| !p.is_v4() && p.bits <= 126);
+        let prefix_metadata = Self::encode_prefixes(v4, v6);
+        let v4 = v4.map(IpPrefix::masked);
+        let v6 = v6.map(IpPrefix::masked);
+        let cur4 = v4.and_then(|prefix| match prefix.addr {
+            IpAddr::V4(net) => Some(Ipv4Addr::from_bits(net.to_bits() + 1)),
+            _ => None,
         });
-        let cur6 = v6.and_then(|p| {
-            if !p.is_v4() {
-                let IpAddr::V6(net) = p.addr else {
-                    unreachable!()
-                };
-                Some(Ipv6Addr::from(u128::from(net) + 1))
-            } else {
-                None
-            }
+        let cur6 = v6.and_then(|prefix| match prefix.addr {
+            IpAddr::V6(net) => Some(Ipv6Addr::from_bits(net.to_bits() + 1)),
+            _ => None,
         });
         Self {
-            v4: v4.filter(IpPrefix::is_v4),
-            v6: v6.filter(|p| !p.is_v4()),
-            cache: RwLock::new(None),
+            v4,
+            v6,
+            prefix_metadata,
             state: Mutex::new(FakeIpState {
                 cur4,
                 cur6,
@@ -319,6 +369,7 @@ impl FakeIpStore {
                 domain_to_v6: super::cache::growing_lru(
                     std::num::NonZeroUsize::new(FAKEIP_MAP_CAPACITY).expect("nonzero"),
                 ),
+                cache: None,
             }),
         }
     }
@@ -329,15 +380,57 @@ impl FakeIpStore {
 
     /// The domain/address buckets use the reference Go cache representation.
     /// Metadata is four big-endian length-prefixed netip binary fields.
-    pub fn attach_cache(&self, cache: Option<crate::cache_file::SharedCacheFile>) {
-        let cache = cache.filter(|cache| cache.lock().expect("cache").options().store_fakeip);
-        if let Some(cache) = &cache {
-            // Match persist's lock order.
-            let mut state = self.state.lock().expect("fakeip state");
-            let mut cache = cache.lock().expect("cache");
+    pub fn attach_cache(&self, cache: Option<SharedCacheFile>) {
+        self.attach_cache_layout(cache, false, None);
+    }
+
+    pub(super) fn attach_cache_layout(
+        &self,
+        file: Option<SharedCacheFile>,
+        multiple: bool,
+        declared: Option<(Option<IpPrefix>, Option<IpPrefix>)>,
+    ) {
+        let mut state = self.state.lock().expect("fakeip state");
+        let Some(file) = file else {
+            state.cache = None;
+            return;
+        };
+        let legacy = LEGACY_FAKEIP_BUCKETS;
+        let scoped = FakeIpBuckets::scoped(self.v4, self.v6);
+        let target = if multiple { &scoped } else { &legacy };
+        // Go compares configured prefixes byte-for-byte, including host bits.
+        // A live pool can retain its masked ranges while this spelling changes.
+        let prefix_metadata = declared.map_or_else(
+            || self.prefix_metadata.clone(),
+            |(v4, v6)| Self::encode_prefixes(v4, v6),
+        );
+        {
+            let mut cache = file.lock().expect("cache");
+            if !cache.options().store_fakeip {
+                state.cache = None;
+                return;
+            }
+            if state.cache.as_ref().is_some_and(|attached| {
+                Arc::ptr_eq(&attached.file, &file)
+                    && attached.buckets == *target
+                    && attached.prefix_metadata == prefix_metadata
+                    && attached.owns(&cache)
+            }) {
+                return;
+            }
+
+            // A scoped snapshot takes precedence over older legacy records.
+            // Its metadata also records an empty scope, so a deleted mapping
+            // cannot reappear from a previous import.
+            let source = if cache.get(&scoped.address, FAKEIP_METADATA_KEY).is_some() {
+                &scoped
+            } else {
+                &legacy
+            };
             let mut changes = Vec::new();
 
-            for (bucket, v6) in [("fakeip_domain4", false), ("fakeip_domain6", true)] {
+            for v6 in [false, true] {
+                let bucket = source.domain(v6);
                 for domain in cache.keys(bucket) {
                     let Some(ip) = cache
                         .get(bucket, domain.as_bytes())
@@ -350,7 +443,7 @@ impl FakeIpStore {
                     };
 
                     let rev = cache
-                        .get("fakeip_address", &ip_bytes(ip))
+                        .get(&source.address, &ip_bytes(ip))
                         .and_then(|raw| String::from_utf8(raw).ok());
                     if let Some(rev_domain) = rev {
                         if rev_domain != domain {
@@ -361,7 +454,7 @@ impl FakeIpStore {
                     } else {
                         // Reverse record is missing on disk: heal it guaranteed!
                         changes.push((
-                            "fakeip_address",
+                            source.address.as_ref(),
                             ip_bytes(ip),
                             Some(domain.as_bytes().to_vec()),
                         ));
@@ -384,13 +477,8 @@ impl FakeIpStore {
                     }
                     let (evicted, superseded) = Self::remember(&mut state, ip, &domain);
                     if let Some((ev_d, ev_ip)) = evicted {
-                        let ev_bucket = if ev_ip.is_ipv4() {
-                            "fakeip_domain4"
-                        } else {
-                            "fakeip_domain6"
-                        };
-                        changes.push((ev_bucket, ev_d.into_bytes(), None));
-                        changes.push(("fakeip_address", ip_bytes(ev_ip), None));
+                        changes.push((source.domain(ev_ip.is_ipv6()), ev_d.into_bytes(), None));
+                        changes.push((source.address.as_ref(), ip_bytes(ev_ip), None));
                     }
                     if let Some(prev) = superseded {
                         changes.push((bucket, prev.into_bytes(), None));
@@ -398,35 +486,73 @@ impl FakeIpStore {
                 }
             }
 
-            // Inspect the repaired RAM map, not the old disk view: repairs and
-            // evictions above have not been applied to the cache yet.
-            for bytes in cache.raw_keys("fakeip_address") {
-                if bytes == b"fakeip_metadata" {
-                    continue;
-                }
-                let valid =
-                    cached_ip(&bytes).is_some_and(|ip| state.addr_to_domain.contains_key(&ip));
-                if !valid {
-                    changes.push(("fakeip_address", bytes, None));
-                }
-            }
-
-            if let Some(raw) = cache.get("fakeip_address", b"fakeip_metadata")
+            if let Some(raw) = cache.get(&source.address, FAKEIP_METADATA_KEY)
                 && let Some((cur4, cur6)) = self.decode_metadata(&raw)
             {
                 state.cur4 = cur4;
                 state.cur6 = cur6;
             }
-            if !changes.is_empty() {
+            if source == target {
+                // Inspect the repaired RAM map before applying pending disk edits.
+                for bytes in cache.raw_keys(&source.address) {
+                    if bytes != FAKEIP_METADATA_KEY
+                        && !cached_ip(&bytes)
+                            .is_some_and(|ip| state.addr_to_domain.contains_key(&ip))
+                    {
+                        changes.push((source.address.as_ref(), bytes, None));
+                    }
+                }
+            } else {
+                // One atomic transfer of the live pairs and allocator cursors.
+                // During expansion leave the Go buckets intact for other pools
+                // to import. Promotion to a single pool consumes its scope so
+                // the next expansion imports the updated legacy snapshot.
+                changes.clear();
+                for bucket in target.names() {
+                    changes.extend(
+                        cache
+                            .raw_keys(bucket)
+                            .into_iter()
+                            .map(|key| (bucket, key, None)),
+                    );
+                }
+                if target == &legacy {
+                    for bucket in source.names() {
+                        changes.extend(
+                            cache
+                                .raw_keys(bucket)
+                                .into_iter()
+                                .map(|key| (bucket, key, None)),
+                        );
+                    }
+                }
+                for (&ip, domain) in &state.addr_to_domain {
+                    let address = ip_bytes(ip);
+                    let domain = domain.as_bytes();
+                    changes.push((
+                        target.domain(ip.is_ipv6()),
+                        domain.to_vec(),
+                        Some(address.clone()),
+                    ));
+                    changes.push((target.address.as_ref(), address, Some(domain.to_vec())));
+                }
+            }
+            let needs_legacy_owner =
+                target == &legacy && !cache.fakeip_legacy_owner_matches(&prefix_metadata);
+            if source != target || !changes.is_empty() || needs_legacy_owner {
                 changes.push((
-                    "fakeip_address",
-                    b"fakeip_metadata".to_vec(),
-                    Some(self.encode_metadata(&state)),
+                    target.address.as_ref(),
+                    FAKEIP_METADATA_KEY.to_vec(),
+                    Some(Self::encode_metadata(&state, &prefix_metadata)),
                 ));
                 cache.apply_changes(changes);
             }
         }
-        *self.cache.write().expect("fakeip cache") = cache;
+        state.cache = Some(FakeIpCache {
+            file,
+            buckets: if multiple { scoped } else { legacy },
+            prefix_metadata,
+        });
     }
 
     /// One paired insert into both maps: the LRU recency push, the reverse
@@ -491,19 +617,18 @@ impl FakeIpStore {
         evicted: Option<(String, IpAddr)>,
         superseded: Option<String>,
     ) {
-        let cache = self.cache.read().expect("fakeip cache").clone();
-        let Some(cache) = cache else { return };
-        let mut cache = cache.lock().expect("cache");
+        let Some(attached) = &state.cache else { return };
+        let mut cache = attached.file.lock().expect("cache");
+        if !attached.owns(&cache) {
+            return;
+        }
+        let buckets = &attached.buckets;
         let address = ip_bytes(ip);
-        let bucket = if ip.is_ipv4() {
-            "fakeip_domain4"
-        } else {
-            "fakeip_domain6"
-        };
+        let bucket = buckets.domain(ip.is_ipv6());
+        let address_bucket = buckets.address.as_ref();
         // Router flash protection: if the exact pair already lives on disk and nothing was evicted, skip!
         let already_fwd = cache.get(bucket, domain.as_bytes()).as_deref() == Some(&address);
-        let already_rev =
-            cache.get("fakeip_address", &address).as_deref() == Some(domain.as_bytes());
+        let already_rev = cache.get(address_bucket, &address).as_deref() == Some(domain.as_bytes());
         if already_fwd && already_rev && evicted.is_none() && superseded.is_none() {
             return;
         }
@@ -511,20 +636,16 @@ impl FakeIpStore {
         let mut changes = Vec::new();
         // 1. Evicted pair must be atomically deleted from both maps on disk:
         if let Some((ev_domain, ev_ip)) = evicted {
-            let ev_bucket = if ev_ip.is_ipv4() {
-                "fakeip_domain4"
-            } else {
-                "fakeip_domain6"
-            };
+            let ev_bucket = buckets.domain(ev_ip.is_ipv6());
             changes.push((ev_bucket, ev_domain.into_bytes(), None));
-            changes.push(("fakeip_address", ip_bytes(ev_ip), None));
+            changes.push((address_bucket, ip_bytes(ev_ip), None));
         }
         // 2. Superseded domain previously had this IP address:
         if let Some(prev) = superseded {
             changes.push((bucket, prev.into_bytes(), None));
         }
         // 3. Any previous domain associated with this IP on disk:
-        if let Some(previous) = cache.get("fakeip_address", &address)
+        if let Some(previous) = cache.get(address_bucket, &address)
             && previous != domain.as_bytes()
         {
             changes.push((bucket, previous, None));
@@ -533,12 +654,12 @@ impl FakeIpStore {
         if let Some(old_ip_bytes) = cache.get(bucket, domain.as_bytes())
             && old_ip_bytes != address
         {
-            changes.push(("fakeip_address", old_ip_bytes, None));
+            changes.push((address_bucket, old_ip_bytes, None));
         }
         // 5. Store both forward and reverse atomically:
         if !already_rev {
             changes.push((
-                "fakeip_address",
+                address_bucket,
                 address.clone(),
                 Some(domain.as_bytes().to_vec()),
             ));
@@ -547,9 +668,9 @@ impl FakeIpStore {
             changes.push((bucket, domain.as_bytes().to_vec(), Some(address)));
         }
         changes.push((
-            "fakeip_address",
-            b"fakeip_metadata".to_vec(),
-            Some(self.encode_metadata(state)),
+            address_bucket,
+            FAKEIP_METADATA_KEY.to_vec(),
+            Some(Self::encode_metadata(state, &attached.prefix_metadata)),
         ));
         cache.apply_changes(changes);
     }
@@ -565,24 +686,25 @@ impl FakeIpStore {
         }
     }
 
-    fn encode_metadata(&self, state: &FakeIpState) -> Vec<u8> {
-        let fields = [
-            Self::prefix_bytes(self.v4),
-            Self::prefix_bytes(self.v6),
-            state
-                .cur4
-                .map(|ip| ip.octets().to_vec())
-                .unwrap_or_default(),
-            state
-                .cur6
-                .map(|ip| ip.octets().to_vec())
-                .unwrap_or_default(),
-        ];
+    fn append_metadata_field(output: &mut Vec<u8>, field: &[u8]) {
+        output.extend_from_slice(&(field.len() as u16).to_be_bytes());
+        output.extend_from_slice(field);
+    }
+
+    fn encode_prefixes(v4: Option<IpPrefix>, v6: Option<IpPrefix>) -> Vec<u8> {
         let mut output = Vec::new();
-        for field in fields {
-            output.extend_from_slice(&(field.len() as u16).to_be_bytes());
-            output.extend_from_slice(&field);
+        for field in [Self::prefix_bytes(v4), Self::prefix_bytes(v6)] {
+            Self::append_metadata_field(&mut output, &field);
         }
+        output
+    }
+
+    fn encode_metadata(state: &FakeIpState, prefix_metadata: &[u8]) -> Vec<u8> {
+        let mut output = prefix_metadata.to_vec();
+        let v4 = state.cur4.map(|ip| ip.octets());
+        let v6 = state.cur6.map(|ip| ip.octets());
+        Self::append_metadata_field(&mut output, v4.as_ref().map_or(&[][..], |bytes| bytes));
+        Self::append_metadata_field(&mut output, v6.as_ref().map_or(&[][..], |bytes| bytes));
         output
     }
 
@@ -593,10 +715,7 @@ impl FakeIpStore {
             fields.push(raw.get(2..2 + len)?);
             raw = raw.get(2 + len..)?;
         }
-        if !raw.is_empty()
-            || fields[0] != Self::prefix_bytes(self.v4)
-            || fields[1] != Self::prefix_bytes(self.v6)
-        {
+        if !raw.is_empty() || Self::decode_prefixes(fields[0], fields[1])? != self.prefixes() {
             return None;
         }
         let cur4 = match cached_ip(fields[2]) {
@@ -612,9 +731,25 @@ impl FakeIpStore {
         Some((cur4, cur6))
     }
 
+    fn decode_prefixes(v4: &[u8], v6: &[u8]) -> Option<(Option<IpPrefix>, Option<IpPrefix>)> {
+        fn prefix(raw: &[u8], v4: bool) -> Option<Option<IpPrefix>> {
+            if raw == [255] {
+                return Some(None);
+            }
+            let (&bits, raw) = raw.split_last()?;
+            let addr = cached_ip(raw)?;
+            let max = if v4 { 30 } else { 126 };
+            if addr.is_ipv4() != v4 || bits > max {
+                return None;
+            }
+            Some(Some(IpPrefix { addr, bits }.masked()))
+        }
+        Some((prefix(v4, true)?, prefix(v6, false)?))
+    }
+
     /// Migrate active FakeIP state from an earlier pool if the prefixes match.
     pub fn migrate_from(&self, old: &FakeIpStore) {
-        if self.prefixes() != old.prefixes() {
+        if std::ptr::eq(self, old) || self.prefixes() != old.prefixes() {
             return;
         }
         let old_state = old.state.lock().expect("old fakeip state");
@@ -643,27 +778,27 @@ impl FakeIpStore {
     }
 
     pub fn lookup_domain(&self, ip: IpAddr) -> Option<String> {
-        {
-            let mut state = self.state.lock().expect("fakeip state");
-            if let Some(domain) = state.addr_to_domain.get(&ip).cloned() {
-                Self::touch_record(&mut state, ip, &domain);
-                return Some(domain);
-            }
-        }
         if !self.contains(ip) {
             return None;
         }
-        let cache = self.cache.read().expect("fakeip cache").clone()?;
-        let value = cache
-            .lock()
-            .expect("cache")
-            .get("fakeip_address", &ip_bytes(ip))?;
+        let mut state = self.state.lock().expect("fakeip state");
+        if let Some(domain) = state.addr_to_domain.get(&ip).cloned() {
+            Self::touch_record(&mut state, ip, &domain);
+            return Some(domain);
+        }
+        let value = {
+            let attached = state.cache.as_ref()?;
+            let cache = attached.file.lock().expect("cache");
+            if !attached.owns(&cache) {
+                return None;
+            }
+            cache.get(&attached.buckets.address, &ip_bytes(ip))?
+        };
         let domain = String::from_utf8(value)
             .ok()
             .filter(|domain| !domain.is_empty())?;
         // A record that only lives on disk is one flush failure away from a
         // TPROXY connection reset; mirror it into memory and heal persistence while we are here.
-        let mut state = self.state.lock().expect("fakeip state");
         let (evicted, superseded) = Self::remember(&mut state, ip, &domain);
         if evicted.is_some() || superseded.is_some() {
             self.persist(&state, ip, &domain, evicted, superseded);
@@ -674,6 +809,9 @@ impl FakeIpStore {
     /// Activity must not revive an evicted mapping or touch another domain
     /// which has since received the same address after a pool wrap/reload.
     pub(crate) fn touch(&self, ip: IpAddr, domain: &str) -> bool {
+        if !self.contains(ip) {
+            return false;
+        }
         let mut state = self.state.lock().expect("fakeip state");
         if state
             .addr_to_domain
@@ -694,30 +832,34 @@ impl FakeIpStore {
 
     pub fn lookup_address(&self, domain: &str, v6: bool) -> Option<IpAddr> {
         let mut state = self.state.lock().expect("fakeip state");
+        self.lookup_address_locked(&mut state, domain, v6)
+    }
+
+    fn lookup_address_locked(
+        &self,
+        state: &mut FakeIpState,
+        domain: &str,
+        v6: bool,
+    ) -> Option<IpAddr> {
         let memory = if v6 {
             state.domain_to_v6.get(domain).map(|a| IpAddr::V6(*a))
         } else {
             state.domain_to_v4.get(domain).map(|a| IpAddr::V4(*a))
         };
-        drop(state);
         memory.or_else(|| {
-            let cache = self.cache.read().expect("fakeip cache").clone()?;
-            let bucket = if v6 {
-                "fakeip_domain6"
-            } else {
-                "fakeip_domain4"
-            };
-            let value = cache
-                .lock()
-                .expect("cache")
-                .get(bucket, domain.as_bytes())?;
+            let attached = state.cache.as_ref()?;
+            let cache = attached.file.lock().expect("cache");
+            if !attached.owns(&cache) {
+                return None;
+            }
+            let value = cache.get(attached.buckets.domain(v6), domain.as_bytes())?;
             cached_ip(&value).filter(|ip| ip.is_ipv6() == v6 && self.contains(*ip))
         })
     }
 
     pub fn create(&self, domain: &str, v6: bool) -> io::Result<IpAddr> {
-        if let Some(ip) = self.lookup_address(domain, v6) {
-            let mut state = self.state.lock().expect("fakeip state");
+        let mut state = self.state.lock().expect("fakeip state");
+        if let Some(ip) = self.lookup_address_locked(&mut state, domain, v6) {
             let in_memory_ok = state
                 .addr_to_domain
                 .get(&ip)
@@ -728,14 +870,7 @@ impl FakeIpStore {
             }
             return Ok(ip);
         }
-        let mut state = self.state.lock().expect("fakeip state");
         if v6 {
-            if let Some(existing) = state.domain_to_v6.get(domain).copied() {
-                let ip = IpAddr::V6(existing);
-                let (evicted, superseded) = Self::remember(&mut state, ip, domain);
-                self.persist(&state, ip, domain, evicted, superseded);
-                return Ok(ip);
-            }
             let prefix = self
                 .v6
                 .ok_or_else(|| io::Error::other("fakeip: inet6_range not configured"))?;
@@ -749,12 +884,6 @@ impl FakeIpStore {
             self.persist(&state, ip, domain, evicted, superseded);
             Ok(ip)
         } else {
-            if let Some(existing) = state.domain_to_v4.get(domain).copied() {
-                let ip = IpAddr::V4(existing);
-                let (evicted, superseded) = Self::remember(&mut state, ip, domain);
-                self.persist(&state, ip, domain, evicted, superseded);
-                return Ok(ip);
-            }
             let prefix = self
                 .v4
                 .ok_or_else(|| io::Error::other("fakeip: inet4_range not configured"))?;
@@ -943,6 +1072,13 @@ impl ServerConfig {
             map
         };
         let tls = TlsOptions::from_outbound(map_ref, &server, at)?;
+        #[cfg(not(feature = "forkop-client-lite"))]
+        if matches!(kind, Kind::Quic | Kind::H3)
+            && let Some(tls) = &tls
+        {
+            tls.require_quic_tls_version()
+                .map_err(|error| anyhow::anyhow!("{at}.tls.max_version: {error}"))?;
+        }
         let path = map
             .get("path")
             .and_then(Value::as_str)
@@ -959,18 +1095,13 @@ impl ServerConfig {
         )?;
 
         let (inet4, inet6) = if kind == Kind::Fakeip {
-            let inet4 = match map.get("inet4_range") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(IpPrefix::parse(v.as_str().ok_or_else(|| {
-                    anyhow::anyhow!("{at}: inet4_range must be a string")
-                })?)?),
+            let parse = |field, v4| {
+                core_config::validate::parse_fakeip_range(map.get(field), v4)
+                    .map(|range| range.map(|(addr, bits)| IpPrefix { addr, bits }))
+                    .map_err(|error| anyhow::anyhow!("{at}.{field}: {error}"))
             };
-            let inet6 = match map.get("inet6_range") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(IpPrefix::parse(v.as_str().ok_or_else(|| {
-                    anyhow::anyhow!("{at}: inet6_range must be a string")
-                })?)?),
-            };
+            let inet4 = parse("inet4_range", true)?;
+            let inet6 = parse("inet6_range", false)?;
             if inet4.is_none() && inet6.is_none() {
                 anyhow::bail!("{at}: at least one of inet4_range or inet6_range must be set");
             }
@@ -1140,10 +1271,15 @@ impl Dialer {
         let target = crate::inbound::Target::Ip(addr);
         match &cfg.detour {
             Some(tag) => {
-                let index = router
-                    .index_of(tag)
-                    .ok_or_else(|| io::Error::other(format!("dns: detour {tag:?} not found")))?;
-                router.connect_index(index, &target).await?.into_plain()
+                router
+                    .generation()
+                    .scope(async {
+                        let index = router.index_of(tag).ok_or_else(|| {
+                            io::Error::other(format!("dns: detour {tag:?} not found"))
+                        })?;
+                        router.connect_index(index, &target).await?.into_plain()
+                    })
+                    .await
             }
             None => {
                 if addr.ip().is_loopback() {
@@ -1185,10 +1321,15 @@ impl Dialer {
         let target = crate::inbound::Target::Ip(addr);
         match &cfg.detour {
             Some(tag) => {
-                let index = router
-                    .index_of(tag)
-                    .ok_or_else(|| io::Error::other(format!("dns: detour {tag:?} not found")))?;
-                router.connect_udp_index(index, &target).await
+                router
+                    .generation()
+                    .scope(async {
+                        let index = router.index_of(tag).ok_or_else(|| {
+                            io::Error::other(format!("dns: detour {tag:?} not found"))
+                        })?;
+                        router.connect_udp_index(index, &target).await
+                    })
+                    .await
             }
             None => {
                 if addr.ip().is_loopback() {
@@ -1202,7 +1343,12 @@ impl Dialer {
                     return Ok(sock);
                 }
                 router
-                    .connect_udp_index(router.default_index(), &target)
+                    .generation()
+                    .scope(async {
+                        router
+                            .connect_udp_index(router.default_index(), &target)
+                            .await
+                    })
                     .await
             }
         }
@@ -1430,6 +1576,7 @@ async fn exchange_stream(
     framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
     framed.extend_from_slice(query);
     stream.write_all(&framed).await?;
+    stream.flush().await?;
     // skip messages that answer something else, as the reference multiplexer
     // drops unknown IDs; the exchange timeout bounds the wait
     loop {
@@ -1673,6 +1820,7 @@ async fn exchange_doh_h1(
     let mut request = head.into_bytes();
     request.extend_from_slice(query);
     stream.write_all(&request).await?;
+    stream.flush().await?;
 
     // Read head, then exactly Content-Length body bytes.
     let mut raw = Vec::with_capacity(1024 + query.len());
@@ -2289,6 +2437,79 @@ mod tests {
         // after publication, so it must update the current LRU.
         let late = old_store.create("d-late.test", false).unwrap();
         assert!(new_store.touch(late, "d-late.test"));
+    }
+
+    #[test]
+    fn fakeip_candidate_leaves_disk_untouched_until_cache_attachment() {
+        use crate::cache_file::{CacheFile, CacheFileOptions};
+        use crate::dns::DnsService;
+
+        let config = serde_json::json!({"dns": {"servers": [
+            {"type": "local", "tag": "local"},
+            {"type": "fakeip", "tag": "old", "inet4_range": "198.18.0.0/24"}
+        ]}});
+        let path = std::env::temp_dir().join(format!(
+            "xrust-fakeip-layout-candidate-{}.db",
+            std::process::id()
+        ));
+        let cache = Arc::new(Mutex::new(
+            CacheFile::open(CacheFileOptions {
+                enabled: true,
+                store_fakeip: true,
+                path: path.to_string_lossy().into_owned(),
+                flush_interval: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap(),
+        ));
+        let old = DnsService::build(&config).unwrap().unwrap();
+        old.attach_cache(Some(cache.clone()));
+        let old_store = old.server("old").unwrap().store.clone().unwrap();
+
+        let mut candidate = config;
+        candidate["dns"]["servers"][1]["tag"] = serde_json::json!("renamed");
+        candidate["dns"]["servers"].as_array_mut().unwrap().push(
+            serde_json::json!({"type": "fakeip", "tag": "new", "inet4_range": "198.19.0.0/24"}),
+        );
+        let next = DnsService::build_with_rule_sets(&candidate, None, Some(&old))
+            .unwrap()
+            .unwrap();
+        let next_store = next.server("renamed").unwrap().store.clone().unwrap();
+        assert!(Arc::ptr_eq(&old_store, &next_store));
+        let buckets = FakeIpBuckets::scoped(old_store.v4, old_store.v6);
+        let ip = old_store.create("in-flight.example", false).unwrap();
+        let address = ip_bytes(ip);
+        {
+            let file = cache.lock().unwrap();
+            assert!(file.raw_keys(&buckets.address).is_empty());
+            assert_eq!(
+                file.get(FAKEIP_ADDRESS_BUCKET, &address).as_deref(),
+                Some(b"in-flight.example".as_slice())
+            );
+        }
+
+        next.attach_cache(Some(cache.clone()));
+        assert_eq!(
+            cache
+                .lock()
+                .unwrap()
+                .get(&buckets.address, &address)
+                .as_deref(),
+            Some(b"in-flight.example".as_slice())
+        );
+        let late = old_store.create("late.example", false).unwrap();
+        assert_eq!(
+            next_store.lookup_domain(late).as_deref(),
+            Some("late.example")
+        );
+        let file = cache.lock().unwrap();
+        let late_address = ip_bytes(late);
+        assert_eq!(
+            file.get(&buckets.address, &late_address).as_deref(),
+            Some(b"late.example".as_slice())
+        );
+        assert!(file.get(FAKEIP_ADDRESS_BUCKET, &late_address).is_none());
     }
 
     #[test]

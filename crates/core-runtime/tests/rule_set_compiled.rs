@@ -249,6 +249,103 @@ fn one_rule_per_set_agrees_with_the_interpreter() {
     }
 }
 
+#[test]
+fn unsupported_headless_criteria_fail_in_source_and_compact_srs() {
+    use core_runtime::route::mmap_set::{RuleSetCompiler, tsrs_unsupported};
+
+    for (field, rule) in [
+        ("process_name", json!({"process_name": ["test-client"]})),
+        (
+            "process_path",
+            json!({"domain": ["example.test"], "process_path": ["/usr/bin/test-client"]}),
+        ),
+        (
+            "network_is_expensive",
+            json!({"domain": ["example.test"], "network_is_expensive": true}),
+        ),
+        (
+            "network_is_constrained",
+            json!({"network_is_constrained": true}),
+        ),
+        (
+            "package_name_regex",
+            json!({"package_name_regex": ["^test[.]package$"]}),
+        ),
+        (
+            "network_interface_address",
+            json!({"network_interface_address": {"wifi": ["192.0.2.0/24"]}}),
+        ),
+        (
+            "process_path_regex",
+            json!({"type": "logical", "mode": "or", "invert": true, "rules": [
+                {"domain": ["example.test"]},
+                {"type": "logical", "mode": "and", "rules": [
+                    {"process_path_regex": ["^/usr/bin/test"], "invert": true}
+                ]}
+            ]}),
+        ),
+    ] {
+        let rules = [rule];
+        let expected = format!("unsupported headless rule criterion: {field}");
+        assert!(tsrs_unsupported(&rules).is_some());
+        let source_error = RuleSet::new(vec!["source".into()], rules.to_vec())
+            .err()
+            .expect("unsupported criterion must prevent source loading");
+        let mmap_error = RuleSetCompiler::new().compile(&rules).unwrap_err();
+        let bytes = core_config::srs::compile(&json!({"rules": rules}), 5).unwrap();
+        let decoded = core_config::srs::read_for_matching(&bytes).unwrap();
+        let srs_error = RuleSet::from_srs_rules(vec!["binary".into()], decoded)
+            .err()
+            .expect("unsupported criterion must prevent SRS loading");
+        let checked_error = core_config::validate::read_checked_srs(&bytes, "set").unwrap_err();
+        for error in [
+            source_error.to_string(),
+            mmap_error.to_string(),
+            srs_error.to_string(),
+            checked_error,
+        ] {
+            assert!(error.contains(&expected), "{error}");
+            if field == "process_path_regex" {
+                assert!(error.contains("sub rule[1]: sub rule[0]"), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn inactive_headless_values_keep_plain_rules_and_catchalls() {
+    use core_runtime::route::mmap_set::{MmapRuleSet, RuleSetCompiler, tsrs_unsupported};
+
+    let rule = json!({
+        "type": "default",
+        "domain": ["example.test"],
+        "description": "metadata",
+        "process_name": null,
+        "process_path": [],
+        "network_is_expensive": false,
+        "network_is_constrained": false,
+        "network_interface_address": {}
+    });
+    assert_eq!(tsrs_unsupported(std::slice::from_ref(&rule)), None);
+    let bytes = RuleSetCompiler::new()
+        .compile(std::slice::from_ref(&rule))
+        .unwrap();
+    let mmap = MmapRuleSet::from_bytes(&bytes).unwrap();
+    let memory = RuleSet::new(vec!["plain".into()], vec![rule]).unwrap();
+
+    for (host, expected) in [("example.test", true), ("other.test", false)] {
+        let ctx = context(Some(host), None, 443, "192.0.2.9:1234", "tcp");
+        assert_eq!(memory.matches(&ctx), expected);
+        assert_eq!(mmap.matches(&ctx), expected);
+    }
+
+    let catchall = [json!({})];
+    assert_eq!(tsrs_unsupported(&catchall), Some("catch-all rule"));
+    let memory = RuleSet::new(vec!["all".into()], catchall.to_vec()).unwrap();
+    let ctx = context(Some("other.test"), None, 443, "192.0.2.9:1234", "tcp");
+    assert!(memory.matches(&ctx));
+}
+
 /// Prefixes must behave at the edges, including the two the old code got wrong
 /// or only got right by accident.
 #[test]
@@ -633,7 +730,10 @@ fn mmap_compiler_accepts_colon_and_legacy_port_ranges() {
             std::process::id()
         ));
         let bytes = RuleSetCompiler::new()
-            .compile(&[json!({"port_range":[range]})])
+            .compile(&[
+                json!({"port_range": [range, "19300:19303"]}),
+                json!({"port": 19310}),
+            ])
             .unwrap();
         std::fs::write(&path, bytes).unwrap();
         let set = MmapRuleSet::open(&path).unwrap();
@@ -654,6 +754,100 @@ fn mmap_compiler_accepts_colon_and_legacy_port_ranges() {
         }
         drop(set);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn mmap_and_memory_agree_on_source_domain_and_cidr_literals() {
+    use core_runtime::route::mmap_set::{MmapRuleSet, RuleSetCompiler};
+
+    let rule = json!({
+        "domain": ["exact.test", "UPPER.test"],
+        "domain_suffix": [".sub-only.test", "either.test", ".UPPER-SUFFIX.test"],
+        "domain_keyword": ["needle", "UPPER-KEYWORD"],
+        "ip_cidr": ["192.0.2.1", "192.0.2.2/32", "2001:db8::1/256"]
+    });
+    let rules = [rule];
+    let memory = RuleSet::new(vec!["memory".into()], rules.to_vec()).unwrap();
+    let bytes = RuleSetCompiler::new().compile(&rules).unwrap();
+    let mmap = MmapRuleSet::from_bytes(&bytes).unwrap();
+
+    for (host, expected) in [
+        ("EXACT.test", true),
+        ("upper.test", false),
+        ("sub-only.test", false),
+        ("www.SUB-ONLY.test", true),
+        ("notsub-only.test", false),
+        ("either.test", true),
+        ("www.either.test", true),
+        ("www.upper-suffix.test", false),
+        ("has-needle.test", true),
+        ("has-upper-keyword.test", false),
+    ] {
+        let ctx = context(Some(host), None, 443, "192.0.2.9:1234", "tcp");
+        assert_eq!(memory.matches(&ctx), expected, "memory {host}");
+        assert_eq!(mmap.matches(&ctx), expected, "mmap {host}");
+    }
+    for (ip, expected) in [
+        ("192.0.2.1", false),
+        ("192.0.2.2", true),
+        ("2001:db8::1", true),
+        ("2001:db8::2", false),
+    ] {
+        let ctx = context(None, Some(ip), 443, "192.0.2.9:1234", "tcp");
+        assert_eq!(memory.matches(&ctx), expected, "memory {ip}");
+        assert_eq!(mmap.matches(&ctx), expected, "mmap {ip}");
+    }
+}
+
+#[test]
+fn overlapping_ranges_preserve_the_inclusive_union() {
+    use core_runtime::route::mmap_set::{MmapRuleSet, RuleSetCompiler};
+
+    let dest = [
+        json!({"port_range": [":20", "100:200", "100:105", "120:130", "250:300", "280:320"]}),
+        json!({"port": 145}),
+    ];
+    let memory = RuleSet::new(vec!["destination".into()], dest.to_vec()).unwrap();
+    let bytes = RuleSetCompiler::new().compile(&dest).unwrap();
+    let mmap = MmapRuleSet::from_bytes(&bytes).unwrap();
+    let source = RuleSet::new(
+        vec!["source".into()],
+        vec![json!({"source_port_range": ["100:200", "120:130"]})],
+    )
+    .unwrap();
+    for (port, expected) in [
+        (0, true),
+        (20, true),
+        (21, false),
+        (100, true),
+        (106, true),
+        (146, true),
+        (200, true),
+        (201, false),
+        (310, true),
+        (321, false),
+    ] {
+        let ctx = context(None, Some("192.0.2.1"), port, "192.0.2.9:1234", "tcp");
+        assert_eq!(dest.iter().any(|rule| match_rule(rule, &ctx)), expected);
+        assert_eq!(
+            memory.matches(&ctx),
+            expected,
+            "memory destination port {port}"
+        );
+        assert_eq!(mmap.matches(&ctx), expected, "mmap destination port {port}");
+        let ctx = context(
+            None,
+            Some("192.0.2.1"),
+            443,
+            &format!("192.0.2.9:{port}"),
+            "tcp",
+        );
+        assert_eq!(
+            source.matches(&ctx),
+            (100..=200).contains(&port),
+            "source port {port}"
+        );
     }
 }
 

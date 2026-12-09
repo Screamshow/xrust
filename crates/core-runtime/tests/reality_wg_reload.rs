@@ -1,7 +1,9 @@
 use serde_json::json;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
 #[tokio::test]
-async fn unchanged_wg_and_awg_reload_probe() {
+async fn wg_and_awg_reload_reuses_or_replaces_fixed_listeners() {
     for (awg, tagged) in [(false, false), (false, true), (true, false), (true, true)] {
         let p = std::net::UdpSocket::bind("127.0.0.1:0")
             .unwrap()
@@ -24,8 +26,77 @@ async fn unchanged_wg_and_awg_reload_probe() {
         println!("AWG={awg} unchanged reload={result:?}");
         assert!(result.is_ok(), "unchanged reload failed: {result:?}");
         assert!(b.reload_in_place(&root).await.is_ok());
+        let mut changed = root;
+        for mtu in [1300, 1320, 1280] {
+            changed["endpoints"][0]["mtu"] = json!(mtu);
+            b.reload_in_place(&changed).await.unwrap();
+            assert!(std::net::UdpSocket::bind(("127.0.0.1", p)).is_err());
+        }
         b.shutdown_wait().await;
     }
+}
+
+async fn add_unavailable_rule_set(config: &mut serde_json::Value) -> tokio::task::JoinHandle<()> {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    config["route"]["rule_set"] = json!([{
+        "type": "remote", "tag": "refused", "format": "source",
+        "url": format!("http://{address}/rules.json")
+    }]);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = server.accept().await {
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    })
+}
+
+#[tokio::test]
+async fn unavailable_rule_set_rejects_wg_reload_before_rebind() {
+    use tokio::time::Duration;
+
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let root = json!({
+        "endpoints": [{
+            "type": "wireguard",
+            "tag": "wg",
+            "private_key": "ERERERERERERERERERERERERERERERERERERERERERE=",
+            "address": ["10.66.66.1/24"],
+            "listen_port": port,
+            "peers": []
+        }],
+        "outbounds": [{"type": "direct", "tag": "d"}],
+        "route": {"final": "d"}
+    });
+    let mut instance = core_runtime::start(&root).await.unwrap();
+    let generation = instance.router().applied_config()["generation"].clone();
+    let mut changed = root.clone();
+    changed["endpoints"][0]["mtu"] = json!(1300);
+    let mut rejected = changed.clone();
+    let refuse = add_unavailable_rule_set(&mut rejected).await;
+    let result = tokio::time::timeout(Duration::from_secs(10), instance.reload_in_place(&rejected))
+        .await
+        .unwrap();
+    refuse.abort();
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("initial rule-set: refused"),
+        "{error:#}"
+    );
+    assert_eq!(instance.router().applied_config()["generation"], generation);
+    assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_err());
+    instance.reload_in_place(&changed).await.unwrap();
+    assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_err());
+    instance.shutdown_wait().await;
 }
 #[tokio::test]
 async fn reality_pq_preference_wire_probe() {
@@ -95,13 +166,34 @@ async fn reality_pq_preference_wire_probe() {
 }
 
 #[tokio::test]
-async fn live_wg_and_awg_stream_survives_reload_and_rejected_change() {
+async fn live_wg_and_awg_stream_survives_unchanged_reload_and_recovers_after_rebind() {
     use base64::Engine;
     use tokio::{
-        io::AsyncWriteExt,
-        net::{TcpListener, TcpStream},
+        net::TcpStream,
         time::{Duration, timeout},
     };
+    async fn connect_socks(
+        proxy: std::net::SocketAddr,
+        target: std::net::SocketAddrV4,
+    ) -> TcpStream {
+        let mut stream = TcpStream::connect(proxy).await.unwrap();
+        stream.write_all(&[5, 1, 0]).await.unwrap();
+        let mut auth = [0; 2];
+        stream.read_exact(&mut auth).await.unwrap();
+        assert_eq!(auth, [5, 0]);
+        let mut req = vec![5, 1, 0, 1];
+        req.extend_from_slice(&target.ip().octets());
+        req.extend_from_slice(&target.port().to_be_bytes());
+        stream.write_all(&req).await.unwrap();
+        let mut reply = [0; 10];
+        timeout(Duration::from_secs(10), stream.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply[1], 0);
+        stream
+    }
+
     let b64 = |key: &[u8]| base64::engine::general_purpose::STANDARD.encode(key);
     for awg in [false, true] {
         let port = std::net::UdpSocket::bind("127.0.0.1:0")
@@ -176,23 +268,9 @@ async fn live_wg_and_awg_stream_survives_reload_and_rejected_change() {
         client_ep["listen_port"] = json!(client_port);
         let root = json!({"inbounds":[{"type":"mixed","listen":"127.0.0.1","listen_port":0}],"endpoints":[client_ep],"route":{"final":"wg"}});
         let mut client = core_runtime::start(&root).await.unwrap();
-        let mut s = TcpStream::connect(client.inbound_addrs()[0].1)
-            .await
-            .unwrap();
-        s.write_all(&[5, 1, 0]).await.unwrap();
-        let mut auth = [0; 2];
-        s.read_exact(&mut auth).await.unwrap();
-        assert_eq!(auth, [5, 0]);
-        let mut req = vec![5, 1, 0, 1];
-        req.extend_from_slice(&target_ip.octets());
-        req.extend_from_slice(&target.port().to_be_bytes());
-        s.write_all(&req).await.unwrap();
-        let mut reply = [0; 10];
-        timeout(Duration::from_secs(10), s.read_exact(&mut reply))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(reply[1], 0);
+        let proxy = client.inbound_addrs()[0].1;
+        let target = std::net::SocketAddrV4::new(target_ip, target.port());
+        let mut s = connect_socks(proxy, target).await;
         for iteration in 0..4 {
             let bytes = vec![iteration as u8; 65536];
             s.write_all(&bytes).await.unwrap();
@@ -204,10 +282,25 @@ async fn live_wg_and_awg_stream_survives_reload_and_rejected_change() {
             assert_eq!(got, bytes);
             client.reload_in_place(&root).await.unwrap();
         }
-        let mut invalid = root.clone();
-        invalid["endpoints"][0]["mtu"] = json!(1300);
+        let mut changed = root.clone();
+        changed["endpoints"][0]["mtu"] = json!(1300);
+        let mut rejected = changed.clone();
+        let refuse = add_unavailable_rule_set(&mut rejected).await;
+        let error = timeout(Duration::from_secs(10), client.reload_in_place(&rejected))
+            .await
+            .unwrap()
+            .unwrap_err();
+        refuse.abort();
+        assert!(
+            error.to_string().contains("initial rule-set: refused"),
+            "{error:#}"
+        );
+
+        let mut invalid = changed.clone();
+        let mut duplicate = changed["endpoints"][0].clone();
+        duplicate["tag"] = json!("duplicate-port");
+        invalid["endpoints"].as_array_mut().unwrap().push(duplicate);
         assert!(client.reload_in_place(&invalid).await.is_err());
-        client.reload_in_place(&root).await.unwrap();
         s.write_all(b"after-rejected-change").await.unwrap();
         let mut got = [0; 21];
         timeout(Duration::from_secs(5), s.read_exact(&mut got))
@@ -215,10 +308,26 @@ async fn live_wg_and_awg_stream_survives_reload_and_rejected_change() {
             .unwrap()
             .unwrap();
         assert_eq!(&got, b"after-rejected-change");
-        println!(
-            "AWG={awg}: live TCP survived client reloads and rejected same-port config change"
+
+        client.reload_in_place(&changed).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), s.read(&mut got))
+                .await
+                .unwrap()
+                .unwrap(),
+            0,
+            "the replaced stack no longer owns the previous stream"
         );
-        drop(s);
+        let mut replacement = connect_socks(proxy, target).await;
+        replacement.write_all(b"after-port-rebind").await.unwrap();
+        let mut got = [0; 17];
+        timeout(Duration::from_secs(5), replacement.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got, b"after-port-rebind");
+        println!("AWG={awg}: live TCP survived unchanged reloads and resumed after rebind");
+        drop(replacement);
         client.shutdown_wait().await;
 
         task.abort();

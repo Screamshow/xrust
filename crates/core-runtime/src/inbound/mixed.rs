@@ -12,7 +12,7 @@ use crate::inbound::{
     socks_failure_reply, socks_success_reply,
 };
 use crate::logging;
-use crate::route::{ConnContext, Decision, Router, hijack_dns};
+use crate::route::{ConnContext, Decision, Router, hijack_routed_dns};
 
 /// Which protocols a listener of this shape speaks. `mixed` (and `socks`, which
 /// is bound as one) answers both; the plain `http` inbound refuses SOCKS.
@@ -206,7 +206,8 @@ async fn socks4(
     let mut client = ClientConn::http(stream);
     let mut ctx = ConnContext::new(tag, peer, target, "tcp");
     ctx.auth_user = auth_user;
-    let decision = match router.route(&mut client, &mut ctx).await {
+    let generation = router.generation();
+    let decision = match generation.scope(router.route(&mut client, &mut ctx)).await {
         Ok(decision) => decision,
         Err(err) => {
             let _ = client
@@ -218,11 +219,15 @@ async fn socks4(
     match decision {
         Decision::HijackDns => {
             client.write_all(&granted).await?;
-            hijack_dns(&mut client, &ctx).await
+            hijack_routed_dns(&mut client, &ctx, router, generation).await
         }
         Decision::Outbound(idx) => {
             let dest = ctx.destination.clone();
-            match super::connect_tracked(router, idx, &ctx).await {
+            let connected = generation
+                .scope(super::connect_tracked(router, idx, &ctx))
+                .await;
+            drop(generation);
+            match connected {
                 Ok((conn, tracker)) => {
                     client.write_all(&granted).await?;
                     logging::info(format_args!("socks[{tag}] {peer} CONNECT {dest}"));
@@ -378,7 +383,8 @@ async fn socks5(
     let mut ctx = ConnContext::new(tag, peer, target, "tcp");
     ctx.auth_user = auth_user;
 
-    let decision = match router.route(&mut client, &mut ctx).await {
+    let generation = router.generation();
+    let decision = match generation.scope(router.route(&mut client, &mut ctx)).await {
         Ok(decision) => decision,
         Err(err) => {
             let _ = client.fail(&err).await;
@@ -392,11 +398,15 @@ async fn socks5(
                 "mixed[{tag}] {peer} HIJACK-DNS {}",
                 ctx.destination
             ));
-            hijack_dns(&mut client, &ctx).await
+            hijack_routed_dns(&mut client, &ctx, router, generation).await
         }
         Decision::Outbound(idx) => {
             let dest = ctx.destination.clone();
-            match super::connect_tracked(router, idx, &ctx).await {
+            let connected = generation
+                .scope(super::connect_tracked(router, idx, &ctx))
+                .await;
+            drop(generation);
+            match connected {
                 Ok((conn, tracker)) => {
                     // The reference reports handshake success to the client
                     // connection the moment the upstream is up (route/conn.go,
@@ -646,18 +656,24 @@ async fn http_connect(
     let mut client = ClientConn::http(stream);
     let mut ctx = ConnContext::new(tag, peer, target, "tcp");
 
-    let decision = router.route(&mut client, &mut ctx).await?;
+    let generation = router.generation();
+    let decision = generation
+        .scope(router.route(&mut client, &mut ctx))
+        .await?;
     match decision {
         Decision::HijackDns => {
             logging::info(format_args!(
                 "mixed[{tag}] {peer} HIJACK-DNS {}",
                 ctx.destination
             ));
-            hijack_dns(&mut client, &ctx).await
+            hijack_routed_dns(&mut client, &ctx, router, generation).await
         }
         Decision::Outbound(idx) => {
             let dest = ctx.destination.clone();
-            let (conn, tracker) = super::connect_tracked(router, idx, &ctx).await?;
+            let (conn, tracker) = generation
+                .scope(super::connect_tracked(router, idx, &ctx))
+                .await?;
+            drop(generation);
             logging::info(format_args!("mixed[{tag}] {peer} CONNECT {dest}"));
             pump_conn_tracked_owned(
                 client,
@@ -695,7 +711,8 @@ async fn http_forward(
     ctx.protocol = Some("http".to_string());
     ctx.domain = Some(host);
 
-    let decision = router.route_raw(&mut ctx).await?;
+    let generation = router.generation();
+    let decision = generation.scope(router.route_raw(&mut ctx)).await?;
     let (idx, mut dest) = match decision {
         Decision::HijackDns => {
             stream
@@ -708,7 +725,10 @@ async fn http_forward(
         Decision::Outbound(idx) => (idx, ctx.destination.clone()),
     };
 
-    let mut conn = dial_plain(router, idx, &dest, &mut stream, tag, peer).await?;
+    let mut conn = generation
+        .scope(dial_plain(router, idx, &dest, &mut stream, tag, peer))
+        .await?;
+    drop(generation);
     logging::info(format_args!(
         "mixed[{tag}] {peer} HTTP {method} {dest}{path}"
     ));
@@ -723,7 +743,7 @@ async fn http_forward(
         let body = read_exact_body(&mut stream, body_len).await?;
         let keep = request_wants_keep_alive(&version, &head);
         let rewritten = rewrite_request(&method, &path, &version, &head, &body, keep);
-        if conn.write_all(&rewritten).await.is_err() {
+        if conn.write_all(&rewritten).await.is_err() || conn.flush().await.is_err() {
             return Ok(());
         }
 
@@ -769,12 +789,15 @@ async fn http_forward(
             let mut nctx = ConnContext::new(tag, peer, next_target, "tcp");
             nctx.protocol = Some("http".to_string());
             nctx.domain = Some(parsed.host);
-            let ndec = router.route_raw(&mut nctx).await?;
+            let generation = router.generation();
+            let ndec = generation.scope(router.route_raw(&mut nctx)).await?;
             let Decision::Outbound(nidx) = ndec else {
                 return Ok(());
             };
             dest = nctx.destination.clone();
-            conn = dial_plain(router, nidx, &dest, &mut stream, tag, peer).await?;
+            conn = generation
+                .scope(dial_plain(router, nidx, &dest, &mut stream, tag, peer))
+                .await?;
         }
         method = parsed.method;
         path = parsed.path;

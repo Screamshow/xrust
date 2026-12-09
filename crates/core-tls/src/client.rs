@@ -90,6 +90,7 @@ pub struct RealitySeal<'a> {
 pub struct Config<'a> {
     /// The fingerprint to present, and the cipher suites and key shares with it.
     pub template: &'a Template,
+    /// The peer identity to verify. By default this is also sent as SNI.
     pub server_name: &'a str,
     /// ALPN protocols, in the order to offer them.
     pub alpn: &'a [&'a [u8]],
@@ -104,6 +105,7 @@ pub struct Config<'a> {
 /// One handshake. [`Handshake::run`] is the whole thing over a blocking stream.
 pub struct Handshake<'a> {
     config: Config<'a>,
+    send_sni: bool,
     /// bytes of records this side has written, as Go's `Conn.bytesSent`
     /// counts them from the hello on
     sent: u64,
@@ -134,6 +136,11 @@ pub struct Handshake<'a> {
 
 impl<'a> Handshake<'a> {
     pub fn new(config: Config<'a>) -> io::Result<Self> {
+        Self::new_with_sni(config, true)
+    }
+
+    /// Control the ClientHello extension independently of certificate verification.
+    pub fn new_with_sni(config: Config<'a>, send_sni: bool) -> io::Result<Self> {
         let key_share = config
             .template
             .extensions
@@ -158,6 +165,7 @@ impl<'a> Handshake<'a> {
                 .collect()
         };
         Ok(Handshake {
+            send_sni,
             sent: 0,
             shares: Shares::for_body(&key_share)?,
             offered,
@@ -249,7 +257,11 @@ impl<'a> Handshake<'a> {
             template,
             &random,
             &self.session_id,
-            self.config.server_name,
+            if self.send_sni {
+                self.config.server_name
+            } else {
+                ""
+            },
             self.config.alpn,
             Some(&self.shares),
         )?;

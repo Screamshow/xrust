@@ -147,14 +147,14 @@ impl DnsService {
         let mut servers: HashMap<String, Arc<ServerConfig>> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
         let empty = Vec::new();
-        for (i, obj) in map
+        let server_configs = map
             .get("servers")
             .and_then(Value::as_array)
-            .unwrap_or(&empty)
-            .iter()
-            .enumerate()
-        {
-            let mut cfg = ServerConfig::build(obj, &format!("dns.servers[{i}"))?;
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        core_config::validate::check_fakeip_ranges(server_configs).map_err(anyhow::Error::msg)?;
+        for (i, obj) in server_configs.iter().enumerate() {
+            let mut cfg = ServerConfig::build(obj, &format!("dns.servers[{i}]"))?;
             if cfg.tag.is_empty() {
                 anyhow::bail!("dns.servers[{i}]: missing tag");
             }
@@ -163,14 +163,13 @@ impl DnsService {
             }
             // Both generations may serve requests across the router's async
             // handoff. Keep one live set of mappings, cursors and LRU state
-            // for a pool with the same tag and address ranges.
-            if let Some(old_store) = previous
-                .and_then(|dns| dns.servers.get(&cfg.tag))
-                .and_then(|server| server.store.as_ref())
-                && cfg
-                    .store
-                    .as_ref()
-                    .is_some_and(|store| store.prefixes() == old_store.prefixes())
+            // for an unchanged pool, including when its tag was renamed.
+            if let Some(store) = &cfg.store
+                && let Some(old_store) = previous
+                    .into_iter()
+                    .flat_map(|dns| dns.servers.values())
+                    .filter_map(|server| server.store.as_ref())
+                    .find(|old_store| store.prefixes() == old_store.prefixes())
             {
                 cfg.store = Some(Arc::clone(old_store));
             }
@@ -186,17 +185,15 @@ impl DnsService {
             .get("route")
             .and_then(Value::as_object)
             .unwrap_or(&empty_route);
-        let owned;
-        let rule_sets = match shared {
-            Some(registry) => registry,
-            None => {
-                owned = crate::route::build_rule_sets(
-                    route,
-                    &crate::http_client::Registry::from_config(root)?,
-                )?;
-                &owned
-            }
+        let owned = if shared.is_none() {
+            Some(crate::route::build_rule_sets(
+                route,
+                &crate::http_client::Registry::from_config(root)?,
+            )?)
+        } else {
+            None
         };
+        let rule_sets = shared.or(owned.as_ref()).expect("DNS rule-set registry");
         for (i, obj) in map
             .get("rules")
             .and_then(Value::as_array)
@@ -282,6 +279,9 @@ impl DnsService {
         let reverse_mapping = map.get("reverse_mapping").and_then(Value::as_bool) == Some(true);
         let client_subnet = parse_client_subnet(map.get("client_subnet"))?;
 
+        if let Some(owned) = &owned {
+            owned.publish_local_cache();
+        }
         Ok(Some(Arc::new(Self {
             cache_identity: configuration_identity(root, rule_sets),
             servers,
@@ -383,8 +383,33 @@ impl DnsService {
     }
 
     pub fn attach_cache(&self, cache: Option<crate::cache_file::SharedCacheFile>) {
-        for store in self.fakeip_stores() {
-            store.attach_cache(cache.clone());
+        let stores = self
+            .servers
+            .values()
+            .filter_map(|server| server.store.as_ref().map(|store| (server, store)));
+        let multiple = stores.clone().nth(1).is_some();
+        for (server, store) in stores {
+            store.attach_cache_layout(cache.clone(), multiple, Some((server.inet4, server.inet6)));
+        }
+    }
+
+    /// Old queries can finish using their in-memory pool. Only pools that
+    /// still belong to the accepted configuration may update the cache.
+    pub(crate) fn retire_fakeip_caches(&self, next: Option<&Self>) {
+        for store in self
+            .servers
+            .values()
+            .filter_map(|server| server.store.as_ref())
+        {
+            let retained = next.is_some_and(|dns| {
+                dns.servers
+                    .values()
+                    .filter_map(|server| server.store.as_ref())
+                    .any(|candidate| Arc::ptr_eq(store, candidate))
+            });
+            if !retained {
+                store.attach_cache(None);
+            }
         }
     }
 
@@ -801,7 +826,7 @@ impl DnsService {
             return;
         }
         let service = Arc::clone(self);
-        tokio::spawn(async move {
+        tokio::spawn(crate::route::inherit_generation(async move {
             // the key is cleared from any exit: a panic inside exchange_inner
             // would otherwise leave this name stuck as "refreshing" forever
             struct ClearRefresh {
@@ -825,7 +850,7 @@ impl DnsService {
             let _ = service
                 .exchange_inner(&meta, &query, allow_fakeip, true)
                 .await;
-        });
+        }));
     }
 
     fn fakeip_answer(
@@ -1067,7 +1092,7 @@ impl DnsService {
         if cfg.neighbor_domain.is_empty() {
             return None;
         }
-        let resolver = crate::route::neighbor::current()?;
+        let resolver = neighbor_in_scope()?;
         let canonical = codec::normalize_name(name);
         for entry in &cfg.neighbor_domain {
             // the entries keep their leading dot (`check` insists on it), so
@@ -1185,7 +1210,7 @@ impl DnsService {
             let service = Arc::clone(self);
             let resolver = Arc::clone(resolver);
             let host = host.to_string();
-            tasks.spawn(async move {
+            tasks.spawn(crate::route::inherit_generation(async move {
                 let query = codec::build_query(rand_id(), &host, qtype)?;
                 let raw = match addr {
                     Some(addr) => {
@@ -1198,7 +1223,7 @@ impl DnsService {
                     }
                 };
                 codec::answer_ips(&raw)
-            });
+            }));
         }
         collect_families(tasks).await
     }
@@ -1259,14 +1284,14 @@ impl DnsService {
             for &qtype in strategy.query_types() {
                 let host = host.to_string();
                 let service = Arc::clone(self);
-                tasks.spawn(async move {
+                tasks.spawn(crate::route::inherit_generation(async move {
                     let query = codec::build_query(rand_id(), &host, qtype)?;
                     let raw = service
                         .exchange(&QueryMeta::default(), &query, false)
                         .await
                         .map_err(std::io::Error::other)?;
                     codec::answer_ips(&raw)
-                });
+                }));
             }
             let collected = collect_families(tasks).await?;
             Ok(order_addresses(collected, strategy))
@@ -1489,17 +1514,153 @@ fn rand_id() -> u16 {
 // Process-wide service handle + outbound dialing helper
 // ---------------------------------------------------------------------------
 
-static SERVICE: RwLock<Option<Arc<DnsService>>> = RwLock::new(None);
-static DEFAULT_DOMAIN_RESOLVER: RwLock<Option<String>> = RwLock::new(None);
+struct ServiceSlot {
+    service: Option<Arc<DnsService>>,
+    default_resolver: Option<Option<Arc<str>>>,
+}
 
-/// Install (or clear) the process-wide dns service; called from `start()`.
+#[derive(Clone)]
+pub(crate) struct ScopedDns {
+    service: Option<Arc<DnsService>>,
+    default_resolver: Option<Arc<str>>,
+    neighbor: Option<Arc<crate::route::neighbor::NeighborResolver>>,
+}
+
+tokio::task_local! {
+    static SCOPED_DNS: ScopedDns;
+}
+
+impl ScopedDns {
+    pub(crate) fn for_generation(
+        service: Option<Arc<DnsService>>,
+        default_resolver: Option<Arc<str>>,
+        neighbor: Option<Arc<crate::route::neighbor::NeighborResolver>>,
+    ) -> Self {
+        Self {
+            service,
+            default_resolver,
+            neighbor,
+        }
+    }
+
+    pub(crate) fn current() -> Self {
+        if let Some(policy) = with_scoped_policy(Clone::clone) {
+            return policy;
+        }
+        let (service, resolver) = published_policy();
+        Self::for_generation(service, resolver, crate::route::neighbor::current())
+    }
+
+    pub(crate) fn with_neighbor(
+        mut self,
+        neighbor: Option<Arc<crate::route::neighbor::NeighborResolver>>,
+    ) -> Self {
+        self.neighbor = neighbor;
+        self
+    }
+}
+
+fn with_scoped_policy<T>(read: impl Fn(&ScopedDns) -> T) -> Option<T> {
+    crate::route::scoped_dns(&read).or_else(|| SCOPED_DNS.try_with(read).ok())
+}
+
+pub(crate) fn neighbor_in_scope() -> Option<Arc<crate::route::neighbor::NeighborResolver>> {
+    with_scoped_policy(|policy| policy.neighbor.clone())
+        .unwrap_or_else(crate::route::neighbor::current)
+}
+
+/// The pre-start dashboard download uses the candidate DNS without exposing
+/// it to any running instance, including during concurrent startup.
+#[cfg(feature = "clash-api")]
+pub(crate) async fn with_startup_dns<T>(
+    service: Option<Arc<DnsService>>,
+    default_resolver: Option<String>,
+    neighbor: Option<Arc<crate::route::neighbor::NeighborResolver>>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    SCOPED_DNS
+        .scope(
+            ScopedDns {
+                service,
+                default_resolver: default_resolver.map(Arc::from),
+                neighbor,
+            },
+            future,
+        )
+        .await
+}
+
+static SERVICE: RwLock<Vec<Arc<ServiceSlot>>> = RwLock::new(Vec::new());
+static DEFAULT_DOMAIN_RESOLVER: RwLock<Option<Arc<str>>> = RwLock::new(None);
+
+/// Replace the process-wide service without an owning runtime.
 pub fn set_service(service: Option<Arc<DnsService>>) {
     let mut slot = SERVICE.write().unwrap_or_else(|e| e.into_inner());
-    *slot = service;
+    slot.clear();
+    if let Some(service) = service {
+        slot.push(Arc::new(ServiceSlot {
+            service: Some(service),
+            default_resolver: None,
+        }));
+    }
+}
+
+/// A committed service and its resolver are published together. Removing an
+/// instance that is no longer current leaves its successor installed.
+pub(crate) struct ServiceRegistration(Arc<ServiceSlot>);
+
+impl ServiceRegistration {
+    pub(crate) fn install(
+        service: Option<Arc<DnsService>>,
+        default_resolver: Option<String>,
+    ) -> Self {
+        let installed = Arc::new(ServiceSlot {
+            service,
+            default_resolver: Some(default_resolver.map(Arc::from)),
+        });
+        SERVICE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&installed));
+        Self(installed)
+    }
+}
+
+impl Drop for ServiceRegistration {
+    fn drop(&mut self) {
+        SERVICE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|current| !Arc::ptr_eq(current, &self.0));
+    }
 }
 
 pub fn current() -> Option<Arc<DnsService>> {
-    SERVICE.read().unwrap_or_else(|e| e.into_inner()).clone()
+    if let Some(service) = with_scoped_policy(|policy| policy.service.clone()) {
+        return service;
+    }
+    SERVICE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .last()
+        .and_then(|slot| slot.service.clone())
+}
+
+pub(crate) fn current_policy() -> Option<(Arc<DnsService>, Option<Arc<str>>)> {
+    let (service, resolver) =
+        with_scoped_policy(|policy| (policy.service.clone(), policy.default_resolver.clone()))
+            .unwrap_or_else(published_policy);
+    Some((service?, resolver))
+}
+
+fn published_policy() -> (Option<Arc<DnsService>>, Option<Arc<str>>) {
+    let slots = SERVICE.read().unwrap_or_else(|e| e.into_inner());
+    let current = slots.last();
+    let service = current.and_then(|slot| slot.service.clone());
+    let resolver = current
+        .and_then(|slot| slot.default_resolver.clone())
+        .unwrap_or_else(standalone_default_resolver);
+    (service, resolver)
 }
 
 /// `route.default_domain_resolver` tag used when dialing outbound servers
@@ -1508,10 +1669,25 @@ pub fn set_default_domain_resolver(tag: Option<String>) {
     let mut slot = DEFAULT_DOMAIN_RESOLVER
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    *slot = tag;
+    *slot = tag.map(Arc::from);
 }
 
 pub fn default_domain_resolver() -> Option<String> {
+    if let Some(resolver) = with_scoped_policy(|policy| policy.default_resolver.clone()) {
+        return resolver.as_deref().map(str::to_owned);
+    }
+    if let Some(resolver) = SERVICE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .last()
+        .and_then(|slot| slot.default_resolver.clone())
+    {
+        return resolver.as_deref().map(str::to_owned);
+    }
+    standalone_default_resolver().as_deref().map(str::to_owned)
+}
+
+fn standalone_default_resolver() -> Option<Arc<str>> {
     DEFAULT_DOMAIN_RESOLVER
         .read()
         .unwrap_or_else(|e| e.into_inner())

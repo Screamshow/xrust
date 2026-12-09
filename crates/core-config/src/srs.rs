@@ -453,13 +453,13 @@ pub fn compile(value: &Value, version: u8) -> Result<Vec<u8>, String> {
         return Err(format!("unknown rule-set version: {version}"));
     }
     let rules = match value.get("rules") {
-        Some(Value::Array(rules)) => rules.clone(),
+        Some(Value::Array(rules)) => rules.as_slice(),
         Some(other) => return Err(format!("rules must be an array, got {}", kind(other))),
-        None => Vec::new(),
+        None => &[],
     };
     let mut writer = Writer::default();
     writer.uvarint(rules.len() as u64);
-    for rule in &rules {
+    for rule in rules {
         write_rule(&mut writer, rule, version)?;
     }
     let mut payload = Vec::new();
@@ -771,15 +771,6 @@ impl CompactDomainRules {
 
     /// The caller applies its normal host canonicalization before lookup.
     pub fn matches(&self, host: &str) -> bool {
-        self.matches_inner(host, false)
-    }
-
-    /// The CLI historically includes the apex for an explicit leading-dot suffix.
-    pub fn matches_cli(&self, host: &str) -> bool {
-        self.matches_inner(host, true)
-    }
-
-    fn matches_inner(&self, host: &str, include_dotted_apex: bool) -> bool {
         let mut node = 0;
         let mut cursor = 0;
         let mut remaining = host.bytes().rev();
@@ -794,10 +785,7 @@ impl CompactDomainRules {
                 }
             }
             let Some(label) = next else {
-                if get_bit(&self.leaves, node) != 0 {
-                    return true;
-                }
-                return include_dotted_apex && self.dotted_suffix_at(node, cursor);
+                return get_bit(&self.leaves, node) != 0;
             };
             let Some(next_node) = self.child(node, cursor, label) else {
                 return false;
@@ -1853,11 +1841,6 @@ mod tests {
                 ("", false),
             ] {
                 assert_eq!(domains.matches(host), expected, "{host} v{version}");
-                assert_eq!(
-                    domains.matches_cli(host),
-                    expected || host == "dotted.test",
-                    "{host} v{version} in CLI"
-                );
             }
         }
     }
@@ -1958,7 +1941,6 @@ mod tests {
             let branches = children[1].children.as_ref().unwrap();
             let dotted = branches[0].domains.as_ref().unwrap();
             assert!(!dotted.matches("dotted.test"));
-            assert!(dotted.matches_cli("dotted.test"));
             assert!(dotted.has_suffix(".dotted.test"));
             assert!(!dotted.has_suffix("dotted.test"));
             assert_eq!(branches[1].fields["domain"], json!(["bücher.example"]));
@@ -2519,7 +2501,6 @@ mod tests {
                 for compact in rules.iter().filter_map(|rule| rule.domains.as_ref()) {
                     for host in ["a.com", "sub.x.com", "y.com", "sub.y.com", "z.org"] {
                         compact.matches(host);
-                        compact.matches_cli(host);
                     }
                 }
                 assert_eq!(

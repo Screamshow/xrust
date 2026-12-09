@@ -617,8 +617,191 @@ async fn a_split_ping_uses_only_header_and_control_storage() {
     peer.write_all(&[0x82, 1, 0x7d]).await.unwrap();
     ws.read_exact(&mut one).await.unwrap();
     assert_eq!(one, [0x7d]);
-    assert_eq!(ws.pong.as_deref(), Some(ping.as_slice()));
+    let mut pong = [0; 6 + 125];
+    peer.read_exact(&mut pong).await.unwrap();
+    assert_eq!(
+        take_masked_test_frame(&mut pong.as_slice()),
+        (OP_PONG, ping.to_vec())
+    );
     assert!(ws.rbuf.capacity() <= 256);
+}
+
+fn take_masked_test_frame(wire: &mut &[u8]) -> (u8, Vec<u8>) {
+    let bytes = *wire;
+    let head = parse_head(bytes).unwrap().unwrap();
+    let end = head.size + head.len;
+    let mut payload = bytes[head.size..end].to_vec();
+    xor_mask(&mut payload, head.mask.expect("masked client frame"), 0);
+    *wire = &bytes[end..];
+    (head.opcode, payload)
+}
+
+#[tokio::test]
+async fn an_idle_read_flushes_pong_through_a_short_buffered_writer() {
+    let (client, mut peer) = tokio::io::duplex(8);
+    // Like a TLS stream, this can accept a complete WS frame while leaving
+    // it buffered. The socket underneath only takes a short write at first.
+    let mut ws = WsStream::new(Box::new(tokio::io::BufWriter::with_capacity(64, client)));
+    let (_, pong) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            async {
+                let mut application = Vec::new();
+                ws.read_to_end(&mut application).await?;
+                assert!(application.is_empty());
+                Ok(())
+            },
+            async {
+                peer.write_all(b"\x89\x05hello").await?;
+                let mut pong = [0; 6 + 5];
+                peer.read_exact(&mut pong).await?;
+                peer.shutdown().await?;
+                Ok::<_, io::Error>(pong)
+            }
+        )
+    })
+    .await
+    .expect("a ping without an application write must be answered")
+    .unwrap();
+    assert_eq!(
+        take_masked_test_frame(&mut pong.as_slice()),
+        (OP_PONG, b"hello".to_vec())
+    );
+}
+
+#[tokio::test]
+async fn a_blocked_pong_preserves_split_read_and_write_progress() {
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let (client, mut peer) = tokio::io::duplex(9);
+    let mut ws = WsStream::new(Box::new(client));
+    ws.write_all(b"first").await.unwrap();
+    let (mut reader, mut writer) = tokio::io::split(ws);
+
+    let writer_wake = Arc::new(WakeCount::default());
+    let writer_waker = Waker::from(Arc::clone(&writer_wake));
+    assert!(
+        Pin::new(&mut writer)
+            .poll_write(&mut Context::from_waker(&writer_waker), b"last")
+            .is_pending()
+    );
+
+    let reader_wake = Arc::new(WakeCount::default());
+    let reader_waker = Waker::from(Arc::clone(&reader_wake));
+    peer.write_all(b"\x89\x01p\x89\x01q\x82\x01y")
+        .await
+        .unwrap();
+    let mut data = [0];
+    assert!(matches!(
+        Pin::new(&mut reader).poll_read(
+            &mut Context::from_waker(&reader_waker),
+            &mut ReadBuf::new(&mut data)
+        ),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(data, [b'y']);
+
+    let mut wire = vec![0; 9];
+    peer.read_exact(&mut wire).await.unwrap();
+    assert!(reader_wake.0.load(Ordering::SeqCst) > 0);
+    assert!(writer_wake.0.load(Ordering::SeqCst) > 0);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            async {
+                writer.write_all(b"last").await?;
+                writer.flush().await?;
+                writer.shutdown().await
+            },
+            async {
+                peer.read_to_end(&mut wire).await?;
+                Ok(())
+            }
+        )
+    })
+    .await
+    .expect("the split writer and pending pong should recover")
+    .unwrap();
+
+    let mut remaining = wire.as_slice();
+    for (opcode, expected) in [
+        (OP_BINARY, b"first".as_slice()),
+        (OP_PONG, b"q"),
+        (OP_BINARY, b"last"),
+        (OP_CLOSE, b""),
+    ] {
+        let (actual, payload) = take_masked_test_frame(&mut remaining);
+        assert_eq!(actual, opcode);
+        assert_eq!(payload.as_slice(), expected);
+    }
+    assert!(remaining.is_empty());
+}
+
+#[tokio::test]
+async fn a_pending_frame_does_not_consume_the_next_write() {
+    use tokio::io::AsyncWriteExt;
+
+    let (client, mut peer) = tokio::io::duplex(4);
+    let mut ws = WsStream::new(Box::new(client));
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(
+        Pin::new(&mut ws).poll_write(&mut cx, b"first"),
+        Poll::Ready(Ok(5))
+    ));
+    assert!(
+        Pin::new(&mut ws)
+            .poll_write(&mut cx, b"discarded")
+            .is_pending()
+    );
+
+    peer.write_all(&[0x89, 1, b'p']).await.unwrap();
+    let mut scratch = [0; 1];
+    assert!(
+        Pin::new(&mut ws)
+            .poll_read(&mut cx, &mut ReadBuf::new(&mut scratch))
+            .is_pending()
+    );
+
+    let (_, wire) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            async {
+                assert_eq!(ws.write(b"x").await?, 1);
+                ws.flush().await?;
+                ws.shutdown().await
+            },
+            async {
+                let mut wire = Vec::new();
+                peer.read_to_end(&mut wire).await?;
+                Ok(wire)
+            },
+        )
+    })
+    .await
+    .expect("the queued frames should drain")
+    .unwrap();
+
+    let mut remaining = wire.as_slice();
+    for (opcode, expected) in [
+        (OP_BINARY, b"first".as_slice()),
+        (OP_PONG, b"p"),
+        (OP_BINARY, b"x"),
+        (OP_CLOSE, b""),
+    ] {
+        let (actual, payload) = take_masked_test_frame(&mut remaining);
+        assert_eq!(actual, opcode);
+        assert_eq!(payload.as_slice(), expected);
+    }
+    assert!(remaining.is_empty());
 }
 
 /// A websocket waiting for its socket holds no buffers: an empty read buffer

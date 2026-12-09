@@ -15,8 +15,8 @@ pub(crate) mod xmux;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, ready};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker, ready};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -324,7 +324,11 @@ impl Transport {
                     headers: parse_headers(transport.get("headers"), at)?,
                 }
             }
-            "xhttp" => Kind::Xhttp(Box::new(xhttp::XhttpConfig::parse(transport)?)),
+            "xhttp" => {
+                core_config::validate::validate_xhttp_client_tls(obj.get("tls"), at)
+                    .map_err(anyhow::Error::msg)?;
+                Kind::Xhttp(Box::new(xhttp::XhttpConfig::parse(transport)?))
+            }
             other => anyhow::bail!("{at}: transport type {other:?} not implemented yet"),
         };
         Ok(Self::with_kind(kind))
@@ -968,6 +972,7 @@ async fn ws_handshake(
     }
     request.push_str("\r\n");
     stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
 
     let response = read_response_head(&mut stream).await?;
     let status = response.lines().next().unwrap_or_default();
@@ -1214,6 +1219,7 @@ async fn httpupgrade_handshake(
     }
     request.push_str("\r\n");
     stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
     let response = read_response_head(&mut stream).await?;
     let status = response.lines().next().unwrap_or_default();
     if !status.contains(" 101 ") {
@@ -1250,18 +1256,66 @@ pub(crate) struct WsStream {
     eof: bool,
     /// Payload of a ping awaiting a pong reply.
     pong: Option<Vec<u8>>,
+    /// A staged or written pong needs to be flushed through the transport.
+    pong_flush: bool,
+    /// The app writer may have registered before a read starts pong I/O.
+    waiting_writer: Option<Waker>,
+    pong_wake: Option<Arc<WsOutputWake>>,
     /// Whole frames waiting to go out (data, pongs, close), and how much of
     /// them is written. Frames are only ever appended whole. Parked in
     /// [`WS_WRITE_POOL`] with the read buffer when it is empty.
     wbuf: Vec<u8>,
     wpos: usize,
-    /// Caller bytes consumed by the data frame currently flushing.
-    consumed: Option<usize>,
-    close_sent: bool,
+    /// A close frame is queued, or a failed write made the stream unusable.
+    write_closed: bool,
     /// A client masks what it sends and a server does not (RFC 6455 5.3), so one
     /// codec serves both ends with this single bit between them. Reading needs no
     /// such flag: a frame says for itself whether it is masked.
     mask_out: bool,
+}
+
+/// A split reader and writer can drive the same output while sending a pong.
+/// The transport may remember only its last write waker, so that waker must
+/// wake both halves while their output work overlaps.
+#[derive(Default)]
+struct WsOutputWake(Mutex<[Option<Waker>; 2]>);
+
+impl WsOutputWake {
+    fn register_reader(&self, reader: &Waker, writer: Option<&Waker>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = [Some(reader.clone()), writer.cloned()];
+    }
+
+    fn set_writer(&self, writer: Option<&Waker>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())[1] = writer.cloned();
+    }
+
+    fn finish_reader(&self, notify_writer: bool) {
+        let writer = {
+            let mut waiters = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            waiters[0] = None;
+            if notify_writer {
+                waiters[1].take()
+            } else {
+                None
+            }
+        };
+        if let Some(writer) = writer {
+            writer.wake();
+        }
+    }
+}
+
+impl Wake for WsOutputWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let waiters = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        for waker in waiters.into_iter().flatten() {
+            waker.wake();
+        }
+    }
 }
 
 /// The buffers of a stream that ends go back the way the parking path hands
@@ -1365,10 +1419,12 @@ impl WsStream {
             mask_at: 0,
             eof: false,
             pong: None,
+            pong_flush: false,
+            waiting_writer: None,
+            pong_wake: None,
             wbuf: Vec::new(),
             wpos: 0,
-            consumed: None,
-            close_sent: false,
+            write_closed: false,
         }
     }
 
@@ -1423,18 +1479,92 @@ impl WsStream {
     /// Drain the queued frames into the socket.
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.wpos < self.wbuf.len() {
-            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.wbuf[self.wpos..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::Error::new(
+            let written = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.wbuf[self.wpos..]));
+            let result = match written {
+                Ok(0) => Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "ws: frame write stalled",
-                )));
+                )),
+                result => result,
+            };
+            match result {
+                Ok(n) => self.wpos += n,
+                Err(error) => return self.fail_write(error),
             }
-            self.wpos += n;
         }
         self.wbuf.clear();
         self.wpos = 0;
         Poll::Ready(Ok(()))
+    }
+
+    fn fail_write(&mut self, error: io::Error) -> Poll<io::Result<()>> {
+        self.write_closed = true;
+        self.pong = None;
+        self.pong_flush = false;
+        self.wbuf.clear();
+        self.wpos = 0;
+        Poll::Ready(Err(error))
+    }
+
+    fn has_pending_pong(&self) -> bool {
+        self.pong.is_some() || self.pong_flush
+    }
+
+    fn poll_pong(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain(cx))?;
+        if let Some(payload) = self.pong.take() {
+            self.push_frame(OP_PONG, &payload);
+            self.pong_flush = true;
+            ready!(self.poll_drain(cx))?;
+        }
+        if let Err(error) = ready!(Pin::new(&mut self.inner).poll_flush(cx)) {
+            return self.fail_write(error);
+        }
+        self.pong_flush = false;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_read_pong(&mut self, cx: &mut Context<'_>) {
+        let wake = Arc::clone(self.pong_wake.get_or_insert_with(Default::default));
+        wake.register_reader(cx.waker(), self.waiting_writer.as_ref());
+        let waker = Waker::from(Arc::clone(&wake));
+        // A blocked reply must not stall application reads. An output error
+        // closes the write side, while already received data remains readable.
+        if self.poll_pong(&mut Context::from_waker(&waker)).is_ready() {
+            self.waiting_writer = None;
+            wake.finish_reader(true);
+        }
+    }
+
+    fn poll_write_output<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        operation: impl FnOnce(&mut Self, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        let shared = if self.has_pending_pong() {
+            self.pong_wake.clone()
+        } else {
+            None
+        };
+        let result = if let Some(wake) = &shared {
+            wake.set_writer(Some(cx.waker()));
+            let waker = Waker::from(Arc::clone(wake));
+            let result = operation(self, &mut Context::from_waker(&waker));
+            if !self.has_pending_pong() {
+                wake.finish_reader(false);
+            }
+            result
+        } else {
+            operation(self, cx)
+        };
+        if result.is_pending() {
+            self.waiting_writer = Some(cx.waker().clone());
+        } else if (self.waiting_writer.take().is_some() || shared.is_some())
+            && let Some(wake) = &self.pong_wake
+        {
+            wake.set_writer(None);
+        }
+        result
     }
 
     /// Append one whole frame to the write queue, masked unless this is the
@@ -1479,6 +1609,9 @@ impl AsyncRead for WsStream {
     ) -> Poll<io::Result<()>> {
         let me = &mut *self;
         let polled = me.poll_read_frames(cx, out);
+        if !me.write_closed && me.has_pending_pong() && !matches!(polled, Poll::Ready(Err(_))) {
+            me.poll_read_pong(cx);
+        }
         if polled.is_pending() {
             me.park_buffers();
         }
@@ -1546,7 +1679,7 @@ impl WsStream {
                         me.rpos = start + head.len;
                         match head.opcode {
                             OP_CLOSE => me.eof = true,
-                            OP_PING => me.pong = Some(payload),
+                            OP_PING if !me.write_closed => me.pong = Some(payload),
                             _ => {}
                         }
                         continue;
@@ -1578,42 +1711,54 @@ impl WsStream {
 
 impl AsyncWrite for WsStream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let me = &mut *self;
-        loop {
-            ready!(me.poll_drain(cx))?;
-            if let Some(consumed) = me.consumed.take() {
-                return Poll::Ready(Ok(consumed));
-            }
-            if let Some(payload) = me.pong.take() {
-                me.push_frame(OP_PONG, &payload);
-                continue;
+        self.get_mut().poll_write_output(cx, |me, cx| {
+            if me.has_pending_pong() {
+                ready!(me.poll_pong(cx))?;
+            } else {
+                ready!(me.poll_drain(cx))?;
             }
             if buf.is_empty() {
                 return Poll::Ready(Ok(0));
             }
+            if me.write_closed {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+
+            // Accept at most one frame. Once it is owned by the queue, report
+            // this call's bytes even if the transport has to finish it later.
             let take = buf.len().min(65535);
             me.push_frame(OP_BINARY, &buf[..take]);
-            me.consumed = Some(take);
-        }
+            if let Poll::Ready(Err(error)) = me.poll_drain(cx) {
+                return Poll::Ready(Err(error));
+            }
+            Poll::Ready(Ok(take))
+        })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        ready!(this.poll_drain(cx))?;
-        Pin::new(&mut this.inner).poll_flush(cx)
+        self.get_mut().poll_write_output(cx, |me, cx| {
+            if me.has_pending_pong() {
+                return me.poll_pong(cx);
+            }
+            ready!(me.poll_drain(cx))?;
+            Pin::new(&mut me.inner).poll_flush(cx)
+        })
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let me = &mut *self;
-        if !me.close_sent {
-            me.close_sent = true;
-            me.push_frame(OP_CLOSE, &[]);
-        }
-        ready!(me.poll_drain(cx))?;
-        Pin::new(&mut me.inner).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut().poll_write_output(cx, |me, cx| {
+            if !me.write_closed {
+                me.write_closed = true;
+                me.pong = None;
+                me.pong_flush = false;
+                me.push_frame(OP_CLOSE, &[]);
+            }
+            ready!(me.poll_drain(cx))?;
+            Pin::new(&mut me.inner).poll_shutdown(cx)
+        })
     }
 }

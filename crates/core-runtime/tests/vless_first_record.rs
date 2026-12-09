@@ -8,6 +8,7 @@
 //!   the shapes the Xray 26.10.21 binary puts on the wire.
 //! - Against Xray as the server when `XRAY_REF` names its binary: REALITY with
 //!   Vision, TLS with ws and gRPC, XHTTP packet-up, stream-up and stream-one.
+//!   A separate case transfers HTTPS over Vision with outer TLS fragmentation.
 //! - Against the reference sing-box as the server when `SING_BOX_REF` names its
 //!   binary: REALITY with Vision, TLS, ws and gRPC.
 //!
@@ -25,6 +26,10 @@ use core_tls::record::ContentType;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+#[allow(dead_code)]
+#[path = "support/https_fixture.rs"]
+mod https_fixture;
 
 const UUID_TEXT: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
 const UUID: [u8; 16] = [
@@ -698,6 +703,107 @@ fn xray_tls() -> Value {
     }]})
 }
 
+fn xray_reality_vision_config(port: u16, decoy: u16, private: &[u8; 32]) -> Value {
+    json!({
+        "log": {"loglevel": "error"},
+        "inbounds": [
+            {"listen": "127.0.0.1", "port": port, "protocol": "vless",
+             "settings": {"clients": [{"id": UUID_TEXT, "flow": "xtls-rprx-vision"}], "decryption": "none"},
+             "streamSettings": {"network": "raw", "security": "reality",
+                 "realitySettings": {"dest": format!("127.0.0.1:{decoy}"), "serverNames": ["localhost"],
+                     "privateKey": reality_private(private), "shortIds": [SHORT_ID]}}},
+            {"listen": "127.0.0.1", "port": decoy, "protocol": "vless",
+             "settings": {"clients": [{"id": UUID_TEXT}], "decryption": "none"},
+             "streamSettings": {"security": "tls", "tlsSettings": xray_tls()}}
+        ],
+        "outbounds": [{"protocol": "freedom",
+            "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}]
+    })
+}
+
+#[tokio::test]
+async fn https_over_reality_vision_with_fragmented_client_hello() {
+    let Some(bin) = std::env::var_os("XRAY_REF") else {
+        return;
+    };
+
+    let body: Vec<u8> = (0..64_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    let response = https_fixture::ok_response(&body);
+    let https = https_fixture::serve_https(https_fixture::VALID, response.clone()).await;
+    let target = SocketAddr::from((Ipv4Addr::LOCALHOST, https.port));
+    let ca = std::fs::read(https_fixture::CA_PATH).expect("read test CA");
+    let mut roots = core_tls::rustls::RootCertStore::empty();
+    let cert = rustls_pemfile::certs(&mut ca.as_slice())
+        .next()
+        .expect("test CA")
+        .expect("parse test CA");
+    roots.add(cert).expect("trust test CA");
+    let versions = [&core_tls::rustls::version::TLS13];
+    let tls = core_tls::rustls::ClientConfig::builder_with_protocol_versions(&versions)
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+
+    let private = [24u8; 32];
+    let port = free_port();
+    let decoy = free_port();
+    let _server = start_ref(
+        &bin.to_string_lossy(),
+        &xray_reality_vision_config(port, decoy, &private),
+    );
+    assert!(wait_listening(port).await, "Xray did not start");
+    assert!(wait_listening(decoy).await, "Xray decoy did not start");
+
+    let baseline = json!({
+        "type": "vless", "tag": "up", "server": "127.0.0.1", "server_port": port,
+        "uuid": UUID_TEXT, "flow": "xtls-rprx-vision",
+        "tls": {
+            "enabled": true, "server_name": "localhost",
+            "utls": {"enabled": true, "fingerprint": "chrome"},
+            "reality": {"enabled": true, "public_key": reality_public(&private), "short_id": SHORT_ID}
+        }
+    });
+    let mut native_fragment = baseline.clone();
+    native_fragment["tls"]["fragment"] = json!(true);
+    let mut finalmask = baseline.clone();
+    finalmask["finalmask"] = json!({"tcp": [
+        {"type": "fragment", "settings": {"packets": "tlshello", "length": "40", "delay": "0"}},
+        {"type": "fragment", "settings": {"packets": "1-1", "length": "120", "delay": "1"}}
+    ]});
+
+    // Both request and response span multiple inner TLS records.
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Test-Padding: {}\r\n\r\n",
+        "x".repeat(24_000)
+    );
+    for (label, outbound) in [
+        ("unfragmented", baseline),
+        ("native TLS fragmentation", native_fragment),
+        ("FinalMask tlshello and first-write chain", finalmask),
+    ] {
+        core_config::check_str(&json!({"outbounds": [outbound.clone()]}).to_string())
+            .unwrap_or_else(|e| panic!("{label}: invalid outbound: {e}"));
+        let (instance, proxy) = start_client(outbound).await;
+        let exchange = async {
+            let socket = socks_connect(proxy, target).await;
+            let name = core_tls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut stream = connector.connect(name, socket).await?;
+            stream.write_all(request.as_bytes()).await?;
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await?;
+            Ok::<_, std::io::Error>(received)
+        };
+        let received = tokio::time::timeout(Duration::from_secs(10), exchange)
+            .await
+            .unwrap_or_else(|_| panic!("{label}: HTTPS exchange timed out"))
+            .unwrap_or_else(|e| panic!("{label}: HTTPS exchange failed: {e}"));
+        assert!(received == response, "{label}: HTTPS response differs");
+        instance.shutdown();
+        eprintln!("{label}: HTTPS over Vision and REALITY passed");
+    }
+    assert_eq!(https.served(), 3);
+}
+
 #[tokio::test]
 async fn xudp_flow_recovers_after_xray_restart_with_reality_vision() {
     let Some(bin) = std::env::var_os("XRAY_REF") else {
@@ -707,21 +813,7 @@ async fn xudp_flow_recovers_after_xray_restart_with_reality_vision() {
     let port = free_port();
     let decoy = free_port();
     let private = [21u8; 32];
-    let peer = json!({
-        "log": {"loglevel": "error"},
-        "inbounds": [
-            {"listen":"127.0.0.1", "port":port, "protocol":"vless",
-             "settings":{"clients":[{"id":UUID_TEXT, "flow":"xtls-rprx-vision"}], "decryption":"none"},
-             "streamSettings":{"network":"raw", "security":"reality",
-                 "realitySettings":{"dest":format!("127.0.0.1:{decoy}"), "serverNames":["localhost"],
-                   "privateKey":reality_private(&private), "shortIds":[SHORT_ID]}}},
-            {"listen":"127.0.0.1", "port":decoy, "protocol":"vless",
-             "settings":{"clients":[{"id":UUID_TEXT}], "decryption":"none"},
-             "streamSettings":{"security":"tls", "tlsSettings":xray_tls()}}
-        ],
-        "outbounds":[{"protocol":"freedom",
-            "settings":{"finalRules":[{"action":"allow", "ip":["127.0.0.1/32"]}]}}]
-    });
+    let peer = xray_reality_vision_config(port, decoy, &private);
     let server = start_ref(&bin, &peer);
     assert!(wait_listening(port).await);
     // A regular imported TCP profile leaves packet_encoding at its default.

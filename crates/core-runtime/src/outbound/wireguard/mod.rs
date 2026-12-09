@@ -210,11 +210,29 @@ struct WgShared {
     wake: Arc<tokio::sync::Notify>,
 }
 
+#[derive(Debug)]
+struct WgTask {
+    shared: Arc<WgShared>,
+    stop: Option<oneshot::Sender<()>>,
+    stopped: oneshot::Receiver<()>,
+}
+
+pub(crate) struct PreparedWireGuardSockets {
+    ipv4: socket2::Socket,
+    ipv6: Option<socket2::Socket>,
+}
+
+#[derive(Debug, Default)]
+struct WgRuntime {
+    task: Option<WgTask>,
+    suspended: bool,
+}
+
 /// WireGuard endpoint outbound (see module docs).
 #[derive(Debug)]
 pub struct WireGuard {
     cfg: WgConfig,
-    shared: AsyncMutex<Option<Arc<WgShared>>>,
+    runtime: AsyncMutex<WgRuntime>,
 }
 
 impl WireGuard {
@@ -226,12 +244,9 @@ impl WireGuard {
         let routing_mark = match obj.get("routing_mark").filter(|v| !v.is_null()) {
             None => None,
             Some(value) => Some(
-                value
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("{at}.routing_mark: expected an unsigned 32-bit integer")
-                    })?,
+                core_config::validate::parse_outbound_routing_mark(value).ok_or_else(|| {
+                    anyhow::anyhow!("{at}.routing_mark: expected an unsigned 32-bit integer")
+                })?,
             ),
         };
         for f in IGNORED_FIELDS {
@@ -425,31 +440,67 @@ impl WireGuard {
                 udp_timeout,
                 awg,
             },
-            shared: AsyncMutex::new(None),
+            runtime: AsyncMutex::default(),
         })
     }
 
     async fn shared(&self) -> io::Result<Arc<WgShared>> {
-        let mut guard = self.shared.lock().await;
-        if let Some(shared) = guard.as_ref() {
-            return Ok(Arc::clone(shared));
+        let mut runtime = self.runtime.lock().await;
+        self.start_locked(&mut runtime, None)
+    }
+
+    /// Configure unbound sockets before handing over a fixed port.
+    pub(crate) fn prepare_listener_sockets(&self) -> io::Result<PreparedWireGuardSockets> {
+        let ipv4 = configure_network_udp(false, self.cfg.routing_mark)
+            .map_err(|error| self.listen_error(error))?;
+        let ipv6 = match configure_network_udp(true, self.cfg.routing_mark) {
+            Ok(socket) => Some(socket),
+            Err(error) if network_family_unavailable(&error) => None,
+            Err(error) => return Err(error),
+        };
+        Ok(PreparedWireGuardSockets { ipv4, ipv6 })
+    }
+
+    fn listen_error(&self, error: io::Error) -> io::Error {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "wireguard[{}]: bind udp port {}: {error}",
+                self.cfg.tag, self.cfg.listen_port
+            ),
+        )
+    }
+
+    fn start_locked(
+        &self,
+        runtime: &mut WgRuntime,
+        sockets: Option<PreparedWireGuardSockets>,
+    ) -> io::Result<Arc<WgShared>> {
+        if runtime.suspended {
+            return Err(io::Error::other(
+                "wireguard: endpoint was replaced during reload",
+            ));
         }
-        let sock =
-            bind_network_udp(false, self.cfg.listen_port, self.cfg.routing_mark).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!(
-                        "wireguard[{}]: bind udp port {}: {e}",
-                        self.cfg.tag, self.cfg.listen_port
-                    ),
-                )
-            })?;
+        if let Some(task) = &runtime.task {
+            return Ok(Arc::clone(&task.shared));
+        }
+        let sockets = match sockets {
+            Some(sockets) => sockets,
+            None => self.prepare_listener_sockets()?,
+        };
+        let sock = bind_network_udp(sockets.ipv4, false, self.cfg.listen_port)
+            .map_err(|error| self.listen_error(error))?;
         crate::outbound::quic::size_network_udp_buffers(socket2::SockRef::from(&sock));
-        let sock_v6 = match bind_network_udp(true, self.cfg.listen_port, self.cfg.routing_mark) {
-            Ok(s) => {
+        let sock_v6 = match sockets
+            .ipv6
+            .map(|socket| bind_network_udp(socket, true, self.cfg.listen_port))
+            .transpose()
+        {
+            Ok(Some(s)) => {
                 crate::outbound::quic::size_network_udp_buffers(socket2::SockRef::from(&s));
                 Some(Arc::new(s))
             }
+            Ok(None) => None,
             Err(error) if network_family_unavailable(&error) => None,
             Err(error) => return Err(error),
         };
@@ -460,6 +511,8 @@ impl WireGuard {
             ));
         }
         let (tx, rx) = mpsc::channel(CMD_QUEUE);
+        let (stop, stop_signal) = oneshot::channel();
+        let (finished, stopped) = oneshot::channel();
         let wake = Arc::new(tokio::sync::Notify::new());
         let receive_feedback = (handoff::adaptive_enabled(
             self.cfg.awg.is_some(),
@@ -486,7 +539,14 @@ impl WireGuard {
         });
         let cfg = Arc::new(self.cfg.clone());
         let task = async move {
-            if let Err(e) = run(
+            // A dropped endpoint can still have live flows. Only an explicit
+            // stop request interrupts those flows and releases the sockets.
+            let stop_requested = async {
+                if stop_signal.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let engine = run(
                 cfg,
                 Arc::new(sock),
                 sock_v6,
@@ -494,11 +554,16 @@ impl WireGuard {
                 wake,
                 receive_feedback,
                 threaded_upload,
-            )
-            .await
-            {
+            );
+            let result = tokio::select! {
+                biased;
+                _ = stop_requested => Ok(()),
+                result = engine => result,
+            };
+            if let Err(e) = result {
                 logging::error(format_args!("wireguard stack exited: {e}"));
             }
+            let _ = finished.send(());
         };
         if threaded_upload {
             std::thread::Builder::new()
@@ -507,8 +572,43 @@ impl WireGuard {
         } else {
             tokio::spawn(task);
         }
-        *guard = Some(Arc::clone(&shared));
+        runtime.task = Some(WgTask {
+            shared: Arc::clone(&shared),
+            stop: Some(stop),
+            stopped,
+        });
         Ok(shared)
+    }
+
+    pub(crate) fn listen_port(&self) -> u16 {
+        self.cfg.listen_port
+    }
+
+    pub(crate) async fn suspend_listener(&self) {
+        let mut runtime = self.runtime.lock().await;
+        runtime.suspended = true;
+        Self::stop_locked(&mut runtime).await;
+    }
+
+    async fn stop_locked(runtime: &mut WgRuntime) {
+        if let Some(task) = &mut runtime.task {
+            if let Some(stop) = task.stop.take() {
+                let _ = stop.send(());
+            }
+            let _ = (&mut task.stopped).await;
+            runtime.task = None;
+        }
+    }
+
+    pub(crate) async fn restore_listener(&self) -> io::Result<()> {
+        let mut runtime = self.runtime.lock().await;
+        if runtime.suspended {
+            // The original stop may have been cancelled while awaiting exit.
+            Self::stop_locked(&mut runtime).await;
+            runtime.suspended = false;
+            self.start_locked(&mut runtime, None)?;
+        }
+        Ok(())
     }
 
     pub async fn start_listen(&self) -> io::Result<()> {
@@ -516,6 +616,14 @@ impl WireGuard {
             let _ = self.shared().await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn start_prepared_listener(
+        &self,
+        sockets: PreparedWireGuardSockets,
+    ) -> io::Result<()> {
+        let mut runtime = self.runtime.lock().await;
+        self.start_locked(&mut runtime, Some(sockets)).map(|_| ())
     }
 
     pub async fn connect(&self, target: &Target) -> io::Result<AnyStream> {
@@ -880,7 +988,7 @@ fn network_family_unavailable(error: &io::Error) -> bool {
     )
 }
 
-fn bind_network_udp(ipv6: bool, port: u16, mark: Option<u32>) -> io::Result<UdpSocket> {
+fn configure_network_udp(ipv6: bool, mark: Option<u32>) -> io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(
         if ipv6 {
             socket2::Domain::IPV6
@@ -895,6 +1003,10 @@ fn bind_network_udp(ipv6: bool, port: u16, mark: Option<u32>) -> io::Result<UdpS
     }
     crate::outbound::dial::apply_transport_mark(socket2::SockRef::from(&socket), mark)?;
     socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+fn bind_network_udp(socket: socket2::Socket, ipv6: bool, port: u16) -> io::Result<UdpSocket> {
     let address = if ipv6 {
         SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)
     } else {
@@ -2771,8 +2883,8 @@ async fn resolve_host(host: &str, port: u16) -> io::Result<SocketAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
     }
-    if let Some(dns) = crate::dns::current() {
-        let addrs = match crate::dns::default_domain_resolver() {
+    if let Some((dns, resolver)) = crate::dns::current_policy() {
+        let addrs = match resolver {
             Some(tag) => dns.resolve_via(&tag, host).await?,
             None => dns.resolve(host).await?,
         };
@@ -3831,6 +3943,7 @@ mod tests {
     fn routing_mark_is_validated_for_wireguard_and_awg() {
         for extra in [
             json!({"routing_mark": 0x0a000000}),
+            json!({"routing_mark": "167772160"}),
             json!({"routing_mark": 0x0a000000,"jc":4}),
         ] {
             let wg = WireGuard::build(&wg_obj(extra), "endpoints[0]").unwrap();
@@ -3843,13 +3956,73 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reload_preflights_every_same_port_replacement_before_stopping_listeners() {
+        use crate::route::{Outbound, Router};
+
+        let reservations = [
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        ];
+        let ports = reservations
+            .each_ref()
+            .map(|socket| socket.local_addr().unwrap().port());
+        drop(reservations);
+        let root = json!({"endpoints": [
+            wg_obj(json!({"tag":"first","listen_port":ports[0],"peers":[]})),
+            wg_obj(json!({"tag":"second","listen_port":ports[1],"peers":[]}))
+        ]});
+        let router = Router::new(&root).unwrap();
+        router.start_endpoints().await.unwrap();
+        let old = router.inner();
+        let existing = |index: usize| match &old.outbounds[index] {
+            Outbound::WireGuard(endpoint) => endpoint,
+            _ => panic!("expected WireGuard endpoint"),
+        };
+        let first = existing(0).shared().await.unwrap();
+        let second = existing(1).shared().await.unwrap();
+
+        let mut next = root.clone();
+        next["endpoints"][0]["mtu"] = json!(1300);
+        next["endpoints"][1]["routing_mark"] = json!(1);
+        let next = Router::prepare(&next, &router, false).unwrap();
+        let mut reload = router.prepare_endpoint_reload().await;
+        let mut seen = Vec::new();
+        let error = reload
+            .start_with_preflight(&old, &next.inner(), |endpoint| {
+                seen.push(endpoint.listen_port());
+                if endpoint.listen_port() == ports[1] {
+                    // Same error as a permission failure applying SO_MARK,
+                    // without relying on what capabilities the tests have.
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "socket option",
+                    ));
+                }
+                endpoint.prepare_listener_sockets()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(seen, ports);
+        assert!(Arc::ptr_eq(&first, &existing(0).shared().await.unwrap()));
+        assert!(Arc::ptr_eq(&second, &existing(1).shared().await.unwrap()));
+        for port in ports {
+            assert!(std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+        }
+        drop(reload);
+        router.stop_runtime().await;
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn routing_mark_reaches_both_network_socket_families() {
         let mut sockets = Vec::new();
         let mut port = 0;
         for ipv6 in [false, true] {
-            let socket = match bind_network_udp(ipv6, port, Some(0x0a000000)) {
+            let socket = match configure_network_udp(ipv6, Some(0x0a000000))
+                .and_then(|socket| bind_network_udp(socket, ipv6, port))
+            {
                 Ok(socket) => socket,
                 Err(error) => {
                     if error.kind() == io::ErrorKind::PermissionDenied

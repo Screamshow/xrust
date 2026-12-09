@@ -1,7 +1,7 @@
 //! Memory-Mapped Rule-Sets (TSRS) and Incremental Delta Updates (TDLT).
 //!
-//! Provides zero-RAM rule matching by memory-mapping binary rule databases via `mmap(2)`
-//! and applying small incremental diffs (50–300 KB) without re-downloading or re-parsing 40–80 MB files.
+//! Matches against memory-mapped rule tables and applies incremental diffs
+//! without re-downloading the source rules.
 
 pub mod compiler;
 pub mod delta;
@@ -43,6 +43,7 @@ impl MmapMode {
 pub struct MmapRuleSet {
     buffer: MmapBuffer,
     path: Option<PathBuf>,
+    port_max_ends: Box<[u16]>,
 }
 
 impl std::fmt::Debug for MmapRuleSet {
@@ -78,15 +79,17 @@ impl MmapRuleSet {
         } else {
             MmapBuffer::from_file(file)?
         };
-        if MmapView::parse(&buffer).is_none() {
-            return Err(std::io::Error::new(
+        let view = MmapView::parse(&buffer).ok_or_else(|| {
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "invalid TSRS binary rule-set header",
-            ));
-        }
+            )
+        })?;
+        let port_max_ends = view.build_port_max_ends();
         Ok(Self {
             buffer,
             path: Some(path.to_owned()),
+            port_max_ends,
         })
     }
 
@@ -95,14 +98,20 @@ impl MmapRuleSet {
         // validate the page-aligned copy: the caller's slice may sit at any
         // address, and `view` parses the copy anyway
         let buffer = MmapBuffer::from_bytes(bytes);
-        let _ = MmapView::parse(&buffer)?;
-        Some(Self { buffer, path: None })
+        let port_max_ends = MmapView::parse(&buffer)?.build_port_max_ends();
+        Some(Self {
+            buffer,
+            path: None,
+            port_max_ends,
+        })
     }
 
     /// View into the parsed tables.
     #[inline]
     pub fn view(&self) -> MmapView<'_> {
-        MmapView::parse(&self.buffer).expect("already validated during creation")
+        let mut view = MmapView::parse(&self.buffer).expect("already validated during creation");
+        view.port_max_ends = Some(&self.port_max_ends);
+        view
     }
 
     #[inline]
@@ -158,8 +167,9 @@ mod tests {
         // 2. Suffix
         assert!(view.matches_domain("www.google.com"));
         assert!(view.matches_domain("mail.google.com"));
-        assert!(view.matches_domain("google.com"));
+        assert!(!view.matches_domain("google.com"));
         assert!(view.matches_domain("sub.cloudflare.com"));
+        assert!(view.matches_domain("cloudflare.com"));
         assert!(!view.matches_domain("notgoogle.com"));
 
         // 3. Keyword
@@ -185,8 +195,10 @@ mod tests {
     fn test_tsrs_incremental_delta_patch() {
         let mut compiler1 = RuleSetCompiler::new();
         compiler1.add_domain("alpha.com");
-        compiler1.add_suffix("beta.com");
+        compiler1.add_suffix(".beta.com"); // historical inputs lost the dot
         compiler1.add_cidr("1.1.1.0/24");
+        compiler1.add_port_range(100, 200);
+        compiler1.add_port_range(120, 130);
         let base_bytes = compiler1.finish();
         let base_hash = sha256_digest(&base_bytes);
 
@@ -194,8 +206,10 @@ mod tests {
         let mut compiler2 = RuleSetCompiler::new();
         compiler2.add_domain("gamma.com"); // added
         compiler2.add_suffix("beta.com"); // kept
+        compiler2.add_suffix("delta.example");
         compiler2.add_cidr("1.1.1.0/24"); // kept
         compiler2.add_cidr("8.8.8.8/32"); // added
+        compiler2.add_port_range(100, 200); // the nested range is removed
         let target_bytes = compiler2.finish();
         let target_hash = sha256_digest(&target_bytes);
 
@@ -204,7 +218,11 @@ mod tests {
         delta_builder.del_domain("alpha.com");
         delta_builder.add_domain("gamma.com");
         delta_builder.add_cidr("8.8.8.8/32");
-        let delta_bytes = delta_builder.finish();
+        delta_builder.add_suffix(".delta.example");
+        let mut delta_bytes = delta_builder.finish();
+        delta_bytes.push(super::delta::OP_DEL_PORT);
+        delta_bytes.extend_from_slice(&120u16.to_le_bytes());
+        delta_bytes.extend_from_slice(&130u16.to_le_bytes());
 
         // Apply delta
         let patched_bytes = apply_delta(&base_bytes, &delta_bytes).expect("apply delta");
@@ -225,10 +243,61 @@ mod tests {
             view.matches_domain("sub.beta.com"),
             "beta.com should be kept"
         );
+        assert!(view.matches_domain("beta.com"));
+        assert!(view.matches_domain("delta.example"));
+        assert!(view.matches_port(150));
         assert!(
             view.matches_ip("8.8.8.8".parse().unwrap()),
             "8.8.8.8 should be added"
         );
+    }
+
+    #[test]
+    fn legacy_ranges_are_matched_without_rewriting_the_image() {
+        let mut compiler = RuleSetCompiler::new();
+        compiler.add_port_range(100, 200);
+        compiler.add_port_range(120, 130);
+        compiler.add_port_range(210, 220);
+        let bytes = compiler.finish();
+        let set = MmapRuleSet::from_bytes(&bytes).unwrap();
+        assert_eq!(set.raw_bytes(), bytes.as_slice());
+        assert_eq!(set.view().dest_ports.len(), 3);
+
+        for view in [MmapView::parse(set.raw_bytes()).unwrap(), set.view()] {
+            for (port, expected) in [
+                (99, false),
+                (130, true),
+                (200, true),
+                (201, false),
+                (210, true),
+            ] {
+                assert_eq!(view.matches_port(port), expected, "port {port}");
+            }
+        }
+    }
+
+    #[test]
+    fn delta_preserves_literal_strings_in_the_base() {
+        let base = RuleSetCompiler::new()
+            .compile(&[json!({"domain_suffix": [".example.com"], "domain": ["UPPER.com"]})])
+            .unwrap();
+        let target = RuleSetCompiler::new()
+            .compile(&[json!({
+                "domain_suffix": [".example.com"],
+                "domain": ["UPPER.com", "new.com"]
+            })])
+            .unwrap();
+        let mut delta = DeltaBuilder::new(sha256_digest(&base), sha256_digest(&target));
+        delta.add_domain("new.com");
+        let patched = apply_delta(&base, &delta.finish()).unwrap();
+        assert_eq!(patched, target);
+
+        let set = MmapRuleSet::from_bytes(&patched).unwrap();
+        let view = set.view();
+        assert!(view.matches_domain("new.com"));
+        assert!(view.matches_domain("sub.example.com"));
+        assert!(!view.matches_domain("example.com"));
+        assert!(!view.matches_domain("upper.com"));
     }
 
     /// CQ-04: every table starts on its entry type's alignment. An
