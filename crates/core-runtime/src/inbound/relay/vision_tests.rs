@@ -4,7 +4,9 @@
 //! outer TLS one record at a time, so it knows exactly where TLS ends and
 //! the raw bytes begin, in both directions.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -373,8 +375,8 @@ async fn run(
         up,
         down,
         close,
-        client_app_data(),
-        usize::MAX,
+        (client_app_data(), usize::MAX),
+        super::splice,
     )
     .await
 }
@@ -385,8 +387,8 @@ async fn run_with_flight(
     up: Vec<u8>,
     down: Vec<u8>,
     close: Close,
-    flight: Vec<u8>,
-    fragment: usize,
+    (flight, fragment): (Vec<u8>, usize),
+    splice_io: impl FnMut(RawFd, RawFd, usize) -> io::Result<usize> + Send + 'static,
 ) -> (u8, bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
@@ -406,11 +408,12 @@ async fn run_with_flight(
     let id = tracker.id().to_string();
     let relay = tokio::spawn(async move {
         let mut relay_client = relay_client;
-        let result = super::relay_vision(
+        let result = super::relay_vision_with_splice(
             &mut relay_client,
             &mut upstream,
             Some(&tracker),
             &super::HalfOpen::default(),
+            splice_io,
         )
         .await;
         let counted = clash_state::snapshot()
@@ -495,8 +498,8 @@ async fn large_fragmented_inner_record_switches_only_after_the_final_outer_frame
             pattern(1024 * 1024 + 7, 18),
             pattern(1024 * 1024 + 9, 19),
             Close::Fin,
-            flight,
-            fragment,
+            (flight, fragment),
+            super::splice,
         )
         .await;
         assert_eq!(command, DIRECT, "inner fragment size {fragment}");
@@ -519,6 +522,61 @@ async fn a_direct_download_moves_to_the_kernel_with_every_byte_in_order() {
         "the client goes Direct on its own side too"
     );
     assert!(spliced, "the Direct download must leave userspace");
+}
+
+#[tokio::test]
+async fn direct_download_falls_back_when_splice_rejects_the_source() {
+    let injected = Arc::new(AtomicBool::new(false));
+    let failed = Arc::clone(&injected);
+    let (command, _) = run_with_flight(
+        [3, 4],
+        true,
+        pattern(128 * 1024 + 3, 21),
+        pattern(512 * 1024 + 5, 22),
+        Close::Fin,
+        (client_app_data(), usize::MAX),
+        move |_, _, _| {
+            failed.store(true, Ordering::Relaxed);
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        },
+    )
+    .await;
+    assert_eq!(command, DIRECT);
+    assert!(injected.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn direct_download_drains_the_pipe_when_splice_rejects_a_short_write_retry() {
+    let injected = Arc::new(AtomicBool::new(false));
+    let failed = Arc::clone(&injected);
+    let mut source = None;
+    let mut wrote_partial = false;
+    let (command, _) = run_with_flight(
+        [3, 4],
+        true,
+        pattern(128 * 1024 + 3, 23),
+        pattern(512 * 1024 + 5, 24),
+        Close::Fin,
+        (client_app_data(), usize::MAX),
+        move |from, to, len| {
+            if from == *source.get_or_insert(from) {
+                return super::splice(from, to, len);
+            }
+            if wrote_partial {
+                failed.store(true, Ordering::Relaxed);
+                return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+            }
+            if len <= 1 {
+                return super::splice(from, to, len);
+            }
+            let moved = super::splice(from, to, len.min(257).min(len - 1))?;
+            wrote_partial = moved > 0;
+            Ok(moved)
+        },
+    )
+    .await;
+    assert_eq!(command, DIRECT);
+    assert!(injected.load(Ordering::Relaxed));
 }
 
 #[tokio::test]
