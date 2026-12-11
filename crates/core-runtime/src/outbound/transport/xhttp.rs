@@ -19,7 +19,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll, Waker, ready};
 
 use bytes::{Bytes, BytesMut};
 use serde_json::{Map, Value};
@@ -909,7 +909,7 @@ impl XhttpConfig {
                 None,
                 true,
             )?;
-            return lease.open(request, xhttp_h3::Mode::Duplex).await;
+            return lease.open(request, xhttp_h3::Mode::Duplex, None).await;
         }
         let mut session = SplitConn::new(self);
         self.open_h3_download(&mut session, &lease, &authority)
@@ -938,7 +938,7 @@ impl XhttpConfig {
             None,
             false,
         )?;
-        let mut io = lease.open(request, xhttp_h3::Mode::Download).await?;
+        let mut io = lease.open(request, xhttp_h3::Mode::Download, None).await?;
         let (tx, rx) = mpsc::channel(4);
         session.dl = rx;
         session.dl_task = Some(tokio::spawn(async move {
@@ -978,8 +978,11 @@ impl XhttpConfig {
                 None,
                 true,
             )?;
-            let io = lease.open(request, xhttp_h3::Mode::Upload).await?;
-            session.up = Up::H3(io);
+            let failure = Failure::default();
+            let io = lease
+                .open(request, xhttp_h3::Mode::Upload, Some(failure.clone()))
+                .await?;
+            session.up = Up::H3 { io, failure };
         } else {
             session.spawn_packets_up(PostWriter {
                 cfg: self.clone(),
@@ -1272,26 +1275,60 @@ impl XhttpConfig {
     }
 }
 
-/// What an upload request's response said, once the task behind it has seen it.
-///
-/// The error lives behind a lock rather than in the write path because it
-/// arrives on somebody else's task. Failure is terminal and remains visible
-/// to later writes and flushes.
+/// A terminal upload error can arrive while either split half is waiting.
 #[derive(Clone, Default)]
-struct Failure(std::sync::Arc<std::sync::Mutex<Option<io::Error>>>);
+pub(super) struct Failure(std::sync::Arc<std::sync::Mutex<FailureState>>);
+
+#[derive(Default)]
+struct FailureState {
+    error: Option<io::Error>,
+    reader: Option<Waker>,
+    writer: Option<Waker>,
+}
+
+enum FailureWaiter {
+    Reader,
+    Writer,
+}
 
 impl Failure {
-    fn set(&self, e: io::Error) {
-        if let Ok(mut slot) = self.0.lock() {
-            *slot = Some(e);
+    pub(super) fn set(&self, error: io::Error) {
+        let (reader, writer) = {
+            let Ok(mut state) = self.0.lock() else {
+                return;
+            };
+            if state.error.is_some() {
+                return;
+            }
+            state.error = Some(error);
+            (state.reader.take(), state.writer.take())
+        };
+        for waker in [reader, writer].into_iter().flatten() {
+            waker.wake();
         }
     }
 
     fn error(&self) -> Option<io::Error> {
-        self.0.lock().ok().and_then(|slot| {
-            slot.as_ref()
-                .map(|error| io::Error::new(error.kind(), error.to_string()))
-        })
+        let state = self.0.lock().ok()?;
+        state
+            .error
+            .as_ref()
+            .map(|error| io::Error::new(error.kind(), error.to_string()))
+    }
+
+    fn watch(&self, cx: &Context<'_>, waiter: FailureWaiter) -> Option<io::Error> {
+        let mut state = self.0.lock().ok()?;
+        if let Some(error) = &state.error {
+            return Some(io::Error::new(error.kind(), error.to_string()));
+        }
+        let slot = match waiter {
+            FailureWaiter::Reader => &mut state.reader,
+            FailureWaiter::Writer => &mut state.writer,
+        };
+        if slot.as_ref().is_none_or(|old| !old.will_wake(cx.waker())) {
+            *slot = Some(cx.waker().clone());
+        }
+        None
     }
 }
 
@@ -1784,9 +1821,25 @@ enum Up {
     Stream(Box<StreamUp>),
     H2Stream(Box<H2StreamUp>),
     #[cfg(not(feature = "forkop-client-lite"))]
-    H3(AnyStream),
+    H3 {
+        io: AnyStream,
+        failure: Failure,
+    },
     Packets(Box<PacketsUp>),
     None,
+}
+
+impl Up {
+    fn failure(&self) -> Option<&Failure> {
+        match self {
+            Self::Stream(state) => Some(&state.failure),
+            Self::H2Stream(state) => Some(&state.failure),
+            Self::Packets(state) => Some(&state.failure),
+            #[cfg(not(feature = "forkop-client-lite"))]
+            Self::H3 { failure, .. } => Some(failure),
+            Self::None => None,
+        }
+    }
 }
 
 impl SplitConn {
@@ -1856,6 +1909,26 @@ impl SplitConn {
         self.half_closed = None;
     }
 
+    fn serve_pending(&mut self, out: &mut ReadBuf<'_>, limit: usize) -> usize {
+        let n = self.pending.len().min(out.remaining()).min(limit);
+        out.put_slice(&self.pending[..n]);
+        bytes::Buf::advance(&mut self.pending, n);
+        n
+    }
+
+    fn finish_read_with_error(
+        &mut self,
+        out: &mut ReadBuf<'_>,
+        error: io::Error,
+    ) -> Poll<io::Result<()>> {
+        self.finish();
+        if self.serve_pending(out, usize::MAX) == 0 {
+            return Poll::Ready(Err(error));
+        }
+        self.dl_error = Some(error);
+        Poll::Ready(Ok(()))
+    }
+
     /// Read GET headers concurrently with upload; a server may await the
     /// first VLESS payload before answering the download request.
     fn spawn_download_stream(&mut self, mut io: AnyStream, gzip: bool) {
@@ -1909,8 +1982,8 @@ impl SplitConn {
 
     /// The upload request's response when nothing comes back through it, which
     /// is stream-up: the download has a connection of its own, so this response
-    /// only says whether the server took the request. Drain it and keep a
-    /// failure for the next write.
+    /// only says whether the server took the request. A rejection terminates
+    /// the upload and wakes any reader awaiting its reply on the download.
     fn spawn_upload_ack(&mut self, response: h1io::Response, failure: Failure) {
         if let Some(old) = self.ack_task.take() {
             old.abort();
@@ -2004,8 +2077,12 @@ impl AsyncRead for XhttpConn {
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if let Some(e) = split.dl_error.take() {
-            return Poll::Ready(Err(e));
+        if let Some(error) = split.dl_error.take() {
+            if split.serve_pending(out, usize::MAX) != 0 {
+                split.dl_error = Some(error);
+                return Poll::Ready(Ok(()));
+            }
+            return Poll::Ready(Err(error));
         }
         // Fill the buffer from the chunks already queued; whatever ends the
         // download after some data waits for the next read.
@@ -2014,24 +2091,25 @@ impl AsyncRead for XhttpConn {
             let credit_ready = match &mut split.direct_h2 {
                 Some(download) => match download.poll_credit(cx) {
                     Poll::Ready(Ok(())) => true,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Err(error)) => return split.finish_read_with_error(out, error),
                     Poll::Pending => false,
                 },
                 None => true,
             };
             if credit_ready && !split.pending.is_empty() {
-                let mut n = out.remaining().min(split.pending.len());
-                if split.direct_h2.is_some() {
-                    n = n.min(8192);
-                }
-                out.put_slice(&split.pending[..n]);
-                bytes::Buf::advance(&mut split.pending, n);
+                let limit = if split.direct_h2.is_some() {
+                    8192
+                } else {
+                    usize::MAX
+                };
+                let n = split.serve_pending(out, limit);
                 filled = true;
                 if let Some(download) = &mut split.direct_h2 {
                     if download.gzip.is_none() {
                         download.credit_due = n;
-                        if let Poll::Ready(Err(e)) = download.poll_credit(cx) {
-                            split.dl_error = Some(e);
+                        if let Poll::Ready(Err(error)) = download.poll_credit(cx) {
+                            split.finish();
+                            split.dl_error = Some(error);
                         }
                     }
                     // A full control queue stalls the NEXT read, never bytes
@@ -2065,6 +2143,15 @@ impl AsyncRead for XhttpConn {
                 Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Pending if filled => return Poll::Ready(Ok(())),
                 Poll::Pending => {
+                    if let Some(error) = split
+                        .up
+                        .failure()
+                        .and_then(|failure| failure.watch(cx, FailureWaiter::Reader))
+                    {
+                        // The failed upload can no longer produce a reply.
+                        // Deliver any retained bytes even if H2 credit was blocked.
+                        return split.finish_read_with_error(out, error);
+                    }
                     let Some(idle) = &mut split.half_closed else {
                         if !split
                             .read_waker
@@ -2099,27 +2186,19 @@ impl AsyncWrite for XhttpConn {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let split = &mut *self.split;
+        if let Some(error) = split
+            .up
+            .failure()
+            .and_then(|failure| failure.watch(cx, FailureWaiter::Writer))
+        {
+            return Poll::Ready(Err(error));
+        }
         match &mut split.up {
-            Up::Stream(state) => {
-                // a refused upload POST is reported here, not on the write that
-                // was already in flight when the answer came back
-                if let Some(e) = state.failure.error() {
-                    return Poll::Ready(Err(e));
-                }
-                Pin::new(&mut state.io).poll_write(cx, buf)
-            }
-            Up::H2Stream(state) => {
-                if let Some(e) = state.failure.error() {
-                    return Poll::Ready(Err(e));
-                }
-                Pin::new(&mut state.io).poll_write(cx, buf)
-            }
+            Up::Stream(state) => Pin::new(&mut state.io).poll_write(cx, buf),
+            Up::H2Stream(state) => Pin::new(&mut state.io).poll_write(cx, buf),
             #[cfg(not(feature = "forkop-client-lite"))]
-            Up::H3(io) => Pin::new(io).poll_write(cx, buf),
+            Up::H3 { io, .. } => Pin::new(io).poll_write(cx, buf),
             Up::Packets(state) => {
-                if let Some(e) = state.failure.error() {
-                    return Poll::Ready(Err(e));
-                }
                 let res = Pin::new(&mut state.io).poll_write(cx, buf);
                 if let Poll::Ready(Ok(n)) = &res {
                     state
@@ -2134,25 +2213,19 @@ impl AsyncWrite for XhttpConn {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let split = &mut *self.split;
+        if let Some(error) = split
+            .up
+            .failure()
+            .and_then(|failure| failure.watch(cx, FailureWaiter::Writer))
+        {
+            return Poll::Ready(Err(error));
+        }
         match &mut split.up {
-            Up::Stream(state) => {
-                if let Some(e) = state.failure.error() {
-                    return Poll::Ready(Err(e));
-                }
-                Pin::new(&mut state.io).poll_flush(cx)
-            }
-            Up::H2Stream(state) => {
-                if let Some(e) = state.failure.error() {
-                    return Poll::Ready(Err(e));
-                }
-                Pin::new(&mut state.io).poll_flush(cx)
-            }
+            Up::Stream(state) => Pin::new(&mut state.io).poll_flush(cx),
+            Up::H2Stream(state) => Pin::new(&mut state.io).poll_flush(cx),
             #[cfg(not(feature = "forkop-client-lite"))]
-            Up::H3(io) => Pin::new(io).poll_flush(cx),
+            Up::H3 { io, .. } => Pin::new(io).poll_flush(cx),
             Up::Packets(state) => {
-                if let Some(e) = state.failure.error() {
-                    return Poll::Ready(Err(e));
-                }
                 let written = state
                     .bytes_written
                     .load(std::sync::atomic::Ordering::Relaxed);
@@ -2206,21 +2279,22 @@ impl AsyncWrite for XhttpConn {
             ready!(self.as_mut().poll_flush(cx))?;
         }
         let split = &mut *self.split;
+        if let Some(error) = split
+            .up
+            .failure()
+            .and_then(|failure| failure.watch(cx, FailureWaiter::Writer))
+        {
+            return Poll::Ready(Err(error));
+        }
         match &mut split.up {
             Up::Stream(state) => {
-                if let Some(e) = state.failure.error() {
-                    return Poll::Ready(Err(e));
-                }
                 ready!(Pin::new(&mut state.io).poll_shutdown(cx))?;
             }
             Up::H2Stream(state) => {
-                if let Some(e) = state.failure.error() {
-                    return Poll::Ready(Err(e));
-                }
                 ready!(Pin::new(&mut state.io).poll_shutdown(cx))?;
             }
             #[cfg(not(feature = "forkop-client-lite"))]
-            Up::H3(io) => ready!(Pin::new(io).poll_shutdown(cx))?,
+            Up::H3 { io, .. } => ready!(Pin::new(io).poll_shutdown(cx))?,
             Up::Packets(state) => {
                 ready!(Pin::new(&mut state.io).poll_shutdown(cx))?;
                 // Nothing on the wire says the upload ended, so the download
@@ -2995,6 +3069,85 @@ mod tests {
             assert_eq!(result.is_err(), fail);
         }
     }
+
+    #[test]
+    fn terminal_upload_failure_wakes_both_halves() {
+        #[derive(Default)]
+        struct WakeCount(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for WakeCount {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        let failure = Failure::default();
+        let read = std::sync::Arc::new(WakeCount::default());
+        let write = std::sync::Arc::new(WakeCount::default());
+        let read_waker = Waker::from(read.clone());
+        let write_waker = Waker::from(write.clone());
+        assert!(
+            failure
+                .watch(&Context::from_waker(&read_waker), FailureWaiter::Reader)
+                .is_none()
+        );
+        assert!(
+            failure
+                .watch(&Context::from_waker(&write_waker), FailureWaiter::Writer)
+                .is_none()
+        );
+        failure.set(io::Error::other("upload refused"));
+        assert_eq!(read.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(write.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            failure
+                .watch(&Context::from_waker(&read_waker), FailureWaiter::Reader)
+                .unwrap()
+                .to_string(),
+            "upload refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_failure_preserves_pending_download_bytes_and_clean_eof() {
+        for clean_eof in [false, true] {
+            let config = cfg(json!({"mode":"packet-up"}));
+            let mut split = SplitConn::new(&config);
+            let (io, _upload_peer) = tokio::io::duplex(1);
+            let (download_peer, dl) = mpsc::channel(1);
+            split.dl = dl;
+            split.pending = Bytes::from_static(b"tail");
+            let failure = Failure::default();
+            failure.set(io::Error::other("upload refused"));
+            split.up = Up::Packets(Box::new(PacketsUp {
+                io,
+                failure,
+                bytes_written: std::sync::Arc::default(),
+                bytes_flushed: std::sync::Arc::default(),
+                flush_notify: std::sync::Arc::default(),
+                flush_wait: None,
+                task: tokio::spawn(async {}),
+            }));
+            let _download_peer = (!clean_eof).then_some(download_peer);
+            let mut connection = XhttpConn {
+                split: Box::new(split),
+            };
+            let mut buf = [0; 2];
+            connection.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ta");
+            connection.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"il");
+            let end =
+                tokio::time::timeout(std::time::Duration::from_secs(1), connection.read(&mut buf))
+                    .await
+                    .expect("drained download must report EOF or the upload rejection");
+            if clean_eof {
+                assert_eq!(end.unwrap(), 0);
+            } else {
+                assert_eq!(end.unwrap_err().to_string(), "upload refused");
+            }
+        }
+    }
+
     const TEST_PERIOD: std::time::Duration = std::time::Duration::from_millis(200);
     const TEST_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(600);
 
@@ -4104,7 +4257,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn packet_up_keeps_rejected_post_visible_to_later_flush() {
+    async fn packet_up_rejected_post_wakes_pending_read_and_later_flush_fails() {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             let (download, _get_peer) = tokio::io::duplex(65536);
             let (post_tx, mut post_rx) = mpsc::unbounded_channel();
@@ -4127,9 +4280,21 @@ mod tests {
             let mut data = [0; 4];
             post.read_exact(&mut data).await.unwrap();
             assert_eq!(&data, b"ping");
+            let mut byte = [0];
+            let mut read = Box::pin(connection.read(&mut byte));
+            std::future::poll_fn(|cx| {
+                assert!(read.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
             post.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 .await
                 .unwrap();
+            let error = tokio::time::timeout(std::time::Duration::from_secs(1), read)
+                .await
+                .expect("rejected POST must wake the download reader")
+                .unwrap_err();
+            assert!(error.to_string().contains("403"));
             for _ in 0..2 {
                 let error =
                     tokio::time::timeout(std::time::Duration::from_millis(500), connection.flush())
@@ -4141,6 +4306,58 @@ mod tests {
         })
         .await
         .expect("POST setup must complete");
+    }
+
+    #[tokio::test]
+    async fn h2_stream_up_rejected_post_wakes_a_pending_get_reader() {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let (client, peer) = tokio::io::duplex(65536);
+            let (reject, rejected) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let mut h2 = h2::server::handshake(peer).await.unwrap();
+                let (request, _get_response) = h2.accept().await.unwrap().unwrap();
+                assert_eq!(request.method(), http::Method::GET);
+                let (request, mut post) = h2.accept().await.unwrap().unwrap();
+                assert_eq!(request.method(), http::Method::POST);
+                let post_reply = async move {
+                    let mut body = request.into_body();
+                    let data = body.data().await.unwrap().unwrap();
+                    assert_eq!(&data[..], b"ping");
+                    rejected.await.unwrap();
+                    let reply = http::Response::builder().status(403).body(()).unwrap();
+                    let _send = post.send_response(reply, true).unwrap();
+                    std::future::pending::<()>().await;
+                };
+                tokio::join!(post_reply, async { while h2.accept().await.is_some() {} });
+            });
+            let config = cfg(json!({"mode":"stream-up"}));
+            let mut connection = super::connect(
+                Box::new(client),
+                true,
+                true,
+                "srv",
+                443,
+                &config,
+                no_h1_dialer(),
+            )
+            .await
+            .unwrap();
+            connection.write_all(b"ping").await.unwrap();
+            connection.flush().await.unwrap();
+            let mut byte = [0];
+            let mut read = Box::pin(connection.read(&mut byte));
+            std::future::poll_fn(|cx| {
+                assert!(read.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            reject.send(()).unwrap();
+            let error = read.await.unwrap_err();
+            assert_eq!(error.to_string(), "xhttp: h2 upload status: 403 Forbidden");
+            server.abort();
+        })
+        .await
+        .expect("rejected H2 POST must terminate the pending GET read");
     }
 
     #[tokio::test]
@@ -5318,6 +5535,30 @@ mod tests {
         })
         .await
         .expect("bounded direct H2 download");
+    }
+
+    #[tokio::test]
+    async fn direct_h2_credit_error_reports_after_the_retained_download() {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let (mut conn, server, driver, _, _client) =
+                direct_h2_download(Some(200), Bytes::from_static(b"abcdef")).await;
+            let mut buf = [0; 2];
+            conn.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ab");
+            assert_eq!(conn.split.pending.as_ref(), b"cdef");
+            // Inject an invalid credit amount with real unread DATA in the relay.
+            conn.split.direct_h2.as_mut().unwrap().credit_due = 100;
+            conn.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"cd");
+            conn.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ef");
+            let error = conn.read(&mut buf).await.unwrap_err();
+            assert!(error.to_string().starts_with("xhttp: h2 consumed credit:"));
+            driver.abort();
+            server.abort();
+        })
+        .await
+        .expect("terminal credit error must follow buffered DATA");
     }
 
     #[tokio::test]
