@@ -105,7 +105,7 @@ async fn runtime_rejects_unknown_fakeip_and_flushes_on_shutdown() {
             {"type":"hosts","tag":"hosts","path":[],"predefined":{}}],"final":"hosts"},
         "experimental":{"cache_file":{"enabled":true,"store_fakeip":true,"flush_interval":"1s","path":path}}});
     let instance = core_runtime::start(&root).await.unwrap();
-    let dns = core_runtime::dns::current().unwrap();
+    let dns = instance.dns().unwrap();
     let store = dns.fakeip_stores().pop().unwrap();
     let allocated = store.create("saved.example", false).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
@@ -150,10 +150,7 @@ async fn runtime_rejects_unknown_fakeip_and_flushes_on_shutdown() {
     instance.shutdown_wait().await;
     let instance = core_runtime::start(&root).await.unwrap();
     assert_eq!(
-        core_runtime::dns::current()
-            .unwrap()
-            .fakeip_domain(allocated)
-            .as_deref(),
+        instance.dns().unwrap().fakeip_domain(allocated).as_deref(),
         Some("saved.example")
     );
     instance.shutdown_wait().await;

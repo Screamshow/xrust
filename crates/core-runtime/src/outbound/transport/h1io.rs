@@ -297,7 +297,7 @@ impl Body {
             return false;
         }
         let owed = match self.cursor {
-            Cursor::Length(n) | Cursor::Data(n) => n as usize,
+            Cursor::Length(n) | Cursor::Data(n) => usize::try_from(n).unwrap_or(usize::MAX),
             Cursor::UntilClose => usize::MAX,
             // the buffer holds framing here (a size line, a CRLF, a trailer),
             // not body: it is parsed, never handed out
@@ -345,14 +345,19 @@ impl Body {
         }
         let n = self.io.read(&mut tmp[..cap]).await?;
         if n == 0 {
-            // A counted body cut short is a truncated response, not a clean end;
-            // the framings that run to the close may legitimately stop here.
-            if let Cursor::Length(left) | Cursor::Data(left) = self.cursor
-                && left > 0
-            {
-                return Err(io::Error::other(format!(
-                    "xhttp: response body truncated, {left} bytes missing"
-                )));
+            match self.cursor {
+                Cursor::Length(left) | Cursor::Data(left) => {
+                    return Err(io::Error::other(format!(
+                        "xhttp: response body truncated, {left} bytes missing"
+                    )));
+                }
+                Cursor::Size | Cursor::Crlf | Cursor::Trailer => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "xhttp: chunked response framing truncated",
+                    ));
+                }
+                Cursor::UntilClose | Cursor::Done => {}
             }
             self.cursor = Cursor::Done;
             return Ok(false);
@@ -389,22 +394,19 @@ impl Body {
                     // a stray CRLF where a size line was due: keep scanning
                     continue;
                 }
-                let size = usize::from_str_radix(text, 16)
+                let size = u64::from_str_radix(text, 16)
                     .map_err(|_| io::Error::other(format!("xhttp: chunk size: {text:?}")))?;
                 self.cursor = if size == 0 {
                     Cursor::Trailer
                 } else {
-                    Cursor::Data(size as u64)
+                    Cursor::Data(size)
                 };
                 return Ok(());
             }
             if self.pending.len() > MAX_LINE {
                 return Err(io::Error::other("xhttp: chunk size line too long"));
             }
-            if !self.fill().await? {
-                self.cursor = Cursor::Done;
-                return Ok(());
-            }
+            self.fill().await?;
         }
     }
 
@@ -419,10 +421,7 @@ impl Body {
             if self.pending.len() > 8 {
                 return Err(io::Error::other("xhttp: junk between chunk and its CRLF"));
             }
-            if !self.fill().await? {
-                self.cursor = Cursor::Done;
-                return Ok(());
-            }
+            self.fill().await?;
         }
     }
 
@@ -445,10 +444,7 @@ impl Body {
             if self.pending.len() > MAX_TRAILER {
                 return Err(io::Error::other("xhttp: trailer too large"));
             }
-            if !self.fill().await? {
-                self.cursor = Cursor::Done;
-                return Ok(());
-            }
+            self.fill().await?;
         }
     }
 }
@@ -942,6 +938,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn large_lengths_and_chunks_do_not_narrow_the_remaining_count() {
+        const SIZE: u64 = 1 << 32;
+        for (framing, script) in [
+            (Framing::Length(SIZE), b"ping".as_slice()),
+            (Framing::Chunked, b"100000000\r\nping".as_slice()),
+        ] {
+            let mut body = body_of(framing, script);
+            let mut out = [0; 4];
+            body.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, b"ping");
+            let error = body.drain().await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("{} bytes missing", SIZE - 4))
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_chunked_body_is_reassembled_and_its_trailer_eaten() {
         let mut body = body_of(Framing::Chunked, b"4\r\nping\r\n0\r\nX-T: v\r\n\r\n");
         let mut out = [0u8; 32];
@@ -954,6 +970,26 @@ mod tests {
             body.into_inner().is_some(),
             "the zero chunk and its trailer end the body"
         );
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_cut_short_in_framing_is_an_error_and_spends_the_socket() {
+        for script in [
+            b"4\r\nping\r\n".as_slice(),
+            b"4\r\nping\r".as_slice(),
+            b"4\r\nping\r\n0\r\n".as_slice(),
+            b"4\r\nping\r\n0\r\nX-T: v\r\n".as_slice(),
+        ] {
+            let mut body = body_of(Framing::Chunked, script);
+            let mut out = [0; 4];
+            body.read_exact(&mut out).await.unwrap();
+            assert_eq!(&out, b"ping");
+            assert_eq!(
+                body.drain().await.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+            assert!(body.into_inner().is_none());
+        }
     }
 
     #[tokio::test]

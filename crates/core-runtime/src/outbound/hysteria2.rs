@@ -34,7 +34,20 @@ const DEFAULT_HANDSHAKE: Duration = Duration::from_secs(15);
 const DEFAULT_CONNECT: Duration = Duration::from_secs(5);
 
 type H3SendRequest = h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>;
-type Hy2Pool = tokio::sync::Mutex<Vec<Arc<Hy2Shared>>>;
+#[derive(Default)]
+struct Hy2Pool {
+    sessions: tokio::sync::Mutex<Vec<Arc<Hy2Shared>>>,
+    dial: tokio::sync::Mutex<()>,
+}
+
+fn least_loaded_session(sessions: &mut Vec<Arc<Hy2Shared>>) -> Option<Arc<Hy2Shared>> {
+    // Port hopping happens inside a connection. Retire only closed sessions.
+    sessions.retain(|session| session.conn.close_reason().is_none());
+    sessions
+        .iter()
+        .min_by_key(|session| session.leases.load(Ordering::Relaxed))
+        .cloned()
+}
 
 pub struct Hysteria2 {
     routing_mark: Option<u32>,
@@ -244,31 +257,43 @@ impl Hysteria2 {
         } else {
             self.transport_pool().as_ref()
         };
-        let mut pool = pool.lock().await;
-        // hopping happens inside the connection (relay), so only closed ones go
-        pool.retain(|s| s.conn.close_reason().is_none());
-        let best = pool.iter().min_by_key(|s| s.leases.load(Ordering::Relaxed));
-        match best {
-            Some(s)
-                if s.leases.load(Ordering::Relaxed) < POOL_STREAMS_PER_CONN
-                    || pool.len() >= POOL_MAX_CONNS =>
-            {
-                Ok(Arc::clone(s))
-            }
-            _ => match self.dial().await {
-                Ok(s) => {
-                    s.start_demux();
-                    pool.push(Arc::clone(&s));
-                    Ok(s)
+        let mut sessions = pool.sessions.lock().await;
+        let best = least_loaded_session(&mut sessions);
+        if let Some(session) = &best
+            && (session.leases.load(Ordering::Relaxed) < POOL_STREAMS_PER_CONN
+                || sessions.len() >= POOL_MAX_CONNS)
+        {
+            return Ok(Arc::clone(session));
+        }
+
+        // Only one caller expands the pool. Other callers can use a live
+        // session while the new connection is dialing and authenticating.
+        let _dial = match pool.dial.try_lock() {
+            Ok(dial) => dial,
+            Err(_) => {
+                if let Some(session) = best {
+                    return Ok(session);
                 }
-                // Leases and connection state can change while dialing.
-                Err(error) => pool
-                    .iter()
-                    .filter(|s| s.conn.close_reason().is_none())
-                    .min_by_key(|s| s.leases.load(Ordering::Relaxed))
-                    .cloned()
-                    .ok_or(error),
-            },
+                drop(sessions);
+                let dial = pool.dial.lock().await;
+                sessions = pool.sessions.lock().await;
+                if let Some(session) = least_loaded_session(&mut sessions) {
+                    return Ok(session);
+                }
+                dial
+            }
+        };
+        drop(sessions);
+
+        let result = self.dial().await;
+        let mut sessions = pool.sessions.lock().await;
+        match result {
+            Ok(session) => {
+                session.start_demux();
+                sessions.push(Arc::clone(&session));
+                Ok(session)
+            }
+            Err(error) => least_loaded_session(&mut sessions).ok_or(error),
         }
     }
 
@@ -1115,7 +1140,7 @@ mod tests {
             let Outbound::Hysteria2(outbound) = &inner.outbounds[index] else {
                 panic!("expected HY2 outbound");
             };
-            let pool = outbound.transport_pool().lock().await;
+            let pool = outbound.transport_pool().sessions.lock().await;
             assert_eq!(pool.len(), 1);
             Arc::downgrade(&pool[0])
         }
@@ -1342,7 +1367,7 @@ mod tests {
         let first = out.connect_udp(&target).await.expect("first UDP session");
         let second = out.connect_udp(&target).await.expect("second UDP session");
         let connection = {
-            let pool = out.transport_pool().lock().await;
+            let pool = out.transport_pool().sessions.lock().await;
             assert_eq!(pool.len(), 1, "both sessions must share one connection");
             assert_eq!(pool[0].sessions.lock().unwrap().len(), 2);
             pool[0].conn.clone()
@@ -1380,12 +1405,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn failed_pool_expansion_reuses_an_open_connection() {
+    async fn failed_pool_expansion_does_not_block_tcp_or_udp() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut out = start_test_client().await;
         let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = Target::Ip(echo.local_addr().unwrap());
+        let udp_target = Target::Ip(udp_echo().await);
         tokio::spawn(async move {
             while let Ok((socket, _)) = echo.accept().await {
                 let (mut read, mut write) = socket.into_split();
@@ -1412,7 +1438,7 @@ mod tests {
             streams.push(stream);
         }
         {
-            let pool = out.transport_pool().lock().await;
+            let pool = out.transport_pool().sessions.lock().await;
             assert_eq!(pool.len(), 1);
             assert_eq!(
                 pool[0].leases.load(Ordering::Relaxed),
@@ -1424,15 +1450,42 @@ mod tests {
         // connection still talks to the original server and can carry a new stream.
         let unanswered = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         out.port = unanswered.local_addr().unwrap().port();
-        out.connect_timeout = Duration::from_millis(100);
-        let mut stream = tokio::time::timeout(Duration::from_secs(5), out.connect(&target))
+        out.connect_timeout = Duration::from_secs(2);
+        let expansion = out.connect(&target);
+        tokio::pin!(expansion);
+        tokio::select! {
+            _ = &mut expansion => panic!("expansion returned before sending a fresh dial"),
+            packet = tokio::time::timeout(Duration::from_secs(1), unanswered.recv_from(&mut buf)) => {
+                packet.expect("pool expansion did not attempt a fresh dial")
+                    .expect("receive fresh dial");
+            }
+        }
+
+        // Keep both leases active. Even at the expansion threshold, a second
+        // request can open a stream on the established connection immediately.
+        let concurrent = async {
+            let mut stream = out.connect(&target).await.expect("reuse busy connection");
+            stream.write_all(b"parallel").await.expect("send");
+            stream.read_exact(&mut buf).await.expect("read echo");
+            assert_eq!(&buf, b"parallel");
+
+            let socket = out.connect_udp(&udp_target).await.expect("reuse for UDP");
+            socket.send(b"datagram").await.expect("send datagram");
+            let received = socket.recv(&mut buf).await.expect("receive datagram");
+            assert_eq!(&buf[..received], b"datagram");
+        };
+        tokio::select! {
+            biased;
+            _ = &mut expansion => panic!("pool expansion blocked a concurrent stream"),
+            result = tokio::time::timeout(Duration::from_secs(1), concurrent) => {
+                result.expect("concurrent stream waited for pool expansion");
+            }
+        }
+
+        let mut stream = tokio::time::timeout(Duration::from_secs(5), expansion)
             .await
             .expect("fallback stream connect timeout")
             .expect("reuse open connection");
-        tokio::time::timeout(Duration::from_secs(1), unanswered.recv_from(&mut buf))
-            .await
-            .expect("pool expansion did not attempt a fresh dial")
-            .expect("receive fresh dial");
         stream.write_all(b"fallback").await.expect("send");
         tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
             .await
@@ -1464,7 +1517,7 @@ mod tests {
         drop(socks);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let pool = out.transport_pool().lock().await.clone();
+            let pool = out.transport_pool().sessions.lock().await.clone();
             let sessions: usize = pool.iter().map(|s| s.sessions.lock().unwrap().len()).sum();
             let handles: usize = pool.iter().map(|s| s.handles.lock().unwrap().len()).sum();
             if sessions == 0 && handles == 0 {

@@ -469,9 +469,11 @@ impl VisionStream {
         self.saw_tls |= self.write_records.saw_handshake;
         if self.saw_tls && application_end {
             self.end_padding(true)
-        } else if !self.saw_tls && self.packets_to_filter <= 1 {
-            // traffic that never turned out to be TLS leaves the phase early, for
-            // compatibility with receivers that gave up waiting
+        } else if self.packets_to_filter <= 1
+            && (!self.saw_tls || (self.write_records.disabled && !self.write_records.saw_handshake))
+        {
+            // A TLS-looking prefix can fail record parsing before a handshake.
+            // Apply the usual filter limit to that traffic as well.
             self.end_padding(false)
         } else {
             PADDING_CONTINUE
@@ -1070,6 +1072,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tls_looking_non_tls_payload_leaves_padding_at_the_filter_limit() {
+        let (mut vision, mut peer) = pair();
+        let invalid_record = [0x16, 1, 1, 0, 1, b'x'];
+        for index in 0..PACKETS_TO_FILTER - 1 {
+            let payload = if index == 0 {
+                invalid_record.as_slice()
+            } else {
+                b"opaque payload"
+            };
+            vision.write_all(payload).await.unwrap();
+            let expected = if index == PACKETS_TO_FILTER - 2 {
+                PADDING_END
+            } else {
+                PADDING_CONTINUE
+            };
+            assert_eq!(
+                read_test_frame(&mut peer, index == 0).await,
+                (expected, payload.to_vec())
+            );
+        }
+        vision.write_all(b"tail").await.unwrap();
+        let mut tail = [0; 4];
+        peer.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"tail");
+    }
+
+    #[tokio::test]
     async fn keeps_one_coalesced_ccs_batch_padded_and_tracks_later_records() {
         let finished = [0x17, 3, 3, 0, 2, 0xaa, 0xbb];
         let first_app = [0x17, 3, 3, 0, 1, 0xcc];
@@ -1475,7 +1504,14 @@ mod tests {
         ordinary.saw_tls = true;
         assert_eq!(ordinary.next_command(&record), PADDING_END);
         let (mut direct, _) = pair();
-        direct.saw_tls = true;
+        let hello = [0x16, 3, 1, 0, 4, 1, 0, 0, 0];
+        for byte in &hello {
+            let chunk = std::slice::from_ref(byte);
+            direct.filter(chunk);
+            assert_eq!(direct.next_command(chunk), PADDING_CONTINUE);
+        }
+        assert_eq!(direct.packets_to_filter, 0);
+        assert!(direct.saw_tls);
         direct.direct_read = true;
         assert_eq!(direct.next_command(&record[..6]), PADDING_CONTINUE);
         assert!(!direct.direct_write_pending);
