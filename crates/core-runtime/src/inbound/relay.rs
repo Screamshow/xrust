@@ -24,7 +24,8 @@ use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::TcpStream;
 
 use super::{
-    AnyStream, Counted, HalfOpen, PooledBuffer, TransferState, take_buf, transfer_one_direction,
+    AbortDrain, AnyStream, Counted, DrainSide, HalfOpen, PooledBuffer, TransferState, take_buf,
+    transfer_one_direction,
 };
 use crate::clash_state::ConnHandle;
 
@@ -440,7 +441,7 @@ pub(super) async fn relay(
 /// kernel can take over. Xray splices this direction only, and so do we.
 enum Down {
     /// userspace, until the upstream reports its reads raw and drained
-    Watch(PooledBuffer, bool, Option<io::Error>),
+    Watch(PooledBuffer, bool),
     /// empty the pipe before reading any more from the socket
     DrainPipe(PooledBuffer, PipeTail),
     /// userspace for good: the pipe or splice could not be used
@@ -450,6 +451,38 @@ enum Down {
     /// download over, the write half to the client is being shut
     Closing,
     Done,
+}
+
+impl Down {
+    /// Finish the download bytes already accepted by the relay after upload failure.
+    fn poll_drain<S: AsyncWrite + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        client: &mut S,
+        tracker: Option<&ConnHandle>,
+    ) -> Poll<io::Result<()>> {
+        if let Self::Splice(pipe, left) = self
+            && *left > 0
+            && let Some(pipe) = pipe.take()
+        {
+            *self = Self::DrainPipe(
+                PooledBuffer::new(take_buf()),
+                PipeTail { pipe, left: *left },
+            );
+        }
+        let mut writer = Counted {
+            inner: client,
+            tracker,
+        };
+        match self {
+            Self::Watch(buf, _) | Self::Copy(buf) => buf.poll_drain(cx, Pin::new(&mut writer)),
+            Self::DrainPipe(buf, tail) => {
+                ready!(buf.poll_copy(cx, Pin::new(tail), Pin::new(&mut writer)))?;
+                Poll::Ready(Ok(()))
+            }
+            Self::Splice(_, _) | Self::Closing | Self::Done => Poll::Ready(Ok(())),
+        }
+    }
 }
 
 struct PipeTail {
@@ -482,7 +515,6 @@ impl AsyncRead for PipeTail {
 struct UntilRaw<'a> {
     inner: &'a mut AnyStream,
     switch: &'a mut bool,
-    error: &'a mut Option<io::Error>,
 }
 
 impl AsyncRead for UntilRaw<'_> {
@@ -492,9 +524,6 @@ impl AsyncRead for UntilRaw<'_> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.error.is_some() {
-            return Poll::Ready(Ok(()));
-        }
         let start = buf.filled().len();
         loop {
             if *this.switch || super::vision_direct_socket((**this.inner).as_any()).is_some() {
@@ -507,12 +536,7 @@ impl AsyncRead for UntilRaw<'_> {
                 // available records here so the relay can write them together.
                 Poll::Ready(Ok(())) if buf.filled().len() > before && buf.remaining() > 0 => {}
                 Poll::Pending if buf.filled().len() > start => return Poll::Ready(Ok(())),
-                Poll::Ready(Err(error)) => {
-                    // Finish writing the bytes already in the relay buffer
-                    // before surfacing the read error.
-                    *this.error = Some(error);
-                    return Poll::Ready(Ok(()));
-                }
+                // PooledBuffer drains any bytes collected before a read error.
                 result => return result,
             }
         }
@@ -573,20 +597,16 @@ where
 {
     loop {
         match state {
-            Down::Watch(buf, switch, error) => {
+            Down::Watch(buf, switch) => {
                 let mut reader = UntilRaw {
                     inner: &mut *upstream,
                     switch: &mut *switch,
-                    error,
                 };
                 let mut writer = Counted {
                     inner: &mut *client,
                     tracker,
                 };
                 ready!(buf.poll_copy(cx, Pin::new(&mut reader), Pin::new(&mut writer)))?;
-                if let Some(error) = error.take() {
-                    return Poll::Ready(Err(error));
-                }
                 // the buffer is empty and flushed: everything read so far is
                 // with the client
                 let switched = *switch;
@@ -707,31 +727,49 @@ where
     S: AsyncRead + AsyncWrite + Unpin + std::any::Any,
 {
     let mut up = TransferState::Running(PooledBuffer::new(take_buf()));
-    let mut down = Down::Watch(PooledBuffer::new(take_buf()), false, None);
+    let mut down = Down::Watch(PooledBuffer::new(take_buf()), false);
     let mut spliced = false;
+    let mut abort = None;
     std::future::poll_fn(|cx| {
-        let res_up = {
-            let mut counted = Counted {
-                inner: &mut *client,
-                tracker,
+        if abort.is_none() {
+            let res_up = {
+                let mut counted = Counted {
+                    inner: &mut *client,
+                    tracker,
+                };
+                transfer_one_direction(cx, &mut up, &mut counted, &mut *upstream)
             };
-            transfer_one_direction(cx, &mut up, &mut counted, &mut *upstream)?
-        };
-        let res_down = poll_down(
-            cx,
-            &mut down,
-            &mut *client,
-            &mut *upstream,
-            tracker,
-            &mut spliced,
-            &mut splice_io,
-        )?;
-        if res_up.is_ready() || res_down.is_ready() {
-            half.finish();
+            if let Poll::Ready(Err(error)) = res_up {
+                abort = Some(AbortDrain::new(DrainSide::Download, error));
+            } else {
+                let res_down = poll_down(
+                    cx,
+                    &mut down,
+                    &mut *client,
+                    &mut *upstream,
+                    tracker,
+                    &mut spliced,
+                    &mut splice_io,
+                );
+                if let Poll::Ready(Err(error)) = res_down {
+                    abort = Some(AbortDrain::new(DrainSide::Upload, error));
+                } else {
+                    if res_up.is_ready() || res_down.is_ready() {
+                        half.finish();
+                    }
+                    ready!(res_up)?;
+                    ready!(res_down)?;
+                    return Poll::Ready(Ok(()));
+                }
+            }
         }
-        ready!(res_up);
-        ready!(res_down);
-        Poll::Ready(Ok::<(), io::Error>(()))
+
+        let abort = abort.as_mut().expect("relay direction failed");
+        let drained = match abort.side {
+            DrainSide::Upload => up.poll_drain(cx, &mut *upstream),
+            DrainSide::Download => down.poll_drain(cx, &mut *client, tracker),
+        };
+        abort.poll(cx, drained)
     })
     .await?;
     Ok(spliced)

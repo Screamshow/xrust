@@ -16,7 +16,7 @@ use portable_atomic::AtomicU64;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::Notify;
 
-use super::{xhttp_gzip, xmux};
+use super::{xhttp::Failure, xhttp_gzip, xmux};
 use crate::inbound::AnyStream;
 use crate::outbound::dial::{DialOptions, connect_udp, resolve_with};
 use crate::outbound::quic::{
@@ -490,10 +490,11 @@ impl Lease {
         })
     }
 
-    pub(crate) async fn open(
+    pub(super) async fn open(
         &self,
         mut req: http::Request<()>,
         mode: Mode,
+        upload_failure: Option<Failure>,
     ) -> io::Result<AnyStream> {
         let auto_gzip = xhttp_gzip::request_h3(&mut req) && req.method() != http::Method::CONNECT;
         let (mut send, mut recv) = self.request(req).await?.split();
@@ -535,6 +536,9 @@ impl Lease {
             };
             let result = tokio::try_join!(upload, receive);
             if let Err(error) = result {
+                if let Some(failure) = upload_failure {
+                    failure.set(io::Error::new(error.kind(), error.to_string()));
+                }
                 *task_progress.error.lock().expect("HTTP/3 stream error") = Some(error);
                 task_progress.changed.notify_one();
             }
@@ -731,7 +735,7 @@ mod tests {
         stream_one_roundtrip(Params::parse(Some(&options), "quic").unwrap(), true).await;
     }
 
-    async fn stream_one_roundtrip(params: Params, gzip: bool) {
+    fn local_h3_pair() -> (quinn::Endpoint, TlsOptions) {
         const CERT: &str = include_str!("../../../../../tests/golden/certs/localhost.crt");
         const KEY: &str = include_str!("../../../../../tests/golden/certs/localhost.key");
         core_tls::install_default_provider();
@@ -761,6 +765,18 @@ mod tests {
             quinn::default_runtime().unwrap(),
         )
         .unwrap();
+        let config = json!({"tls": {
+            "enabled": true, "server_name": "localhost", "alpn": ["h3"],
+            "xray_pinned_peer_cert_sha256": pin,
+        }});
+        let tls = TlsOptions::from_outbound(config.as_object().unwrap(), "127.0.0.1", "test")
+            .unwrap()
+            .unwrap();
+        (endpoint, tls)
+    }
+
+    async fn stream_one_roundtrip(params: Params, gzip: bool) {
+        let (endpoint, tls) = local_h3_pair();
         let address = endpoint.local_addr().unwrap();
         let (done, hold) = tokio::sync::oneshot::channel::<()>();
         let peer = tokio::spawn(async move {
@@ -803,13 +819,6 @@ mod tests {
         });
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            let config = json!({"tls": {
-                "enabled": true, "server_name": "localhost", "alpn": ["h3"],
-                "xray_pinned_peer_cert_sha256": pin,
-            }});
-            let tls = TlsOptions::from_outbound(config.as_object().unwrap(), "127.0.0.1", "test")
-                .unwrap()
-                .unwrap();
             let pool = Pool::new(xmux::Pool::new(xmux::XmuxConfig::default()), params);
             let lease = pool
                 .acquire(&tls, "127.0.0.1", address.port(), &DialOptions::default())
@@ -818,7 +827,7 @@ mod tests {
             let req = http::Request::post("https://localhost/stream-one")
                 .body(())
                 .unwrap();
-            let mut io = lease.open(req, Mode::Duplex).await.unwrap();
+            let mut io = lease.open(req, Mode::Duplex, None).await.unwrap();
             io.write_all(b"ping").await.unwrap();
             io.flush().await.unwrap();
             let mut out = [0; 4];
@@ -829,6 +838,78 @@ mod tests {
         })
         .await
         .unwrap();
+        drop(done);
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_up_rejection_wakes_a_pending_get_reader() {
+        let (endpoint, tls) = local_h3_pair();
+        let address = endpoint.local_addr().unwrap();
+        let (reject, rejected) = tokio::sync::oneshot::channel();
+        let (done, hold) = tokio::sync::oneshot::channel::<()>();
+        let peer = tokio::spawn(async move {
+            let quic = endpoint.accept().await.unwrap().await.unwrap();
+            let mut h3: h3::server::Connection<_, Bytes> = h3::server::builder()
+                .build(h3_quinn::Connection::new(quic))
+                .await
+                .unwrap();
+            let mut get = None;
+            let mut post = None;
+            for _ in 0..2 {
+                let (request, stream) = h3
+                    .accept()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .resolve_request()
+                    .await
+                    .unwrap();
+                if request.method() == http::Method::GET {
+                    get = Some(stream);
+                } else {
+                    assert_eq!(request.method(), http::Method::POST);
+                    post = Some(stream);
+                }
+            }
+            let _get = get.expect("download GET");
+            let mut post = post.expect("upload POST");
+            let mut data = post.recv_data().await.unwrap().unwrap();
+            assert_eq!(data.copy_to_bytes(data.remaining()).as_ref(), b"ping");
+            rejected.await.unwrap();
+            post.send_response(http::Response::builder().status(403).body(()).unwrap())
+                .await
+                .unwrap();
+            post.finish().await.unwrap();
+            let _ = hold.await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let config = json!({"mode": "stream-up", "path": "/xhttp"});
+            let config =
+                super::super::xhttp::XhttpConfig::parse(config.as_object().unwrap()).unwrap();
+            let mut io = config
+                .connect_h3(&tls, "127.0.0.1", address.port(), &DialOptions::default())
+                .await
+                .unwrap();
+            io.write_all(b"ping").await.unwrap();
+            io.flush().await.unwrap();
+            let mut byte = [0];
+            let mut read = Box::pin(io.read(&mut byte));
+            std::future::poll_fn(|cx| {
+                assert!(read.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            reject.send(()).unwrap();
+            let error = read.await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "xhttp: h3 response status: 403 Forbidden"
+            );
+        })
+        .await
+        .expect("rejected H3 POST must terminate the pending GET read");
         drop(done);
         peer.await.unwrap();
     }

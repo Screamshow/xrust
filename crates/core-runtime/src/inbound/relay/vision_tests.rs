@@ -580,6 +580,113 @@ async fn direct_download_drains_the_pipe_when_splice_rejects_a_short_write_retry
 }
 
 #[tokio::test]
+async fn upload_failure_drains_queued_vision_download_without_reading_more() {
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll, Waker};
+    use tokio::io::{AsyncWrite, DuplexStream, ReadBuf};
+
+    struct BrokenUpload {
+        io: DuplexStream,
+        read_polls: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for BrokenUpload {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.read_polls.fetch_add(1, Ordering::Relaxed);
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for BrokenUpload {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "upload write",
+            )))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let payload = pattern(96, 27);
+    let (mut client, mut app) = tokio::io::duplex(64);
+    let (io, mut peer) = tokio::io::duplex(256);
+    let read_polls = Arc::new(AtomicUsize::new(0));
+    let mut upstream: AnyStream = Box::new(BrokenUpload {
+        io,
+        read_polls: Arc::clone(&read_polls),
+    });
+    peer.write_all(&payload).await.unwrap();
+
+    let mut received = vec![0; 64];
+    {
+        let half = super::HalfOpen::default();
+        let mut relay =
+            std::pin::pin!(super::relay_vision(&mut client, &mut upstream, None, &half,));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(relay.as_mut().poll(&mut cx).is_pending());
+        let reads_before_abort = read_polls.load(Ordering::Relaxed);
+        assert!(reads_before_abort > 0);
+
+        app.read_exact(&mut received).await.unwrap();
+        app.write_all(b"upload").await.unwrap();
+        peer.write_all(b"not yet accepted by the relay")
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(LIMIT, relay)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "upload write");
+        assert_eq!(read_polls.load(Ordering::Relaxed), reads_before_abort);
+    }
+    drop(client);
+    app.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, payload);
+}
+
+#[tokio::test]
+async fn terminal_drain_moves_the_pending_splice_pipe_to_the_client() {
+    let pipe = super::Pipe::new().unwrap();
+    let payload = b"staged Direct download";
+    // SAFETY: the pipe owns its live write descriptor and payload has the stated length.
+    let written = unsafe { libc::write(pipe.write, payload.as_ptr().cast(), payload.len()) };
+    assert_eq!(written, payload.len() as isize);
+    let mut down = super::Down::Splice(Some(pipe), payload.len());
+    let (mut client, mut app) = tokio::io::duplex(8);
+    tokio::time::timeout(LIMIT, async {
+        let (result, got) = tokio::join!(
+            std::future::poll_fn(|cx| down.poll_drain(cx, &mut client, None)),
+            async {
+                let mut got = vec![0; payload.len()];
+                app.read_exact(&mut got).await.unwrap();
+                got
+            }
+        );
+        result.unwrap();
+        assert_eq!(got.as_slice(), payload);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn without_direct_the_relay_stays_in_userspace() {
     let (command, spliced) = run(
         [3, 3],
