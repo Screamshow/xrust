@@ -204,6 +204,7 @@ pub(crate) struct H2Stream {
     write_chunk: usize,
     report: usize,
     eof: bool,
+    read_error: Option<io::Error>,
     request_gzip: bool,
     gzip: Option<Box<super::xhttp_gzip::H2Decoder>>,
     /// `None` when a shared owner drives the connection, as mux does
@@ -249,6 +250,7 @@ impl H2Stream {
             write_chunk: WRITE_CHUNK,
             report: 0,
             eof: true,
+            read_error: None,
             request_gzip: false,
             gzip: None,
             conn_task: None,
@@ -276,6 +278,7 @@ impl H2Stream {
             write_chunk: WRITE_CHUNK,
             report: 0,
             eof: false,
+            read_error: None,
             request_gzip: false,
             gzip: None,
             conn_task,
@@ -309,6 +312,7 @@ impl H2Stream {
             write_chunk: WRITE_CHUNK,
             report: 0,
             eof: false,
+            read_error: None,
             request_gzip: false,
             gzip: None,
             conn_task,
@@ -514,6 +518,12 @@ impl H2Stream {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(error) = self.read_error.take() {
+            return Poll::Ready(Err(error));
+        }
         let initial_filled = out.filled().len();
         loop {
             if !self.pending.is_empty() {
@@ -588,7 +598,13 @@ impl H2Stream {
                     }
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::other(format!("h2: recv: {e}"))));
+                    let error = io::Error::other(format!("h2: recv: {e}"));
+                    if out.filled().len() > initial_filled {
+                        // The caller can only consume bytes from a successful read.
+                        self.read_error = Some(error);
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Ready(Err(error));
                 }
                 Poll::Ready(None) => {
                     self.eof = true;
@@ -955,6 +971,67 @@ mod settings_tests {
         let mut payload = vec![0u8; len];
         io.read_exact(&mut payload).await.expect("frame payload");
         (head[3], head[4], stream, payload)
+    }
+
+    #[tokio::test]
+    async fn body_data_is_delivered_before_a_queued_reset() {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let (client_io, mut peer) = tokio::io::duplex(4096);
+            let (mut client, connection) = h2::client::handshake(client_io).await.unwrap();
+            let driver = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let (response, send) = client.send_request(http::Request::new(()), true).unwrap();
+
+            let mut preface = [0; 24];
+            peer.read_exact(&mut preface).await.unwrap();
+            let (kind, _, stream, _) = read_frame(&mut peer).await;
+            assert_eq!((kind, stream), (0x4, 0));
+            peer.write_all(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            loop {
+                let (kind, _, stream, _) = read_frame(&mut peer).await;
+                if kind == 0x1 {
+                    assert_eq!(stream, 1);
+                    break;
+                }
+            }
+
+            peer.write_all(&[
+                // Response headers with the indexed :status 200.
+                0, 0, 1, 0x1, 0x4, 0, 0, 0, 1, 0x88,
+                // DATA still waiting to be collected by the caller.
+                0, 0, 4, 0x0, 0, 0, 0, 0, 1, b't', b'a', b'i', b'l', // RST_STREAM (CANCEL).
+                0, 0, 4, 0x3, 0, 0, 0, 0, 1, 0, 0, 0, 8, // PING.
+                0, 0, 8, 0x6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+            ])
+            .await
+            .unwrap();
+            // The ACK proves the client driver has already processed DATA and RST.
+            loop {
+                let (kind, flags, stream, payload) = read_frame(&mut peer).await;
+                if (kind, flags, stream) == (0x6, 1, 0) {
+                    assert_eq!(payload, [1, 2, 3, 4, 5, 6, 7, 8]);
+                    break;
+                }
+            }
+
+            let mut io = H2Io {
+                h2: H2Stream::new(response, send, driver),
+            };
+            let mut buf = [0; 32];
+            let n = io.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"tail");
+            assert_eq!(io.read(&mut []).await.unwrap(), 0);
+            let error = io.read(&mut buf).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("h2: recv: stream error received: {}", h2::Reason::CANCEL)
+            );
+        })
+        .await
+        .expect("HTTP/2 reset fixture completed");
     }
 
     fn settings_of(payload: &[u8]) -> Vec<(u16, u32)> {
