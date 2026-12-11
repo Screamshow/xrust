@@ -289,14 +289,12 @@ fn unsupported_headless_criteria_fail_in_source_and_compact_srs() {
         let expected = format!("unsupported headless rule criterion: {field}");
         assert!(tsrs_unsupported(&rules).is_some());
         let source_error = RuleSet::new(vec!["source".into()], rules.to_vec())
-            .err()
-            .expect("unsupported criterion must prevent source loading");
+            .expect_err("unsupported criterion must prevent source loading");
         let mmap_error = RuleSetCompiler::new().compile(&rules).unwrap_err();
         let bytes = core_config::srs::compile(&json!({"rules": rules}), 5).unwrap();
         let decoded = core_config::srs::read_for_matching(&bytes).unwrap();
         let srs_error = RuleSet::from_srs_rules(vec!["binary".into()], decoded)
-            .err()
-            .expect("unsupported criterion must prevent SRS loading");
+            .expect_err("unsupported criterion must prevent SRS loading");
         let checked_error = core_config::validate::read_checked_srs(&bytes, "set").unwrap_err();
         for error in [
             source_error.to_string(),
