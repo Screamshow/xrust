@@ -441,13 +441,40 @@ pub(super) async fn relay(
 enum Down {
     /// userspace, until the upstream reports its reads raw and drained
     Watch(PooledBuffer, bool, Option<io::Error>),
-    /// userspace for good: no pipe could be had
+    /// empty the pipe before reading any more from the socket
+    DrainPipe(PooledBuffer, PipeTail),
+    /// userspace for good: the pipe or splice could not be used
     Copy(PooledBuffer),
     /// the kernel, with how much of the last chunk is still in the pipe
     Splice(Option<Pipe>, usize),
     /// download over, the write half to the client is being shut
     Closing,
     Done,
+}
+
+struct PipeTail {
+    pipe: Pipe,
+    left: usize,
+}
+
+impl AsyncRead for PipeTail {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let limit = this.left.min(buf.remaining());
+        if limit != 0 {
+            let n = this.pipe.read(buf.initialize_unfilled_to(limit))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            this.left -= n;
+            buf.advance(n);
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// Reads the upstream until its Vision reads are Direct with nothing left in
@@ -501,13 +528,14 @@ fn poll_spliced(
     from: &TcpStream,
     to: &TcpStream,
     count: impl Fn(u64),
+    splice_io: &mut impl FnMut(RawFd, RawFd, usize) -> io::Result<usize>,
 ) -> Poll<io::Result<()>> {
     let (from_fd, to_fd) = (from.as_raw_fd(), to.as_raw_fd());
     loop {
         while *left > 0 {
             ready!(to.poll_write_ready(cx))?;
             let want = *left;
-            match to.try_io(Interest::WRITABLE, || splice(pipe.read, to_fd, want)) {
+            match to.try_io(Interest::WRITABLE, || splice_io(pipe.read, to_fd, want)) {
                 Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Ok(m) => {
                     *left -= m;
@@ -519,7 +547,7 @@ fn poll_spliced(
         }
         // the pipe is empty here, so EAGAIN means the socket has nothing
         ready!(from.poll_read_ready(cx))?;
-        match from.try_io(Interest::READABLE, || splice(from_fd, pipe.write, CHUNK)) {
+        match from.try_io(Interest::READABLE, || splice_io(from_fd, pipe.write, CHUNK)) {
             Ok(0) => {
                 shutdown_write(to);
                 return Poll::Ready(Ok(()));
@@ -538,6 +566,7 @@ fn poll_down<S>(
     upstream: &mut AnyStream,
     tracker: Option<&ConnHandle>,
     spliced: &mut bool,
+    splice_io: &mut impl FnMut(RawFd, RawFd, usize) -> io::Result<usize>,
 ) -> Poll<io::Result<()>>
 where
     S: AsyncRead + AsyncWrite + Unpin + std::any::Any,
@@ -567,6 +596,14 @@ where
                     Down::Closing
                 };
             }
+            Down::DrainPipe(buf, tail) => {
+                let mut writer = Counted {
+                    inner: &mut *client,
+                    tracker,
+                };
+                ready!(buf.poll_copy(cx, Pin::new(tail), Pin::new(&mut writer)))?;
+                *state = Down::Copy(PooledBuffer::new(take_buf()));
+            }
             Down::Copy(buf) => {
                 let mut writer = Counted {
                     inner: &mut *client,
@@ -595,15 +632,35 @@ where
                     }
                     *spliced = true;
                 }
-                let Some(pipe) = pipe.as_ref() else {
+                let Some(active_pipe) = pipe.as_ref() else {
                     continue;
                 };
-                ready!(poll_spliced(cx, pipe, left, from, to, |n| {
+                let count = |n| {
                     if let Some(tracker) = tracker {
                         tracker.add_download(n)
                     }
-                }))?;
-                *state = Down::Done;
+                };
+                match ready!(poll_spliced(
+                    cx,
+                    active_pipe,
+                    left,
+                    from,
+                    to,
+                    count,
+                    splice_io
+                )) {
+                    Ok(()) => *state = Down::Done,
+                    Err(error) if splice_unsupported(&error) => {
+                        let buf = PooledBuffer::new(take_buf());
+                        *state = match pipe.take() {
+                            Some(pipe) if *left != 0 => {
+                                Down::DrainPipe(buf, PipeTail { pipe, left: *left })
+                            }
+                            _ => Down::Copy(buf),
+                        };
+                    }
+                    Err(error) => return Poll::Ready(Err(error)),
+                }
             }
             Down::Closing => {
                 let mut writer = Counted {
@@ -622,7 +679,8 @@ where
 /// done. The upload stays in userspace (Vision writes raw by itself once
 /// Direct). The download is copied like `copy_bidirectional_pooled` until the
 /// upstream's reads are Direct and every buffered byte is with the client,
-/// then moves socket to socket in the kernel. Returns whether it did.
+/// then can move socket to socket in the kernel. Returns whether a splice pipe
+/// was opened.
 ///
 /// Counters and half-close follow the userspace relay; `DELETE
 /// /connections/{id}` is the caller's `select!`.
@@ -631,6 +689,19 @@ pub(crate) async fn relay_vision<S>(
     upstream: &mut AnyStream,
     tracker: Option<&ConnHandle>,
     half: &HalfOpen,
+) -> io::Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin + std::any::Any,
+{
+    relay_vision_with_splice(client, upstream, tracker, half, splice).await
+}
+
+async fn relay_vision_with_splice<S>(
+    client: &mut S,
+    upstream: &mut AnyStream,
+    tracker: Option<&ConnHandle>,
+    half: &HalfOpen,
+    mut splice_io: impl FnMut(RawFd, RawFd, usize) -> io::Result<usize>,
 ) -> io::Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin + std::any::Any,
@@ -653,6 +724,7 @@ where
             &mut *upstream,
             tracker,
             &mut spliced,
+            &mut splice_io,
         )?;
         if res_up.is_ready() || res_down.is_ready() {
             half.finish();
