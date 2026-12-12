@@ -40,7 +40,7 @@ use std::os::fd::{FromRawFd, RawFd};
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// `sing/common/network.DefaultFallbackDelay`: how long the first address gets
 /// before the other family starts.
-const DEFAULT_FALLBACK_DELAY: Duration = Duration::from_millis(300);
+pub(super) const DEFAULT_FALLBACK_DELAY: Duration = Duration::from_millis(300);
 /// Xray's default idle time and probe interval for outbound TCP keepalive.
 #[cfg_attr(not(unix), allow(dead_code))]
 const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(45);

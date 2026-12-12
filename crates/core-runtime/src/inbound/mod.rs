@@ -15,6 +15,7 @@ use crate::logging;
 use crate::route::{ConnContext, Decision, Router, hijack_routed_dns};
 
 pub mod direct;
+mod http_proxy;
 #[cfg(any(feature = "server-inbounds", test))]
 pub mod hysteria2;
 pub mod mixed;
@@ -788,7 +789,7 @@ where
             }
             drop(prefix);
             if let Some(tracker) = tracker {
-                let mut counted = Counted {
+                let mut counted = Counted::<_> {
                     inner: &mut client,
                     tracker: Some(tracker),
                 };
@@ -973,9 +974,8 @@ fn give_buf(buf: Vec<u8>) {
     BUF_POOL.give(buf);
 }
 
-/// The client side of a relay, counting what crosses it for the connection
-/// view: bytes read from it are upload, bytes written to it are download.
-struct Counted<'a, S> {
+/// Count bytes crossing a relay for the connection view.
+struct Counted<'a, S, const TO_ORIGIN: bool = false> {
     inner: &'a mut S,
     tracker: Option<&'a clash_state::ConnHandle>,
 }
@@ -995,7 +995,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<'_, S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<'_, S> {
+impl<S: AsyncWrite + Unpin, const TO_ORIGIN: bool> AsyncWrite for Counted<'_, S, TO_ORIGIN> {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1003,7 +1003,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<'_, S> {
     ) -> std::task::Poll<io::Result<usize>> {
         let poll = std::pin::Pin::new(&mut *self.inner).poll_write(cx, data);
         if let (std::task::Poll::Ready(Ok(n)), Some(tracker)) = (&poll, self.tracker) {
-            tracker.add_download(*n as u64);
+            if TO_ORIGIN {
+                tracker.add_upload(*n as u64);
+            } else {
+                tracker.add_download(*n as u64);
+            }
         }
         poll
     }
@@ -1961,7 +1965,7 @@ where
 {
     use std::sync::atomic::Ordering;
 
-    let mut client = Counted {
+    let mut client = Counted::<_> {
         inner: client,
         tracker,
     };
@@ -2058,7 +2062,7 @@ where
     .await
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Ip(SocketAddr),
     Domain(String, u16),

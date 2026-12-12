@@ -53,6 +53,63 @@ jobs:
           sudo env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" cargo test -p core-runtime --test exit_gate -- --nocapture
           sudo env "PATH=$PATH" "RUSTUP_HOME=$RUSTUP_HOME" "CARGO_HOME=$CARGO_HOME" cargo test -p core-runtime --test inbounds -- --nocapture
 
+  windows-gnu:
+    name: Windows GNU (rust-x)
+    runs-on: windows-latest
+    env:
+      CC_x86_64_pc_windows_gnu: gcc
+      AR_x86_64_pc_windows_gnu: ar
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: gcc
+      RUST_TEST_THREADS: 1
+      XRUST_WORKERS: 1
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Install verified w64devkit
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'w64devkit-x64-2.11.0.7z.exe'
+          Invoke-WebRequest 'https://github.com/skeeto/w64devkit/releases/download/v2.11.0/w64devkit-x64-2.11.0.7z.exe' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '54c2bb9962e8a30c8270e34c5efc3d5fee579f53087fa7d435b95fbba2af7b2b') {
+              throw 'Unexpected w64devkit SHA-256'
+          }
+          & 'C:/Program Files/7-Zip/7z.exe' x $archive "-o$env:RUNNER_TEMP" -y
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bin = Join-Path $env:RUNNER_TEMP 'w64devkit/bin'
+          $env:Path = "$bin;$env:Path"
+          # w64devkit includes the unwind routines in libgcc.a. Rust still looks for libgcc_eh.a.
+          $libgcc = & "$bin/gcc.exe" -print-libgcc-file-name
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $libgccEh = Join-Path (Split-Path $libgcc) 'libgcc_eh.a'
+          if (!(Test-Path -LiteralPath $libgccEh)) {
+              & "$bin/ar.exe" crs $libgccEh
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Test mixed, SOCKS and Clash API
+        run: cargo test --locked -p core-runtime --no-default-features --features rust-x --target x86_64-pc-windows-gnu --test inbounds --test socks_inbounds --test clash_views --test group_delay
+      - name: Build Windows core and record its digest
+        shell: pwsh
+        run: |
+          cargo build --locked -p core-cli --no-default-features --features rust-x --release --target x86_64-pc-windows-gnu
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $binary = 'target/x86_64-pc-windows-gnu/release/xrust.exe'
+          & "./$binary" version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $artifact = Join-Path $env:RUNNER_TEMP 'xrust-windows'
+          New-Item -ItemType Directory -Path $artifact -Force | Out-Null
+          Copy-Item -LiteralPath $binary -Destination $artifact
+          $sha256 = (Get-FileHash (Join-Path $artifact 'xrust.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha256  xrust.exe" | Set-Content -Path "$artifact/SHA256SUMS" -Encoding ascii
+          (git rev-parse HEAD) | Set-Content -Path "$artifact/source-commit.txt" -Encoding ascii
+      - uses: actions/upload-artifact@v6
+        with:
+          name: xrust-windows-x86_64-gnu
+          path: ${{ runner.temp }}/xrust-windows/
+          if-no-files-found: error
+
   differential:
     name: check vs sing-box-lx
     runs-on: ubuntu-24.04

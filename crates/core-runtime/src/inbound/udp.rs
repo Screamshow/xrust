@@ -77,18 +77,24 @@ pub(crate) async fn recv_in_scratch<R>(
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct FlowKey {
     source: SocketAddr,
-    dest: SocketAddr,
+    dest: Target,
+    scope: FlowScope,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum FlowScope {
+    Network,
+    Socks(u64),
     #[cfg(any(feature = "server-inbounds", test))]
-    hy2_session: Option<(u64, u32, Arc<str>)>,
+    Hy2(u64, u32, Arc<str>),
 }
 
 impl FlowKey {
     fn network(source: SocketAddr, dest: SocketAddr) -> Self {
         Self {
             source,
-            dest,
-            #[cfg(any(feature = "server-inbounds", test))]
-            hy2_session: None,
+            dest: Target::Ip(dest),
+            scope: FlowScope::Network,
         }
     }
 }
@@ -333,7 +339,7 @@ impl DatagramFrame {
     /// `Raw` needs no framing at all, so the send loops skip this entirely
     /// and hand `send` the recv-buffer slice â€” a `to_vec()` per datagram
     /// for a header of zero bytes.
-    pub(crate) fn apply_into(self, dest: SocketAddr, payload: &[u8], out: &mut Vec<u8>) {
+    pub(crate) fn apply_into(self, dest: &Target, payload: &[u8], out: &mut Vec<u8>) {
         out.clear();
         match self {
             DatagramFrame::Raw => out.extend_from_slice(payload),
@@ -347,14 +353,16 @@ impl DatagramFrame {
             DatagramFrame::PacketAddr => {
                 let mut body =
                     Vec::with_capacity(crate::outbound::packet::MAX_ADDR_PORT + payload.len());
-                let target = Target::Ip(dest);
-                let _ = crate::outbound::packet::put_addr_port(&mut body, &target);
+                let _ = crate::outbound::packet::put_addr_port(&mut body, dest);
                 body.extend_from_slice(payload);
                 out.extend_from_slice(&(body.len() as u16).to_be_bytes());
                 out.extend_from_slice(&body);
             }
             #[cfg(any(feature = "server-inbounds", test))]
             DatagramFrame::Xudp(id) => {
+                let Target::Ip(dest) = dest else {
+                    unreachable!("XUDP replies use an IP address");
+                };
                 let meta_len = if dest.is_ipv4() { 12u16 } else { 24u16 };
                 out.extend_from_slice(&meta_len.to_be_bytes());
                 out.extend_from_slice(&id.to_be_bytes());
@@ -402,6 +410,11 @@ pub(crate) enum Reply {
     /// reload gets `EADDRINUSE` (issue #5). The inbound owns the only strong
     /// handle, so aborting `serve` closes the port.
     Socket(Weak<UdpSocket>),
+    Socks {
+        socket: Weak<UdpSocket>,
+        association: u64,
+        lifetime: Weak<()>,
+    },
     #[cfg(any(feature = "server-inbounds", test))]
     Stream(Arc<tokio::sync::Mutex<AnyWrite>>),
     #[allow(dead_code)]
@@ -425,46 +438,70 @@ fn live(socket: &Weak<UdpSocket>) -> io::Result<Arc<UdpSocket>> {
 }
 
 impl Reply {
-    fn flow_key(&self, source: SocketAddr, dest: SocketAddr) -> FlowKey {
-        let key = FlowKey::network(source, dest);
-        #[cfg(any(feature = "server-inbounds", test))]
-        if let Self::Hy2 {
-            connection_id,
-            session_id,
-            destination,
-            ..
-        } = self
-        {
-            return FlowKey {
-                hy2_session: Some((*connection_id, *session_id, Arc::clone(destination))),
-                ..key
-            };
+    fn flow_key(&self, source: SocketAddr, dest: Target) -> FlowKey {
+        let scope = match self {
+            Self::Socks { association, .. } => FlowScope::Socks(*association),
+            #[cfg(any(feature = "server-inbounds", test))]
+            Self::Hy2 {
+                connection_id,
+                session_id,
+                destination,
+                ..
+            } => FlowScope::Hy2(*connection_id, *session_id, Arc::clone(destination)),
+            _ => FlowScope::Network,
+        };
+        FlowKey {
+            source,
+            dest,
+            scope,
         }
-        key
+    }
+
+    fn check_association(&self) -> io::Result<()> {
+        if let Self::Socks { lifetime, .. } = self
+            && lifetime.strong_count() == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "SOCKS UDP association closed",
+            ));
+        }
+        Ok(())
     }
 
     async fn send(
         &self,
         framed: &[u8],
         source: SocketAddr,
-        remote: SocketAddr,
+        remote: &Target,
     ) -> std::io::Result<()> {
         match self {
             Reply::Socket(socket) => live(socket)?.send_to(framed, source).await.map(|_| ()),
+            Reply::Socks { socket, .. } => {
+                self.check_association()?;
+                live(socket)?.send_to(framed, source).await.map(|_| ())
+            }
             #[cfg(any(feature = "server-inbounds", test))]
             Reply::Stream(writer) => {
                 let mut writer = writer.lock().await;
                 writer.write_all(framed).await?;
                 writer.flush().await
             }
-            Reply::Tun { sender } => sender
-                .send(TunReply {
-                    src: remote,
-                    dest: source,
-                    payload: framed.to_vec(),
-                })
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tun reply channel closed")),
+            Reply::Tun { sender } => {
+                let Target::Ip(remote) = remote else {
+                    unreachable!("TUN replies use an IP address");
+                };
+                sender
+                    .send(TunReply {
+                        src: *remote,
+                        dest: source,
+                        payload: framed.to_vec(),
+                    })
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "tun reply channel closed")
+                    })
+            }
             #[cfg(any(feature = "server-inbounds", test))]
             Reply::Hy2 {
                 session_id,
@@ -482,6 +519,54 @@ impl Reply {
                     io::Error::new(io::ErrorKind::BrokenPipe, "hysteria2 reply channel closed")
                 }),
         }
+    }
+}
+
+/// One SOCKS control connection owns its relay and its flows, while all
+/// associations on a listener share the hub's flow limit.
+pub(crate) struct SocksAssociation<'a> {
+    hub: &'a Arc<UdpHub>,
+    id: u64,
+    lifetime: Option<Arc<()>>,
+    reply: Reply,
+}
+
+impl SocksAssociation<'_> {
+    pub async fn forward(
+        &self,
+        source: SocketAddr,
+        target: Target,
+        payload: &[u8],
+        tag: &str,
+    ) -> io::Result<()> {
+        let key = self.reply.flow_key(source, target);
+        if self.hub.try_existing_key(&key, payload) {
+            return Ok(());
+        }
+        self.hub
+            .handle_key(self.reply.clone(), &key, payload, tag, &key.dest)
+            .await
+    }
+}
+
+impl Drop for SocksAssociation<'_> {
+    fn drop(&mut self) {
+        drop(self.lifetime.take());
+        let scope = FlowScope::Socks(self.id);
+        self.hub.flows.write().expect("flows").retain(|key, flow| {
+            if key.scope != scope {
+                return true;
+            }
+            if let Some(tracker) = &flow.tracker {
+                tracker.close_signal().close();
+            }
+            false
+        });
+        self.hub
+            .held
+            .lock()
+            .expect("held")
+            .retain(|key, _| key.scope != scope);
     }
 }
 
@@ -513,8 +598,7 @@ pub(crate) struct FlowOpener {
 
 impl FlowOpener {
     pub async fn run(mut self, reply: Reply, tag: &str) -> io::Result<()> {
-        let FlowKey { source, dest, .. } = self.key;
-        let target = Target::Ip(dest);
+        let source = self.key.source;
         let mut next = self.first.take();
         loop {
             let payload = match next.take() {
@@ -526,7 +610,7 @@ impl FlowOpener {
             };
             let Some(flow) = self
                 .hub
-                .flow_for(reply.clone(), source, dest, &payload, tag, &target)
+                .flow_for(reply.clone(), &self.key, &payload, tag, &self.key.dest)
                 .await?
             else {
                 continue;
@@ -541,11 +625,11 @@ impl FlowOpener {
                 let frame = self.hub.frame;
                 let reply = reply.clone();
                 let tag = tag.to_string();
+                let key = self.key.clone();
                 self.hub.spawn_task(async move {
                     let _slot = slot;
                     if let Err(err) =
-                        UdpHub::hijack_one(frame, &generation, reply, source, dest, &payload, &tag)
-                            .await
+                        UdpHub::hijack_one(frame, &generation, reply, &key, &payload, &tag).await
                     {
                         logging::debug(format_args!("udp hijack-dns {tag} {source}: {err}"));
                     }
@@ -553,7 +637,7 @@ impl FlowOpener {
                 continue;
             }
             self.hub
-                .deliver(&flow, reply.clone(), source, dest, &payload, tag)
+                .deliver(&flow, reply.clone(), &self.key, &payload, tag)
                 .await?;
         }
     }
@@ -638,6 +722,22 @@ impl UdpHub {
         self.pending_count.store(0, Ordering::Release);
     }
 
+    pub fn socks_association(self: &Arc<Self>, socket: &Arc<UdpSocket>) -> SocksAssociation<'_> {
+        static NEXT_ASSOCIATION: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ASSOCIATION.fetch_add(1, Ordering::Relaxed);
+        let lifetime = Arc::new(());
+        SocksAssociation {
+            hub: self,
+            id,
+            reply: Reply::Socks {
+                socket: Arc::downgrade(socket),
+                association: id,
+                lifetime: Arc::downgrade(&lifetime),
+            },
+            lifetime: Some(lifetime),
+        }
+    }
+
     fn spawn_task(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
         let mut tasks = self.tasks.lock().expect("UDP tasks");
         let Some(tasks) = tasks.as_mut() else { return };
@@ -656,8 +756,11 @@ impl UdpHub {
     /// which needs the async exchange), and the caller should fall back to
     /// spawning the full [`UdpHub::handle`].
     pub fn try_existing(&self, source: SocketAddr, dest: SocketAddr, payload: &[u8]) -> bool {
-        let key = FlowKey::network(source, dest);
-        let flow = self.flows.read().expect("flows").get(&key).cloned();
+        self.try_existing_key(&FlowKey::network(source, dest), payload)
+    }
+
+    fn try_existing_key(&self, key: &FlowKey, payload: &[u8]) -> bool {
+        let flow = self.flows.read().expect("flows").get(key).cloned();
         let Some(flow) = flow else {
             return false;
         };
@@ -669,7 +772,7 @@ impl UdpHub {
             .as_ref()
             .is_some_and(|tracker| tracker.is_closed())
         {
-            self.remove_flow(&key, sock);
+            self.remove_flow(key, sock);
             return false;
         }
         // while a writer is draining the backlog, new packets go behind it:
@@ -806,13 +909,25 @@ impl UdpHub {
         tag: &str,
         target: &Target,
     ) -> std::io::Result<()> {
+        let key = reply.flow_key(source, Target::Ip(dest));
+        self.handle_key(reply, &key, payload, tag, target).await
+    }
+
+    async fn handle_key(
+        self: &Arc<Self>,
+        reply: Reply,
+        key: &FlowKey,
+        payload: &[u8],
+        tag: &str,
+        target: &Target,
+    ) -> io::Result<()> {
         let Some(flow) = self
-            .flow_for(reply.clone(), source, dest, payload, tag, target)
+            .flow_for(reply.clone(), key, payload, tag, target)
             .await?
         else {
             return Ok(());
         };
-        self.deliver(&flow, reply, source, dest, payload, tag).await
+        self.deliver(&flow, reply, key, payload, tag).await
     }
 
     /// The live flow `payload` goes to, opening it if needed; datagrams a
@@ -821,37 +936,39 @@ impl UdpHub {
     async fn flow_for(
         self: &Arc<Self>,
         reply: Reply,
-        source: SocketAddr,
-        dest: SocketAddr,
+        key: &FlowKey,
         payload: &[u8],
         tag: &str,
         target: &Target,
     ) -> std::io::Result<Option<RoutedFlow>> {
-        let key = reply.flow_key(source, dest);
-        if let Some(flow) = self.live_flow(&key) {
+        if let Some(flow) = self.live_flow(key) {
             return Ok(Some(flow));
         }
-        let _gate = self.gate(&key).lock_owned().await;
-        if let Some(existing) = self.live_flow(&key) {
+        let _gate = self.gate(key).lock_owned().await;
+        if let Some(existing) = self.live_flow(key) {
             return Ok(Some(existing));
         }
         let mut held = self
             .held
             .lock()
             .expect("held")
-            .remove(&key)
+            .remove(key)
             .unwrap_or_default();
         let first = held.is_empty();
         held.push(payload.to_vec());
         let force = held.len() >= MAX_SNIFF_DATAGRAMS;
         match self
-            .open_flow(reply.clone(), &key, tag, target, &held, force)
+            .open_flow(reply.clone(), key, tag, target, &held, force)
             .await?
         {
             Opened::Wait(timeout) => {
-                self.held.lock().expect("held").insert(key.clone(), held);
+                {
+                    let mut pending = self.held.lock().expect("held");
+                    reply.check_association()?;
+                    pending.insert(key.clone(), held);
+                }
                 if first {
-                    self.route_held_after(key, timeout, reply, tag, target);
+                    self.route_held_after(key.clone(), timeout, reply, tag, target);
                 }
                 Ok(None)
             }
@@ -859,7 +976,7 @@ impl UdpHub {
                 // the held ones go first; this datagram goes after them
                 held.pop();
                 for earlier in &held {
-                    self.deliver(&flow, reply.clone(), source, dest, earlier, tag)
+                    self.deliver(&flow, reply.clone(), key, earlier, tag)
                         .await?;
                 }
                 Ok(Some(flow))
@@ -913,14 +1030,13 @@ impl UdpHub {
         &self,
         flow: &RoutedFlow,
         reply: Reply,
-        source: SocketAddr,
-        dest: SocketAddr,
+        key: &FlowKey,
         payload: &[u8],
         tag: &str,
     ) -> std::io::Result<()> {
         match flow {
             RoutedFlow::Dns(generation) => {
-                Self::hijack_one(self.frame, generation, reply, source, dest, payload, tag).await
+                Self::hijack_one(self.frame, generation, reply, key, payload, tag).await
             }
             RoutedFlow::Outbound(flow) => {
                 let FlowKind::Outbound { sock } = &flow.kind else {
@@ -952,7 +1068,7 @@ impl UdpHub {
             let Some(hub) = hub.upgrade() else {
                 return;
             };
-            let FlowKey { source, dest, .. } = key;
+            let source = key.source;
             let _gate = hub.gate(&key).lock_owned().await;
             // a later datagram may have completed the sniff meanwhile
             let Some(held) = hub.held.lock().expect("held").remove(&key) else {
@@ -971,7 +1087,7 @@ impl UdpHub {
             };
             for datagram in &held {
                 if let Err(err) = hub
-                    .deliver(&flow, reply.clone(), source, dest, datagram, &tag)
+                    .deliver(&flow, reply.clone(), &key, datagram, &tag)
                     .await
                 {
                     logging::debug(format_args!("udp {tag} {source}: {err}"));
@@ -1017,6 +1133,7 @@ impl UdpHub {
         datagrams: &[Vec<u8>],
         force: bool,
     ) -> std::io::Result<Opened> {
+        reply.check_association()?;
         let source = key.source;
         let mut ctx = ConnContext::new(tag, source, target.clone(), "udp");
         let views: Vec<&[u8]> = datagrams.iter().map(Vec::as_slice).collect();
@@ -1031,6 +1148,7 @@ impl UdpHub {
             "udp {tag} {source} -> {} => {:?}",
             ctx.destination, decision
         ));
+        let mut reverse = None;
         let flow = match decision {
             Decision::HijackDns => Flow {
                 bittorrent: None,
@@ -1077,9 +1195,9 @@ impl UdpHub {
                     connection.destination,
                     &self.router.bittorrent_peers,
                 );
-                let reverse = reverse_flow(
+                reverse = Some(reverse_flow(
                     Arc::clone(&sock),
-                    reply,
+                    reply.clone(),
                     self.frame,
                     tag.to_owned(),
                     timeout,
@@ -1087,8 +1205,7 @@ impl UdpHub {
                     key.clone(),
                     Some(Arc::clone(&tracker)),
                     bittorrent.clone(),
-                );
-                self.spawn_task(reverse);
+                ));
                 Flow {
                     bittorrent,
                     tracker: Some(tracker),
@@ -1104,6 +1221,7 @@ impl UdpHub {
         let flow = Arc::new(flow);
         let evicted = {
             let mut flows = self.flows.write().expect("flows");
+            reply.check_association()?;
             let oldest = if flows.len() >= self.max_flows && !flows.contains_key(key) {
                 flows
                     .iter()
@@ -1115,6 +1233,9 @@ impl UdpHub {
             flows.insert(key.clone(), Arc::clone(&flow));
             oldest.and_then(|oldest| flows.remove(&oldest))
         };
+        if let Some(reverse) = reverse {
+            self.spawn_task(reverse);
+        }
         // the close signal ends its reverse task and releases the socket
         if let Some(tracker) = evicted.as_ref().and_then(|old| old.tracker.as_ref()) {
             crate::clash_state::close(tracker.id());
@@ -1130,11 +1251,11 @@ impl UdpHub {
         frame: DatagramFrame,
         generation: &RoutingGeneration,
         reply: Reply,
-        source: SocketAddr,
-        dest: SocketAddr,
+        key: &FlowKey,
         payload: &[u8],
         tag: &str,
     ) -> std::io::Result<()> {
+        let FlowKey { source, dest, .. } = key;
         let meta = QueryMeta {
             inbound: Some(tag.to_string()),
             source: Some(source.ip()),
@@ -1154,11 +1275,11 @@ impl UdpHub {
             resp.len()
         ));
         if frame == DatagramFrame::Raw {
-            reply.send(&resp, source, dest).await?;
+            reply.send(&resp, *source, dest).await?;
         } else {
             let mut framed = Vec::new();
             frame.apply_into(dest, &resp, &mut framed);
-            reply.send(&framed, source, dest).await?;
+            reply.send(&framed, *source, dest).await?;
         }
         Ok(())
     }
@@ -1270,17 +1391,22 @@ pub(crate) fn udp_destination(destination: &Target) -> std::io::Result<SocketAdd
 
 /// SOCKS5 UDP datagram header `[RSV][RSV][FRAG][ATYP][ADDR][PORT]` + payload,
 /// appended to `out` (cleared by the caller through `apply_into`).
-fn socks_udp_datagram(dest: SocketAddr, payload: &[u8], out: &mut Vec<u8>) {
+fn socks_udp_datagram(dest: &Target, payload: &[u8], out: &mut Vec<u8>) {
     out.reserve(10 + payload.len());
     out.extend_from_slice(&[0, 0, 0]);
-    match dest.ip() {
-        IpAddr::V4(ip) => {
+    match dest {
+        Target::Ip(SocketAddr::V4(addr)) => {
             out.push(0x01);
-            out.extend_from_slice(&ip.octets());
+            out.extend_from_slice(&addr.ip().octets());
         }
-        IpAddr::V6(ip) => {
+        Target::Ip(SocketAddr::V6(addr)) => {
             out.push(0x04);
-            out.extend_from_slice(&ip.octets());
+            out.extend_from_slice(&addr.ip().octets());
+        }
+        Target::Domain(host, _) => {
+            // The input SOCKS header already bounded the name by one byte.
+            out.extend_from_slice(&[0x03, host.len() as u8]);
+            out.extend_from_slice(host.as_bytes());
         }
     }
     out.extend_from_slice(&dest.port().to_be_bytes());
@@ -1299,7 +1425,7 @@ async fn reverse_flow(
     tracker: Option<Arc<crate::clash_state::ConnHandle>>,
     bittorrent: Option<Arc<UdpObservation>>,
 ) {
-    let FlowKey { source, dest, .. } = key;
+    let FlowKey { source, dest, .. } = &key;
     // the datagram being replied, as large as the largest so far
     let mut datagram = Vec::new();
     // framing buffer for non-Raw frames, kept across datagrams so the
@@ -1340,7 +1466,7 @@ async fn reverse_flow(
                     frame.apply_into(dest, &datagram, &mut out);
                     &out
                 };
-                if let Err(err) = reply.send(framed, source, dest).await {
+                if let Err(err) = reply.send(framed, *source, dest).await {
                     logging::debug(format_args!("udp reverse {tag} {source}: {err}"));
                     hub.remove_flow(&key, &outbound);
                     return;
@@ -1367,6 +1493,28 @@ async fn reverse_flow(
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn socks_relay_keys_and_reply_addresses_preserve_the_association_and_domain() {
+        let lifetime = Arc::new(());
+        let reply = |association| Reply::Socks {
+            socket: Weak::new(),
+            association,
+            lifetime: Arc::downgrade(&lifetime),
+        };
+        let source = "127.0.0.1:12345".parse().unwrap();
+        let one = Target::Domain("one.test".to_owned(), 53);
+        let two = Target::Domain("two.test".to_owned(), 53);
+        assert!(reply(1).flow_key(source, one.clone()) != reply(1).flow_key(source, two));
+        assert!(reply(1).flow_key(source, one.clone()) != reply(2).flow_key(source, one.clone()));
+
+        let mut framed = Vec::new();
+        DatagramFrame::Socks.apply_into(&one, b"answer", &mut framed);
+        assert_eq!(&framed, b"\x00\x00\x00\x03\x08one.test\x00\x35answer");
+        let reply = reply(1);
+        drop(lifetime);
+        assert!(reply.check_association().is_err());
+    }
+
     #[tokio::test]
     async fn hy2_named_destinations_share_a_session_but_keep_distinct_keys_and_reply_addresses() {
         let (sender, mut replies) = tokio::sync::mpsc::channel(2);
@@ -1377,12 +1525,15 @@ mod tests {
             sender: sender.clone(),
         };
         let peer = "127.0.0.1:12345".parse().unwrap();
-        let socket_address = "0.0.0.0:443".parse().unwrap();
+        let socket_address = Target::Ip("0.0.0.0:443".parse().unwrap());
         let first = reply("one.invalid:443");
         let second = reply("two.invalid:443");
-        assert!(first.flow_key(peer, socket_address) != second.flow_key(peer, socket_address));
+        assert!(
+            first.flow_key(peer, socket_address.clone())
+                != second.flow_key(peer, socket_address.clone())
+        );
         for (route, expected) in [(first, "one.invalid:443"), (second, "two.invalid:443")] {
-            route.send(b"answer", peer, socket_address).await.unwrap();
+            route.send(b"answer", peer, &socket_address).await.unwrap();
             let received = replies.recv().await.unwrap();
             assert_eq!(&*received.src, expected);
             assert_eq!(received.session_id, 2);
@@ -1702,17 +1853,11 @@ mod tests {
         let router = instance.router();
         let retired = Arc::downgrade(&router.inner());
         let hub = UdpHub::new(router, wait, DatagramFrame::Raw);
+        let key = FlowKey::network(source, dest);
         // Suspend a normal first packet at the boundary where the opener
         // has chosen DNS but has yet to dispatch the exchange.
         let first = hub
-            .flow_for(
-                reply.clone(),
-                source,
-                dest,
-                &query,
-                "test",
-                &Target::Ip(dest),
-            )
+            .flow_for(reply.clone(), &key, &query, "test", &key.dest)
             .await
             .unwrap()
             .unwrap();
@@ -1722,7 +1867,7 @@ mod tests {
         next["route"]["rules"] = json!([]);
         instance.reload_in_place(&next).await.unwrap();
 
-        hub.deliver(&first, reply.clone(), source, dest, &query, "test")
+        hub.deliver(&first, reply.clone(), &key, &query, "test")
             .await
             .unwrap();
         drop(first);
@@ -2041,13 +2186,13 @@ mod tests {
     /// payload, with the address nowhere in it.
     #[test]
     fn length_prefixed_frames_carry_no_address() {
-        let dest = "10.0.0.1:53".parse::<SocketAddr>().expect("addr");
+        let dest = Target::Ip("10.0.0.1:53".parse().expect("addr"));
         let mut out = Vec::new();
-        DatagramFrame::LengthPrefixed.apply_into(dest, b"hello", &mut out);
+        DatagramFrame::LengthPrefixed.apply_into(&dest, b"hello", &mut out);
         assert_eq!(out, b"\x00\x05hello".to_vec());
-        DatagramFrame::Raw.apply_into(dest, b"hello", &mut out);
+        DatagramFrame::Raw.apply_into(&dest, b"hello", &mut out);
         assert_eq!(out, b"hello".to_vec());
-        DatagramFrame::Socks.apply_into(dest, b"hello", &mut out);
+        DatagramFrame::Socks.apply_into(&dest, b"hello", &mut out);
         assert_eq!(&out[..3], &[0, 0, 0]);
         assert_eq!(&out[3..], b"\x01\x0a\x00\x00\x01\x00\x35hello");
     }
@@ -2057,11 +2202,11 @@ mod tests {
     /// short would eat the next frame's length.
     #[test]
     fn a_length_prefix_covers_its_whole_payload() {
-        let dest = "10.0.0.1:53".parse::<SocketAddr>().expect("addr");
+        let dest = Target::Ip("10.0.0.1:53".parse().expect("addr"));
         for len in [1usize, 2, 255, 1400, 65_535] {
             let payload = vec![(len % 251) as u8; len];
             let mut framed = Vec::new();
-            DatagramFrame::LengthPrefixed.apply_into(dest, &payload, &mut framed);
+            DatagramFrame::LengthPrefixed.apply_into(&dest, &payload, &mut framed);
             assert_eq!(framed.len(), len + 2, "{len}");
             assert_eq!(
                 u16::from_be_bytes([framed[0], framed[1]]) as usize,
@@ -2074,16 +2219,16 @@ mod tests {
 
     #[test]
     fn packetaddr_frame_roundtrip() {
-        let dest = "1.2.3.4:53".parse::<SocketAddr>().expect("addr");
+        let dest = Target::Ip("1.2.3.4:53".parse().expect("addr"));
         let payload = b"dns-packet";
         let mut framed = Vec::new();
-        DatagramFrame::PacketAddr.apply_into(dest, payload, &mut framed);
+        DatagramFrame::PacketAddr.apply_into(&dest, payload, &mut framed);
         assert!(framed.len() > 2);
         let len = u16::from_be_bytes([framed[0], framed[1]]) as usize;
         assert_eq!(len, framed.len() - 2);
         let (got_target, got_payload) =
             crate::outbound::packet::take_addr_port(&framed[2..]).expect("take addr port");
-        assert_eq!(got_target, Target::Ip(dest));
+        assert_eq!(got_target, dest);
         assert_eq!(got_payload, payload);
     }
 

@@ -5,6 +5,7 @@
 use portable_atomic::AtomicU64;
 use std::collections::HashMap;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -13,6 +14,7 @@ use serde_json::Value;
 
 use crate::inbound::{AnyStream, Target, network_includes_tcp, network_includes_udp};
 use crate::logging;
+use crate::outbound::dial::{DEFAULT_FALLBACK_DELAY, dial_fast_fallback, resolve};
 use crate::outbound::packet::{CloseUdpFlowOnDrop, UdpBridgePolicy};
 use crate::outbound::proxy::{server_endpoint, server_host};
 use crate::outbound::quic::{
@@ -20,7 +22,7 @@ use crate::outbound::quic::{
     PoolLease, QuicStream, QuicTunnelDefaults, QuicTunnelOptions, SalamanderRelay,
     SalamanderSocket, VarintReader, bind_udp, bind_udp_loopback, dest_string, io_from_datagram,
     io_from_quinn, pick_port_from_ranges, put_varint, quic_go_client_shape, random_padding,
-    read_varint, resolve_host, spawn_hop_relay, udp_loopback_pair,
+    read_varint, spawn_hop_relay, udp_loopback_pair,
 };
 use crate::outbound::urltest::parse_duration;
 use crate::tls_client::TlsOptions;
@@ -314,7 +316,20 @@ impl Hysteria2 {
 
     async fn dial(&self) -> io::Result<Arc<Hy2Shared>> {
         let port = self.pick_port();
-        let addr = resolve_host(&self.server, port).await?;
+        let addresses = resolve(&self.server, port).await?;
+        match addresses.as_slice() {
+            [] => Err(io::Error::other(format!("no address for {}", self.server))),
+            [addr] => self.dial_address(*addr).await,
+            _ => {
+                dial_fast_fallback(addresses, DEFAULT_FALLBACK_DELAY, |addr| {
+                    self.dial_address(addr)
+                })
+                .await
+            }
+        }
+    }
+
+    async fn dial_address(&self, addr: SocketAddr) -> io::Result<Arc<Hy2Shared>> {
         let (mut ep_config, mut transport) = self.quic.build_hy2_configs(self.congestion());
         let quic_tls = self.tls.quic_config(&[b"h3"])?.with_hy2_chrome()?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(quic_tls));
@@ -369,7 +384,7 @@ impl Hysteria2 {
             let relay = spawn_hop_relay(
                 addr.ip(),
                 self.server_port_ranges.clone(),
-                port,
+                addr.port(),
                 hop_interval,
                 self.hop_interval_max,
                 self.obfs_password.clone(),
@@ -408,12 +423,8 @@ impl Hysteria2 {
         .await;
         let (server_udp, send_request, driver) = match auth {
             Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
-                endpoint.close(quinn::VarInt::from_u32(0), b"");
-                return Err(e);
-            }
+            Ok(Err(e)) => return Err(e),
             Err(_) => {
-                endpoint.close(quinn::VarInt::from_u32(0), b"");
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "hysteria2: auth timeout",
@@ -659,10 +670,6 @@ async fn h3_auth(
     let (mut connection, mut send_request) = h3::client::new(h3)
         .await
         .map_err(|e| io::Error::other(format!("hysteria2: http/3 handshake: {e}")))?;
-    let driver = tokio::spawn(async move {
-        let _ = std::future::poll_fn(|cx| connection.poll_close(cx)).await;
-    });
-
     let request = http::Request::builder()
         .method("POST")
         .uri("https://hysteria/auth")
@@ -692,21 +699,17 @@ async fn h3_auth(
         {}
         let _ = stream.recv_trailers().await;
         Ok::<_, io::Error>(response)
-    }
-    .await;
-
-    let response = match response {
-        Ok(r) => r,
-        Err(e) => {
-            driver.abort();
-            conn.close(quinn::VarInt::from_u32(0), b"");
-            return Err(e);
+    };
+    // Keep the HTTP/3 driver inside the dial until auth succeeds. Cancelling
+    // a losing address or an expired dial then drops all its QUIC handles.
+    let response = tokio::select! {
+        result = response => result?,
+        err = std::future::poll_fn(|cx| connection.poll_close(cx)) => {
+            return Err(io::Error::other(format!("hysteria2: auth connection: {err}")));
         }
     };
     let status = response.status().as_u16();
     if status != AUTH_STATUS_OK {
-        driver.abort();
-        conn.close(quinn::VarInt::from_u32(0), b"");
         return Err(io::Error::other(format!(
             "hysteria2: authentication failed, status code: {status}"
         )));
@@ -717,6 +720,9 @@ async fn h3_auth(
         .and_then(|v| v.to_str().ok())
         .map(go_parse_bool)
         .unwrap_or(false);
+    let driver = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| connection.poll_close(cx)).await;
+    });
     Ok((udp_enabled, send_request, driver))
 }
 
@@ -1125,6 +1131,46 @@ mod tests {
 
     async fn udp_test_pair() -> (Hysteria2, std::net::SocketAddr) {
         (start_test_client().await, udp_echo().await)
+    }
+
+    #[tokio::test]
+    async fn dial_falls_back_to_the_second_dns_address() {
+        use serde_json::json;
+        use tokio::net::UdpSocket;
+
+        let mut config = test_client_config("127.0.0.1", false).await;
+        let port = config["server_port"].as_u64().unwrap() as u16;
+        // The preferred IPv6 address receives UDP but never answers QUIC.
+        let preferred = UdpSocket::bind(("::1", port)).await.unwrap();
+        config["server"] = json!("hy2-fixture.test");
+        config["tls"]["certificate"] = json!(CERT_PEM);
+        config["tls"]["insecure"] = json!(false);
+        let root = json!({
+            "dns": {"strategy": "prefer_ipv6", "servers": [{
+                "type": "hosts", "tag": "fixture", "path": [],
+                "predefined": {"hy2-fixture.test": ["::1", "127.0.0.1"]}
+            }]},
+            "outbounds": [config],
+            "route": {"final": "hy2-out"}
+        });
+        let instance = crate::start(&root).await.unwrap();
+        let router = instance.router();
+        let echo = Target::Ip(udp_echo().await);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let socket = router
+                .connect_udp_index(router.default_index(), &echo)
+                .await
+                .unwrap();
+            socket.send(b"dns address fallback").await.unwrap();
+            let mut answer = [0; 64];
+            let len = socket.recv(&mut answer).await.unwrap();
+            assert_eq!(&answer[..len], b"dns address fallback");
+            let mut initial = [0; 2048];
+            assert!(preferred.recv(&mut initial).await.unwrap() >= 1200);
+        })
+        .await
+        .expect("fallback via IPv4");
+        instance.shutdown();
     }
 
     #[tokio::test]

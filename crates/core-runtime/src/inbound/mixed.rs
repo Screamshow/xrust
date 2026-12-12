@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-use crate::inbound::udp::{DEFAULT_UDP_TIMEOUT, DatagramFrame, Reply, UdpHub};
+use crate::inbound::udp::{DEFAULT_UDP_TIMEOUT, DatagramFrame, UdpHub};
 use crate::inbound::{
     ClientConn, Target, network_includes_udp, pump_conn_tracked_owned, require_u16,
     socks_failure_reply, socks_success_reply,
@@ -148,7 +148,7 @@ async fn handle_conn(
         0x05 if flavor != Flavor::Http => socks5(stream, peer, tag, users, router, udp).await,
         0x04 if flavor != Flavor::Http => socks4(stream, peer, tag, users, router).await,
         0x04 | 0x05 => Err(io::Error::other("socks request on an http inbound")),
-        byte => http(stream, byte, peer, tag, users, router).await,
+        byte => super::http_proxy::serve(stream, byte, peer, tag, users, router).await,
     }
 }
 
@@ -480,61 +480,40 @@ async fn socks_udp_associate(
     stream.write_all(&socks_success_reply(bnd)).await?;
     logging::info(format_args!("mixed[{tag}] UDP ASSOCIATE relay {bnd}"));
 
-    let relay_task = {
-        let relay = Arc::clone(&relay);
-        let hub = Arc::clone(&hub);
-        let tag = tag.to_string();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                match relay.recv_from(&mut buf).await {
-                    Ok((n, source)) => match parse_socks_udp_datagram(&buf[..n]).await {
-                        Some((dest, offset)) => {
-                            if hub.try_existing(source, dest, &buf[offset..n]) {
-                                continue;
-                            }
-                            if let Err(err) = hub
-                                .handle(
-                                    Reply::Socket(Arc::downgrade(&relay)),
-                                    source,
-                                    dest,
-                                    &buf[offset..n],
-                                    &tag,
-                                )
-                                .await
-                            {
-                                logging::debug(format_args!(
-                                    "mixed[{tag}] udp relay {source}: {err}"
-                                ));
-                            }
-                        }
-                        None => logging::debug(format_args!(
-                            "mixed[{tag}] udp relay: invalid datagram ({n}B)"
-                        )),
-                    },
-                    Err(err) => {
-                        logging::debug(format_args!("mixed[{tag}] udp relay recv: {err}"));
-                        return;
-                    }
-                }
+    let association = hub.socks_association(&relay);
+    let forward = async {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let (n, source) = relay.recv_from(&mut buf).await?;
+            let Some((target, offset)) = parse_socks_udp_datagram(&buf[..n]) else {
+                logging::debug(format_args!(
+                    "mixed[{tag}] udp relay: invalid datagram ({n}B)"
+                ));
+                continue;
+            };
+            if let Err(err) = association
+                .forward(source, target, &buf[offset..n], tag)
+                .await
+            {
+                logging::debug(format_args!("mixed[{tag}] udp relay {source}: {err}"));
             }
-        })
+        }
     };
 
-    let mut byte = [0u8; 1];
-    loop {
-        match stream.read(&mut byte).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => continue,
-        }
+    let control = async {
+        let mut discard = [0u8; 64];
+        while matches!(stream.read(&mut discard).await, Ok(n) if n != 0) {}
+    };
+    tokio::select! {
+        biased;
+        _ = control => Ok(()),
+        result = forward => result,
     }
-    relay_task.abort();
-    Ok(())
 }
 
 /// `[RSV][RSV][FRAG][ATYP][ADDR][PORT][payload]` → (destination, payload
-/// offset). Domain targets resolve through the DNS service.
-async fn parse_socks_udp_datagram(data: &[u8]) -> Option<(SocketAddr, usize)> {
+/// offset). The router receives the original SOCKS address.
+fn parse_socks_udp_datagram(data: &[u8]) -> Option<(Target, usize)> {
     if data.len() < 4 || data[0] != 0 || data[1] != 0 || data[2] != 0 {
         return None;
     }
@@ -554,599 +533,24 @@ async fn parse_socks_udp_datagram(data: &[u8]) -> Option<(SocketAddr, usize)> {
             (IpAddr::V6(octets.into()), 20)
         }
         0x03 => {
-            let len = *data.get(4)? as usize;
-            let end = 5 + len + 2;
-            if data.len() < end {
+            let len = usize::from(*data.get(4)?);
+            let offset = 5 + len;
+            let host = std::str::from_utf8(data.get(5..offset)?).ok()?;
+            if host.is_empty() {
                 return None;
             }
-            let host = std::str::from_utf8(&data[5..5 + len]).ok()?;
-            let ip = match host.parse::<IpAddr>() {
-                Ok(ip) => ip,
-                Err(_) => {
-                    let service = crate::dns::current()?;
-                    *service.resolve(host).await.ok()?.first()?
-                }
-            };
-            // the port follows the name; `end` already includes it
-            (ip, 5 + len)
+            let port = u16::from_be_bytes(data.get(offset..offset + 2)?.try_into().ok()?);
+            return Some((Target::Domain(host.to_owned(), port), offset + 2));
         }
         _ => return None,
     };
     let port = u16::from_be_bytes([data[offset], data[offset + 1]]);
-    Some((SocketAddr::new(ip, port), offset + 2))
-}
-
-/// Hop-by-hop headers removed before forwarding (RFC 9110 §7.6.1 +
-/// reference `removeHopByHopHeaders`).
-const HOP_BY_HOP: [&str; 9] = [
-    "connection",
-    "proxy-connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-];
-
-async fn http(
-    mut stream: TcpStream,
-    first_byte: u8,
-    peer: SocketAddr,
-    tag: &str,
-    users: &[(String, String)],
-    router: &Arc<Router>,
-) -> io::Result<()> {
-    let head = read_http_head(&mut stream, first_byte).await?;
-    let head_text = String::from_utf8_lossy(&head).into_owned();
-    let mut lines = head_text.split("\r\n");
-    let request_line = lines.next().unwrap_or_default();
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_string();
-    let uri = parts.next().unwrap_or_default().to_string();
-    let version = parts.next().unwrap_or("HTTP/1.1").to_string();
-
-    if !users.is_empty() && !proxy_auth_ok(&head_text, users) {
-        stream
-            .write_all(
-                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
-                  Proxy-Authenticate: Basic realm=\"xrust\"\r\n\
-                  Content-Length: 0\r\n\r\n",
-            )
-            .await?;
-        return Err(io::Error::other("proxy auth failed"));
-    }
-
-    if method.eq_ignore_ascii_case("CONNECT") {
-        return http_connect(stream, peer, tag, router, &uri).await;
-    }
-
-    http_forward(
-        stream, peer, tag, router, &method, &uri, &version, &head_text,
-    )
-    .await
-}
-
-async fn http_connect(
-    mut stream: TcpStream,
-    peer: SocketAddr,
-    tag: &str,
-    router: &Arc<Router>,
-    authority: &str,
-) -> io::Result<()> {
-    let Some((host, port)) = authority.rsplit_once(':') else {
-        stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-            .await?;
-        return Err(io::Error::other("CONNECT without port"));
-    };
-    let port: u16 = port.parse().map_err(|_| io::Error::other("bad port"))?;
-    let target = if host.parse::<IpAddr>().is_ok() {
-        Target::Ip(SocketAddr::new(host.parse().expect("checked"), port))
-    } else {
-        Target::Domain(host.to_string(), port)
-    };
-
-    // Reference serves the 200 before route/dial; a later failure just closes.
-    stream
-        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-        .await?;
-
-    let mut client = ClientConn::http(stream);
-    let mut ctx = ConnContext::new(tag, peer, target, "tcp");
-
-    let generation = router.generation();
-    let decision = generation
-        .scope(router.route(&mut client, &mut ctx))
-        .await?;
-    match decision {
-        Decision::HijackDns => {
-            logging::info(format_args!(
-                "mixed[{tag}] {peer} HIJACK-DNS {}",
-                ctx.destination
-            ));
-            hijack_routed_dns(&mut client, &ctx, router, generation).await
-        }
-        Decision::Outbound(idx) => {
-            let dest = ctx.destination.clone();
-            let (conn, tracker) = generation
-                .scope(super::connect_tracked(router, idx, &ctx))
-                .await?;
-            drop(generation);
-            logging::info(format_args!("mixed[{tag}] {peer} CONNECT {dest}"));
-            pump_conn_tracked_owned(
-                client,
-                conn,
-                std::mem::take(&mut ctx.sniff_prefix),
-                Some(&tracker),
-            )
-            .await
-        }
-    }
-}
-
-/// Absolute-URI forward: `forwardDestination` (default port 80), route, rewrite
-/// to origin-form, strip hop-by-hop; keep-alive loop with re-dial on host change.
-#[allow(clippy::too_many_arguments)]
-async fn http_forward(
-    mut stream: TcpStream,
-    peer: SocketAddr,
-    tag: &str,
-    router: &Arc<Router>,
-    method: &str,
-    uri: &str,
-    version: &str,
-    head_text: &str,
-) -> io::Result<()> {
-    let Some((host, port, path)) = parse_forward_uri(uri) else {
-        stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-            .await?;
-        return Err(io::Error::other(format!("invalid request URI {uri:?}")));
-    };
-    let target = to_target(&host, port);
-
-    let mut ctx = ConnContext::new(tag, peer, target, "tcp");
-    ctx.protocol = Some("http".to_string());
-    ctx.domain = Some(host);
-
-    let generation = router.generation();
-    let decision = generation.scope(router.route_raw(&mut ctx)).await?;
-    let (idx, mut dest) = match decision {
-        Decision::HijackDns => {
-            stream
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                .await?;
-            return Err(io::Error::other(
-                "hijack-dns not supported for http forward",
-            ));
-        }
-        Decision::Outbound(idx) => (idx, ctx.destination.clone()),
-    };
-
-    let mut conn = generation
-        .scope(dial_plain(router, idx, &dest, &mut stream, tag, peer))
-        .await?;
-    drop(generation);
-    logging::info(format_args!(
-        "mixed[{tag}] {peer} HTTP {method} {dest}{path}"
-    ));
-
-    // Owned request state so the keep-alive loop can rebind freely.
-    let mut method = method.to_string();
-    let mut path = path;
-    let mut version = version.to_string();
-    let mut head = head_text.to_string();
-    loop {
-        let body_len = content_length(&head);
-        let body = read_exact_body(&mut stream, body_len).await?;
-        let keep = request_wants_keep_alive(&version, &head);
-        let rewritten = rewrite_request(&method, &path, &version, &head, &body, keep);
-        if conn.write_all(&rewritten).await.is_err() || conn.flush().await.is_err() {
-            return Ok(());
-        }
-
-        let (resp_head, resp_body_len, resp_chunked) = match read_response_head(&mut conn).await {
-            Ok(v) => v,
-            Err(_) => {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                    .await;
-                return Ok(());
-            }
-        };
-        stream.write_all(&resp_head).await?;
-
-        if resp_chunked {
-            forward_chunked(&mut conn, &mut stream).await?;
-        } else if let Some(len) = resp_body_len {
-            copy_exact(&mut conn, &mut stream, len).await?;
-        } else {
-            tokio::io::copy(&mut conn, &mut stream).await?;
-            return Ok(());
-        }
-
-        if !keep || !response_keep_alive(&String::from_utf8_lossy(&resp_head)) {
-            return Ok(());
-        }
-
-        // Next request on the same client connection.
-        let next = match read_http_head_any(&mut stream).await {
-            Ok(b) => b,
-            Err(_) => return Ok(()),
-        };
-        let next_text = String::from_utf8_lossy(&next).into_owned();
-        let Some(parsed) = parse_request_line(&next_text) else {
-            stream
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-                .await?;
-            return Ok(());
-        };
-        let next_target = to_target(&parsed.host, parsed.port);
-        if next_target != dest {
-            drop(conn);
-            let mut nctx = ConnContext::new(tag, peer, next_target, "tcp");
-            nctx.protocol = Some("http".to_string());
-            nctx.domain = Some(parsed.host);
-            let generation = router.generation();
-            let ndec = generation.scope(router.route_raw(&mut nctx)).await?;
-            let Decision::Outbound(nidx) = ndec else {
-                return Ok(());
-            };
-            dest = nctx.destination.clone();
-            conn = generation
-                .scope(dial_plain(router, nidx, &dest, &mut stream, tag, peer))
-                .await?;
-        }
-        method = parsed.method;
-        path = parsed.path;
-        version = parsed.version;
-        head = next_text;
-    }
-}
-
-struct ParsedRequest {
-    method: String,
-    host: String,
-    port: u16,
-    path: String,
-    version: String,
-}
-
-fn parse_request_line(head: &str) -> Option<ParsedRequest> {
-    let request_line = head.lines().next()?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let uri = parts.next()?.to_string();
-    let version = parts.next().unwrap_or("HTTP/1.1").to_string();
-    let (host, port, path) = parse_forward_uri(&uri)?;
-    Some(ParsedRequest {
-        method,
-        host,
-        port,
-        path,
-        version,
-    })
-}
-
-fn to_target(host: &str, port: u16) -> Target {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        Target::Ip(SocketAddr::new(ip, port))
-    } else {
-        Target::Domain(host.to_string(), port)
-    }
-}
-
-async fn dial_plain(
-    router: &Arc<Router>,
-    idx: usize,
-    dest: &Target,
-    stream: &mut TcpStream,
-    tag: &str,
-    peer: SocketAddr,
-) -> io::Result<crate::inbound::AnyStream> {
-    match router.connect_index(idx, dest).await {
-        Ok(crate::inbound::Conn::Plain(s)) => Ok(s),
-        Err(err) => {
-            logging::debug(format_args!("mixed[{tag}] {peer} dial {dest}: {err}"));
-            let _ = stream
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                .await;
-            Err(err)
-        }
-    }
-}
-
-async fn copy_exact<S, D>(src: &mut S, dst: &mut D, mut left: u64) -> io::Result<()>
-where
-    S: tokio::io::AsyncRead + Unpin,
-    D: tokio::io::AsyncWrite + Unpin,
-{
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buf = vec![0u8; 16 * 1024];
-    while left > 0 {
-        let want = left.min(buf.len() as u64) as usize;
-        let n = src.read(&mut buf[..want]).await?;
-        if n == 0 {
-            break;
-        }
-        dst.write_all(&buf[..n]).await?;
-        left -= n as u64;
-    }
-    Ok(())
-}
-
-/// `http`/`ws` absolute-form URI → (host, port, path); default port 80;
-/// path defaults to `/` (reference `forwardDestination`).
-fn parse_forward_uri(uri: &str) -> Option<(String, u16, String)> {
-    let rest = uri
-        .strip_prefix("http://")
-        .or_else(|| uri.strip_prefix("ws://"))?;
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], rest[i..].to_string()),
-        None => (rest, "/".to_string()),
-    };
-    if authority.is_empty() {
-        return None;
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() => (h.to_string(), p.parse().ok()?),
-        Some((h, _)) => (h.to_string(), 80),
-        None => (authority.to_string(), 80),
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some((host, port, path))
-}
-
-fn content_length(head: &str) -> u64 {
-    for line in head.lines() {
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("content-length")
-        {
-            return value.trim().parse::<u64>().unwrap_or(0);
-        }
-    }
-    0
-}
-
-fn request_wants_keep_alive(version: &str, head: &str) -> bool {
-    let connection = head.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("connection")
-            .then(|| value.trim().to_ascii_lowercase())
-    });
-    if version.eq_ignore_ascii_case("HTTP/1.0") {
-        connection
-            .as_deref()
-            .is_some_and(|v| v.contains("keep-alive"))
-    } else {
-        connection.as_deref() != Some("close")
-    }
-}
-
-fn response_keep_alive(resp_head: &str) -> bool {
-    for line in resp_head.lines() {
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("connection")
-        {
-            return !value.trim().eq_ignore_ascii_case("close");
-        }
-    }
-    true
-}
-
-fn rewrite_request(
-    method: &str,
-    path: &str,
-    version: &str,
-    head: &str,
-    body: &[u8],
-    keep_alive: bool,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(head.len() + body.len() + 64);
-    out.extend_from_slice(format!("{method} {path} {version}\r\n").as_bytes());
-    let mut connection_set = false;
-    for line in head.lines().skip(1) {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        let name = line.split(':').next().unwrap_or("").trim();
-        if name.eq_ignore_ascii_case("connection") {
-            connection_set = true;
-        }
-        if HOP_BY_HOP.contains(&name.to_ascii_lowercase().as_str()) {
-            continue;
-        }
-        out.extend_from_slice(line.as_bytes());
-        out.extend_from_slice(b"\r\n");
-    }
-    if !connection_set {
-        if keep_alive {
-            out.extend_from_slice(b"Connection: keep-alive\r\n");
-        } else {
-            out.extend_from_slice(b"Connection: close\r\n");
-        }
-    }
-    out.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
-    out.extend_from_slice(body);
-    out
-}
-
-async fn read_http_head(stream: &mut TcpStream, first_byte: u8) -> io::Result<Vec<u8>> {
-    let mut head = Vec::with_capacity(256);
-    let mut byte = [first_byte];
-    loop {
-        head.extend_from_slice(&byte);
-        if head.len() > 16 * 1024 {
-            return Err(io::Error::other("http header too large"));
-        }
-        if head.ends_with(b"\r\n\r\n") {
-            return Ok(head);
-        }
-        if stream.read_exact(&mut byte).await.is_err() {
-            if head.is_empty() {
-                return Err(io::Error::other("empty http head"));
-            }
-            return Ok(head);
-        }
-    }
-}
-
-async fn read_http_head_any<S>(stream: &mut S) -> io::Result<Vec<u8>>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::AsyncReadExt;
-    let mut head = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    loop {
-        let n = stream.read(&mut byte).await?;
-        if n == 0 {
-            if head.is_empty() {
-                return Err(io::Error::other("eof"));
-            }
-            return Ok(head);
-        }
-        head.extend_from_slice(&byte);
-        if head.len() > 16 * 1024 {
-            return Err(io::Error::other("http header too large"));
-        }
-        if head.ends_with(b"\r\n\r\n") {
-            return Ok(head);
-        }
-    }
-}
-
-async fn read_exact_body<S>(stream: &mut S, len: u64) -> io::Result<Vec<u8>>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::AsyncReadExt;
-    let mut body = Vec::new();
-    if len == 0 {
-        return Ok(body);
-    }
-    let mut buf = vec![0u8; 16 * 1024];
-    while (body.len() as u64) < len {
-        let want = ((len - body.len() as u64) as usize).min(buf.len());
-        let n = stream.read(&mut buf[..want]).await?;
-        if n == 0 {
-            break;
-        }
-        body.extend_from_slice(&buf[..n]);
-    }
-    Ok(body)
-}
-
-async fn read_response_head<S>(stream: &mut S) -> io::Result<(Vec<u8>, Option<u64>, bool)>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::AsyncReadExt;
-    let mut head = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    loop {
-        let n = stream.read(&mut byte).await?;
-        if n == 0 {
-            return Err(io::Error::other("eof in response head"));
-        }
-        head.extend_from_slice(&byte);
-        if head.len() > 64 * 1024 {
-            return Err(io::Error::other("response head too large"));
-        }
-        if head.ends_with(b"\r\n\r\n") {
-            break;
-        }
-    }
-    let text = String::from_utf8_lossy(&head).into_owned();
-    let mut content_len = None;
-    let mut chunked = false;
-    for line in text.lines() {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_len = value.trim().parse::<u64>().ok();
-            } else if name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            }
-        }
-    }
-    Ok((head, content_len, chunked))
-}
-
-async fn forward_chunked<S, D>(src: &mut S, dst: &mut D) -> io::Result<()>
-where
-    S: tokio::io::AsyncRead + Unpin,
-    D: tokio::io::AsyncWrite + Unpin,
-{
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    // Forward every byte of the chunked body until the terminating 0-chunk.
-    // Chunk framing is preserved verbatim (we never re-frame).
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut pending: Vec<u8> = Vec::new();
-    loop {
-        let n = src.read(&mut buf).await?;
-        if n == 0 {
-            dst.write_all(&pending).await?;
-            return Ok(());
-        }
-        pending.extend_from_slice(&buf[..n]);
-        dst.write_all(&buf[..n]).await?;
-        // Look for the terminator only when it could plausibly be present.
-        if pending.windows(5).any(|w| w == b"0\r\n\r\n") {
-            // May be a false positive inside payload; require it at a
-            // position that follows only CRLF-delimited chunk boundaries.
-            // For parity with reference (raw pump until upstream closes the
-            // message) we only stop if the last 5 bytes are the terminator.
-            if pending.ends_with(b"0\r\n\r\n") {
-                return Ok(());
-            }
-        }
-        // Cap scan window so we do not grow unbounded on long streams.
-        if pending.len() > 64 * 1024 {
-            pending.drain(..pending.len() - 8 * 1024);
-        }
-    }
-}
-
-fn proxy_auth_ok(head_text: &str, users: &[(String, String)]) -> bool {
-    for line in head_text.lines() {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if !name.trim().eq_ignore_ascii_case("proxy-authorization") {
-            continue;
-        }
-        let value = value.trim();
-        let Some(b64) = value
-            .strip_prefix("Basic ")
-            .or_else(|| value.strip_prefix("basic "))
-        else {
-            return false;
-        };
-        let Ok(raw) = crate::util::decode_base64_std(b64.trim()) else {
-            return false;
-        };
-        let Ok(decoded) = String::from_utf8(raw) else {
-            return false;
-        };
-        let Some((u, p)) = decoded.split_once(':') else {
-            return false;
-        };
-        return users.iter().any(|(eu, ep)| eu == u && ep == p);
-    }
-    false
+    Some((Target::Ip(SocketAddr::new(ip, port)), offset + 2))
 }
 
 #[cfg(test)]
 mod socks_udp_tests {
-    use super::parse_socks_udp_datagram;
+    use super::{Target, parse_socks_udp_datagram};
 
     fn domain_datagram(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
         let mut datagram = vec![0, 0, 0, 0x03, host.len() as u8];
@@ -1158,19 +562,19 @@ mod socks_udp_tests {
 
     // CQ-02: the domain branch returned an offset past the port, so the port
     // was read from the payload, or past the end of a datagram without one.
-    #[tokio::test]
-    async fn a_domain_datagram_reads_its_own_port() {
-        let datagram = domain_datagram("192.0.2.7", 443, b"payload");
-        let (target, offset) = parse_socks_udp_datagram(&datagram).await.unwrap();
-        assert_eq!(target, "192.0.2.7:443".parse().unwrap());
+    #[test]
+    fn a_domain_datagram_preserves_the_name_and_port() {
+        let datagram = domain_datagram("remote.test", 443, b"payload");
+        let (target, offset) = parse_socks_udp_datagram(&datagram).unwrap();
+        assert_eq!(target, Target::Domain("remote.test".into(), 443));
         assert_eq!(&datagram[offset..], b"payload");
     }
 
-    #[tokio::test]
-    async fn an_empty_domain_datagram_does_not_panic() {
-        let datagram = domain_datagram("192.0.2.7", 53, b"");
-        let (target, offset) = parse_socks_udp_datagram(&datagram).await.unwrap();
-        assert_eq!(target, "192.0.2.7:53".parse().unwrap());
+    #[test]
+    fn an_empty_domain_datagram_has_the_correct_payload_offset() {
+        let datagram = domain_datagram("remote.test", 53, b"");
+        let (target, offset) = parse_socks_udp_datagram(&datagram).unwrap();
+        assert_eq!(target, Target::Domain("remote.test".into(), 53));
         assert_eq!(offset, datagram.len());
     }
 }
