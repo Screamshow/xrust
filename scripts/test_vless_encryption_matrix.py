@@ -99,7 +99,9 @@ class Peer:
 class ArmPeer(Peer):
     ssh = '/mnt/c/Windows/System32/OpenSSH/ssh.exe'
     scp = '/mnt/c/Windows/System32/OpenSSH/scp.exe'
-    opts = ['-i', 'C:/Users/Evidence/.ssh/codex_router_key', '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes']
+    opts = ['-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes']
+    if os.environ.get('XRUST_ROUTER_SSH_KEY'):
+        opts.extend(['-i', os.environ['XRUST_ROUTER_SSH_KEY']])
     host = 'root@192.168.90.1'
     root = '/tmp/vless-preflight-20261104'
 
