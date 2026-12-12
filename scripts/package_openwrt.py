@@ -21,6 +21,7 @@ TARGETS = [
     ('aarch64', 'aarch64_cortex-a73', 2, 183),
     ('aarch64', 'aarch64_cortex-a53', 2, 183),
     ('x86_64', 'x86_64', 2, 62),
+    ('mips', 'mips_24kc', 1, 8),
     ('mipsel', 'mipsel_24kc', 1, 8),
     ('armv7', 'arm_cortex-a9_vfpv3-d16', 1, 40),
 ]
@@ -44,36 +45,37 @@ printf 'sing-box version 1.14.2-rust-x.%s\\n' "$version"
 
 
 def validate_elf(binary, cpu, elf_class, machine, *, packed=False):
-    if (len(binary) < 52 or binary[:6] != b'\x7fELF' + bytes([elf_class, 1]) or
-            int.from_bytes(binary[18:20], 'little') != machine):
+    endian = ">" if cpu == "mips" else "<"
+    if (len(binary) < 52 or binary[:6] != b'\x7fELF' + bytes([elf_class, 2 if cpu == "mips" else 1]) or
+            int.from_bytes(binary[18:20], 'big' if cpu == 'mips' else 'little') != machine):
         raise ValueError(f'Wrong ELF architecture: {cpu}')
     if cpu == 'armv7':
-        flags = struct.unpack_from('<I', binary, 36)[0]
+        flags = struct.unpack_from(endian + 'I', binary, 36)[0]
         if flags & 0xff000600 != 0x05000400:
             raise ValueError('ARMv7 package requires EABI5 hard-float')
-    if cpu != 'mipsel':
+    if cpu not in ('mipsel', 'mips'):
         return
     # 24Kc has no FPU: reject a valid MIPS ELF if its ABI needs one.
-    flags = struct.unpack_from('<I', binary, 36)[0]
+    flags = struct.unpack_from(endian + 'I', binary, 36)[0]
     if flags & 0xf0000000 != 0x70000000 or flags & 0xf000 != 0x1000:
         raise ValueError('MIPS package requires MIPS32r2 O32')
     if packed:
         # UPX removes section headers. The kernel reads the ABI flags from PT_MIPS_ABIFLAGS.
-        offset = struct.unpack_from('<I', binary, 28)[0]
-        entry_size, count = struct.unpack_from('<HH', binary, 42)
+        offset = struct.unpack_from(endian + 'I', binary, 28)[0]
+        entry_size, count = struct.unpack_from(endian + 'HH', binary, 42)
         if entry_size != 32 or offset + count * entry_size > len(binary):
             raise ValueError('Invalid packed MIPS program table')
         for index in range(count):
-            kind, start, _, _, size = struct.unpack_from('<5I', binary, offset + index * entry_size)
+            kind, start, _, _, size = struct.unpack_from(endian + '5I', binary, offset + index * entry_size)
             if kind == 0x70000003 and size >= 24 and start + size <= len(binary):
                 if binary[start + 2:start + 4] == bytes([32, 2]) and binary[start + 7] == 3:
                     return
         raise ValueError('Packed MIPS package requires soft-float ABI')
-    offset = struct.unpack_from('<I', binary, 32)[0]
-    entry_size, count, names_index = struct.unpack_from('<HHH', binary, 46)
+    offset = struct.unpack_from(endian + 'I', binary, 32)[0]
+    entry_size, count, names_index = struct.unpack_from(endian + 'HHH', binary, 46)
     if entry_size != 40 or names_index >= count or offset + count * entry_size > len(binary):
         raise ValueError('Invalid MIPS section table')
-    sections = [struct.unpack_from('<10I', binary, offset + i * entry_size) for i in range(count)]
+    sections = [struct.unpack_from(endian + '10I', binary, offset + i * entry_size) for i in range(count)]
     names_section = sections[names_index]
     names = binary[names_section[4]:names_section[4] + names_section[5]]
     for section in sections:
@@ -165,7 +167,7 @@ def main():
     p.add_argument('--lite', action='store_true', help='package a UPX-packed Xrust Lite binary')
     p.add_argument('--upx', default='upx', help='UPX executable used to verify a Lite input')
     p.add_argument('--cpus', default='aarch64,x86_64,mipsel',
-                   help='comma-separated subset of aarch64,x86_64,mipsel,armv7 (default: %(default)s)')
+                   help='comma-separated subset of aarch64,x86_64,mipsel,mips,armv7 (default: %(default)s)')
     a = p.parse_args(); a.output.mkdir(parents=True, exist_ok=True)
     assets = []
     requested = a.cpus.split(',')
@@ -188,7 +190,7 @@ def main():
         if cpu not in requested: continue
         binary = (a.binaries / f'{package_name}-{cpu}-v{a.version}').read_bytes()
         validate_elf(binary, cpu, elf_class, machine, packed=a.lite)
-        dependencies = DEPENDENCIES + (['libc', 'libgcc'] if cpu == 'mipsel' else [])
+        dependencies = DEPENDENCIES + (['libc', 'libgcc'] if cpu in ('mipsel', 'mips') else [])
         metadata = dict(package=package_name, version=a.version, package_revision=a.revision,
                         architecture=arch, source_commit=a.source_commit,
                         binary_bytes=len(binary), binary_sha256=hashlib.sha256(binary).hexdigest())

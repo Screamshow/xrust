@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 1 || $# -gt 5 ]]; then
-    echo "Usage: $0 OUTPUT_DIR [aarch64] [x86_64] [mipsel] [armv7]" >&2
+if [[ $# -lt 1 || $# -gt 6 ]]; then
+    echo "Usage: $0 OUTPUT_DIR [aarch64] [x86_64] [mipsel] [mips] [armv7]" >&2
     exit 2
 fi
 
@@ -28,6 +28,9 @@ for cpu in "$@"; do
             RUSTFLAGS="${RUSTFLAGS:--C linker=rust-lld -C target-feature=+crt-static -C link-self-contained=yes -C link-arg=--icf=safe -C link-arg=-z -C link-arg=noseparate-code -C link-arg=-z -C link-arg=norelro}" \
                 cargo build --locked -p core-cli --no-default-features --features forkop-client-lite \
                     --release --target "$target"
+            ;;
+        mips)
+            MIPS_CPU=mips MIPS_TOOLCHAIN="$MIPS_BE_TOOLCHAIN" XRUST_CLIENT_FEATURE=forkop-client-lite bash scripts/build_mips_openwrt.sh
             ;;
         mipsel)
             XRUST_CLIENT_FEATURE=forkop-client-lite bash scripts/build_mips_openwrt.sh

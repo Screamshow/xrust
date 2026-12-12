@@ -38,7 +38,7 @@ class OpenWrtArchitectures(unittest.TestCase):
         if not shutil.which("bash"):
             self.skipTest("requires bash")
         script = Path(__file__).with_name("openwrt_size_budget.sh")
-        for cpu, mib in [("x86_64", 13), ("aarch64", 12), ("mipsel", 12)]:
+        for cpu, mib in [("x86_64", 13), ("aarch64", 12), ("mipsel", 12), ("mips", 12)]:
             actual = subprocess.check_output(["bash", str(script), f"{cpu}-unknown-linux-musl"])
             self.assertEqual(int(actual), mib << 20)
 
@@ -85,6 +85,8 @@ class OpenWrtArchitectures(unittest.TestCase):
         mips = [('mipsel_24kc', fmt) for fmt in ('apk', 'ipk')]
         self.assertEqual(len(self.check_assets(original + beam + generic + mips)['assets']), 10)
         self.assertEqual(len(self.check_assets(original + mips)['assets']), 6)
+        big = [('mips_24kc', fmt) for fmt in ('apk', 'ipk')]
+        self.assertEqual(len(self.check_assets(original + mips + big)['assets']), 8)
         armv7 = [('arm_cortex-a9_vfpv3-d16', fmt) for fmt in ('apk', 'ipk')]
         self.assertEqual(len(self.check_assets(original + armv7)['assets']), 6)
         for invalid in (original + armv7[:1], original + mips[:1], original + generic[:1], original + beam[:1], original + [original[0]], original + [('arm_cortex-a7', fmt) for fmt in ('apk', 'ipk')]):

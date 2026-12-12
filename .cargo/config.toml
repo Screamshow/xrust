@@ -40,3 +40,6 @@ rustflags = ["-C", "target-feature=+crt-static", "-C", "link-self-contained=yes"
 # musl/libgcc are native firmware dependencies; ARM64/x86 remain static.
 [target.mipsel-unknown-linux-musl]
 rustflags = ["-C", "target-feature=-crt-static", "-C", "link-self-contained=no", "-C", "force-unwind-tables=no"]
+
+[target.mips-unknown-linux-musl]
+rustflags = ["-C", "target-feature=-crt-static", "-C", "link-self-contained=no", "-C", "force-unwind-tables=no"]
