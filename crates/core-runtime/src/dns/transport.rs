@@ -1181,7 +1181,7 @@ impl ServerConfig {
                 let mode_raw = map.get("mode").and_then(Value::as_str).unwrap_or("");
                 let mode = super::group::Mode::parse(mode_raw).ok_or_else(|| {
                     anyhow::anyhow!(
-                        "unknown mode: {mode_raw} (expected stable, fastest or parallel)"
+                        "unknown mode: {mode_raw} (expected stable, fastest, parallel or ordered)"
                     )
                 })?;
                 Some(super::group::Group::new(

@@ -39,6 +39,7 @@ const MAX_RECORDS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    Ordered,
     Stable,
     Fastest,
     Parallel,
@@ -49,6 +50,7 @@ impl Mode {
     /// with the reference's message by the caller.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
+            "ordered" => Some(Self::Ordered),
             "" | "stable" => Some(Self::Stable),
             "fastest" => Some(Self::Fastest),
             "parallel" => Some(Self::Parallel),
@@ -166,6 +168,21 @@ impl Group {
         live: Arc<AtomicBool>,
     ) -> io::Result<Vec<u8>> {
         match self.select()? {
+            Selection::Ordered => {
+                // Try provider resolvers in declaration order on every query.
+                let per_member = self.budget / self.members.len().max(1) as u32;
+                let mut last = Err(io::Error::other("empty ordered DNS group"));
+                for tag in &self.members {
+                    let (response, error, _) = self
+                        .probe(Arc::clone(&members), tag, query, per_member)
+                        .await;
+                    if error.is_none() && usable_response(response_code(response.as_deref()), self.mode) {
+                        return unwrap_response(response, error, tag);
+                    }
+                    last = failure(tag, response, error, &self.tag);
+                }
+                last
+            }
             Selection::Fan { tags, election } => {
                 self.fan(members, query, &tags, election, live).await
             }
@@ -193,6 +210,7 @@ impl Group {
             });
         }
         Ok(match self.mode {
+            Mode::Ordered => Selection::Ordered,
             Mode::Parallel => Selection::Fan {
                 tags: clean,
                 election: false,
@@ -471,6 +489,7 @@ pub struct MemberState {
 }
 
 enum Selection {
+    Ordered,
     Single {
         tag: String,
         /// an election-window concurrent: serves the query, keeps the target
@@ -507,7 +526,7 @@ fn usable_response(code: Option<ResponseCode>, mode: Mode) -> bool {
         // NXDOMAIN and NOERROR without records are valid negative answers.
         // Policy and protocol errors must not win a parallel exchange.
         Mode::Parallel => matches!(code, Some(ResponseCode::NoError | ResponseCode::NXDomain)),
-        Mode::Stable | Mode::Fastest => code.is_some_and(|code| code != ResponseCode::ServFail),
+        Mode::Ordered | Mode::Stable | Mode::Fastest => code.is_some_and(|code| code != ResponseCode::ServFail),
     }
 }
 
@@ -749,6 +768,17 @@ mod tests {
             Duration::ZERO,
             budget,
         )
+    }
+
+    #[tokio::test]
+    async fn ordered_prefers_the_first_resolver() {
+        let mock = Mock::answering();
+        let group = group(Mode::Ordered, &["first", "backup"], Duration::ZERO);
+        for _ in 0..3 {
+            group.exchange(mock.clone(), b"q").await.expect("answer");
+        }
+        assert_eq!(mock.calls("first"), 3);
+        assert_eq!(mock.calls("backup"), 0);
     }
 
     #[tokio::test]

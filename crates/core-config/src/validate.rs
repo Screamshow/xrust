@@ -11397,7 +11397,7 @@ mod tests {
                     {"type":"group","tag":"g","servers":["a"],"mode":"nope"}]}}"#
             ))
             .unwrap_err(),
-            "initialize DNS server[1] group[g]: group[g]: unknown mode: nope (expected stable, fastest or parallel)"
+            "initialize DNS server[1] group[g]: group[g]: unknown mode: nope (expected stable, fastest, parallel or ordered)"
         );
         // the default server may not be fakeip
         assert_eq!(
@@ -13326,9 +13326,9 @@ fn validate_dns_server_fields(
                     "mode",
                 )?;
                 let mode = value.as_str().unwrap_or("");
-                if !matches!(mode, "" | "stable" | "fastest" | "parallel") {
+                if !matches!(mode, "" | "stable" | "fastest" | "parallel" | "ordered") {
                     return Err(group(format!(
-                        "unknown mode: {mode} (expected stable, fastest or parallel)"
+                        "unknown mode: {mode} (expected stable, fastest, parallel or ordered)"
                     )));
                 }
             }
