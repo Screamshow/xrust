@@ -109,6 +109,71 @@ fn patch(path: &str, body: &str) -> String {
 }
 
 #[tokio::test]
+async fn plain_http_is_counted_and_closes_through_clash() {
+    let _g = guard().lock().await;
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = origin.local_addr().unwrap();
+    let forwarded =
+        format!("GET /meter HTTP/1.1\r\nHost: {target}\r\nConnection: keep-alive\r\n\r\n");
+    let upload = forwarded.len();
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let upstream = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.unwrap();
+        let mut bytes = vec![0; upload];
+        stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(bytes, forwarded.as_bytes());
+        stream.write_all(RESPONSE).await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    });
+
+    let mut config = api_config();
+    config["inbounds"] = serde_json::json!([
+        {"type": "mixed", "tag": "plain-http", "listen": "127.0.0.1", "listen_port": 0}
+    ]);
+    let instance = core_runtime::start(&config).await.unwrap();
+    let api = instance.clash_api_addr().unwrap();
+    let (_, inbound) = instance.inbound_addrs().first().unwrap();
+    let (upload_before, download_before) = clash_state::traffic_totals();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut client = TcpStream::connect(inbound).await.unwrap();
+        let through_proxy = format!("GET http://{target}/meter HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        client.write_all(through_proxy.as_bytes()).await.unwrap();
+        let mut received = vec![0; RESPONSE.len()];
+        client.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, RESPONSE);
+
+        let (_, body) = request(api, &get("/connections")).await;
+        let state: Value = serde_json::from_slice(&body).unwrap();
+        let rows = state["connections"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["upload"].as_u64(), Some(upload as u64));
+        assert_eq!(rows[0]["download"].as_u64(), Some(RESPONSE.len() as u64));
+        assert_eq!(
+            state["uploadTotal"].as_u64(),
+            Some(upload_before + upload as u64)
+        );
+        assert_eq!(
+            state["downloadTotal"].as_u64(),
+            Some(download_before + RESPONSE.len() as u64)
+        );
+        let id = rows[0]["id"].as_str().unwrap();
+        let (head, _) = request(
+            api,
+            &format!(
+                "DELETE /connections/{id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        upstream.await.unwrap();
+    })
+    .await
+    .expect("Clash registers, counts, and closes the HTTP relay");
+    instance.shutdown();
+}
+
+#[tokio::test]
 async fn data_views_answer_over_http() {
     let _g = guard().lock().await;
     let router: Arc<Router> = Router::new(&api_config()).expect("router");

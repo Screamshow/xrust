@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
@@ -201,4 +201,77 @@ async fn http_inbound_connect_refuses_socks() {
         .expect("write");
     expect_closed(&mut s4).await;
     i.shutdown();
+}
+
+#[tokio::test]
+async fn mixed_socks5_udp_names_and_relay_lifetimes() {
+    let _g = test_guard().await;
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = echo.local_addr().unwrap().port();
+    let _echo = tokio::spawn(async move {
+        let mut bytes = [0; 128];
+        while let Ok((n, source)) = echo.recv_from(&mut bytes).await {
+            echo.send_to(&bytes[..n], source).await.unwrap();
+        }
+    });
+    let i = core_runtime::start(&json!({
+        "log": {"level": "error"},
+        "dns": {"servers": [{"type": "hosts", "tag": "fixture", "path": []}]},
+        "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 0}],
+        "outbounds": [{"type": "direct", "tag": "out"}],
+        "route": {"final": "out", "rules": [{
+            "domain": ["one.test", "two.test"], "action": "route", "outbound": "out",
+            "override_address": "127.0.0.1", "override_port": port
+        }]}
+    }))
+    .await
+    .unwrap();
+    let addr = addr_of(&i);
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (control, first) = associate(addr).await;
+    udp_roundtrip(&client, first, "one.test", b"first").await;
+    udp_roundtrip(&client, first, "two.test", b"other name").await;
+
+    // Both associations receive the same source address and destination.
+    let (other, second) = associate(addr).await;
+    udp_roundtrip(&client, second, "one.test", b"parallel").await;
+    udp_roundtrip(&client, first, "one.test", b"still first").await;
+    drop(control);
+    drop(other);
+
+    let (_control, third) = associate(addr).await;
+    udp_roundtrip(&client, third, "one.test", b"reopened").await;
+    i.shutdown();
+}
+
+async fn associate(addr: SocketAddr) -> (TcpStream, SocketAddr) {
+    let mut control = connect(addr).await;
+    control.write_all(&[5, 1, 0]).await.unwrap();
+    assert_eq!(read_n(&mut control, 2).await, [5, 0]);
+    control
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+    let bind = read_n(&mut control, 10).await;
+    assert_eq!(bind[..4], [5, 0, 0, 1]);
+    let relay = SocketAddr::from((
+        <[u8; 4]>::try_from(&bind[4..8]).unwrap(),
+        u16::from_be_bytes([bind[8], bind[9]]),
+    ));
+    (control, relay)
+}
+
+async fn udp_roundtrip(client: &UdpSocket, relay: SocketAddr, host: &str, data: &[u8]) {
+    let mut request = vec![0, 0, 0, 3, host.len() as u8];
+    request.extend_from_slice(host.as_bytes());
+    request.extend_from_slice(&5353u16.to_be_bytes());
+    request.extend_from_slice(data);
+    client.send_to(&request, relay).await.unwrap();
+    let mut reply = [0u8; 128];
+    let (n, source) = timeout(T, client.recv_from(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source, relay);
+    assert_eq!(&reply[..n], request);
 }

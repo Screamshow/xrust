@@ -1472,28 +1472,6 @@ impl quinn::crypto::HmacKey for HmacSha256Wrapper {
     }
 }
 
-/// Resolve the outbound server address (dns section → system fallback).
-pub(crate) async fn resolve_host(host: &str, port: u16) -> io::Result<SocketAddr> {
-    if let Some(ip) = crate::dns::transport::is_ip_literal(host) {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    if let Some((dns, resolver)) = crate::dns::current_policy() {
-        let addrs = match resolver {
-            Some(tag) => dns.resolve_via(&tag, host).await?,
-            None => dns.resolve(host).await?,
-        };
-        let ip = addrs
-            .into_iter()
-            .next()
-            .ok_or_else(|| io::Error::other(format!("no address for {host}")))?;
-        return Ok(SocketAddr::new(ip, port));
-    }
-    let mut addrs = tokio::net::lookup_host((host, port)).await?;
-    addrs
-        .next()
-        .ok_or_else(|| io::Error::other(format!("no address for {host}")))
-}
-
 /// Bind a nonblocking UDP socket for a quinn endpoint with tuned buffers.
 pub(crate) fn bind_udp(local: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let bind = if local.is_ipv4() {

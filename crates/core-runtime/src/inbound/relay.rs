@@ -470,7 +470,7 @@ impl Down {
                 PipeTail { pipe, left: *left },
             );
         }
-        let mut writer = Counted {
+        let mut writer = Counted::<_, false> {
             inner: client,
             tracker,
         };
@@ -602,7 +602,7 @@ where
                     inner: &mut *upstream,
                     switch: &mut *switch,
                 };
-                let mut writer = Counted {
+                let mut writer = Counted::<_, false> {
                     inner: &mut *client,
                     tracker,
                 };
@@ -617,7 +617,7 @@ where
                 };
             }
             Down::DrainPipe(buf, tail) => {
-                let mut writer = Counted {
+                let mut writer = Counted::<_, false> {
                     inner: &mut *client,
                     tracker,
                 };
@@ -625,7 +625,7 @@ where
                 *state = Down::Copy(PooledBuffer::new(take_buf()));
             }
             Down::Copy(buf) => {
-                let mut writer = Counted {
+                let mut writer = Counted::<_, false> {
                     inner: &mut *client,
                     tracker,
                 };
@@ -683,7 +683,7 @@ where
                 }
             }
             Down::Closing => {
-                let mut writer = Counted {
+                let mut writer = Counted::<_, false> {
                     inner: &mut *client,
                     tracker,
                 };

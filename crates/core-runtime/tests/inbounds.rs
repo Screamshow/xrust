@@ -44,7 +44,7 @@ async fn spawn_echo() -> SocketAddr {
 
 /// Minimal origin server for plain-http forward tests: one request per
 /// connection, replies with a fixed body echoing the path.
-async fn spawn_http_origin() -> SocketAddr {
+async fn spawn_http_origin(expected_body: &'static [u8]) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
     let addr = listener.local_addr().expect("origin addr");
     tokio::spawn(async move {
@@ -70,20 +70,19 @@ async fn spawn_http_origin() -> SocketAddr {
                     }
                 }
                 let text = String::from_utf8_lossy(&head).into_owned();
-                let mut content_len = 0usize;
-                for line in text.lines() {
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.trim().eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = value.trim().parse().unwrap_or(0);
-                    }
+                let mut lengths = text.lines().filter_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then_some(value.trim())
+                });
+                let length = lengths.next().map(|value| value.parse::<usize>().unwrap());
+                assert!(lengths.next().is_none(), "multiple Content-Length fields");
+                assert_eq!(length.unwrap_or_default(), expected_body.len());
+                let mut body = vec![0u8; expected_body.len()];
+                if stream.read_exact(&mut body).await.is_err() {
+                    return;
                 }
-                if content_len > 0 {
-                    let mut body = vec![0u8; content_len];
-                    if stream.read_exact(&mut body).await.is_err() {
-                        return;
-                    }
-                }
+                assert_eq!(body, expected_body);
                 let request_line = text.lines().next().unwrap_or_default().to_string();
                 let path = request_line.split_whitespace().nth(1).unwrap_or("?");
                 let body = format!("hello from origin path={path}");
@@ -540,7 +539,7 @@ async fn tun_inbound_linux_open_interface() {
 #[tokio::test]
 async fn mixed_plain_http_get_forward() {
     let _g = test_guard().await;
-    let origin = spawn_http_origin().await;
+    let origin = spawn_http_origin(b"").await;
     let cfg = base_cfg(
         json!([
             {
@@ -580,7 +579,8 @@ async fn mixed_plain_http_get_forward() {
 #[tokio::test]
 async fn mixed_plain_http_post_forward() {
     let _g = test_guard().await;
-    let origin = spawn_http_origin().await;
+    let body = "name=value&x=1";
+    let origin = spawn_http_origin(body.as_bytes()).await;
     let cfg = base_cfg(
         json!([
             {
@@ -597,7 +597,6 @@ async fn mixed_plain_http_post_forward() {
     let addr = inbound_addr(&instance, "mixed-in");
 
     let mut stream = TcpStream::connect(addr).await.expect("connect mixed");
-    let body = "name=value&x=1";
     let req = format!(
         "POST http://127.0.0.1:{}/submit HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         origin.port(),
@@ -617,6 +616,259 @@ async fn mixed_plain_http_post_forward() {
         resp.contains("hello from origin path=/submit"),
         "body missing, got: {resp:?}"
     );
+    instance.shutdown();
+}
+
+#[tokio::test]
+async fn mixed_plain_http_reuses_connection_after_chunked_and_bodyless_messages() {
+    let _g = test_guard().await;
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let cfg = base_cfg(
+        json!([{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}]),
+        json!([{"type":"direct","tag":"out"}]),
+        json!({"final":"out"}),
+    );
+    let instance = start_box(cfg).await;
+    const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+    const CHUNKS: &[u8] = b"3;note=part\r\nabc\r\n2\r\nde\r\n0\r\nX-Checksum: five\r\n\r\n";
+    const CHUNKED_HEAD: &[u8] =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n";
+    const FOLLOWING: [(&str, &[u8]); 4] = [
+        (
+            "HEAD /head",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n",
+        ),
+        ("GET /empty", b"HTTP/1.1 204 No Content\r\n\r\n"),
+        (
+            "GET /cached",
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n\r\n",
+        ),
+        (
+            "GET /end",
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nclose-delimited",
+        ),
+    ];
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.unwrap();
+        let head = read_test_head(&mut stream).await;
+        assert!(head.starts_with("POST /upload HTTP/1.1\r\n"));
+        assert!(head.contains("\r\nTransfer-Encoding: chunked\r\n"));
+        assert!(head.contains("\r\nTrailer: X-Checksum\r\n"));
+        assert!(!head.to_ascii_lowercase().contains("content-length"));
+        stream.write_all(CONTINUE).await.unwrap();
+        assert_wire(&mut stream, CHUNKS).await;
+        stream.write_all(CHUNKED_HEAD).await.unwrap();
+        stream.write_all(CHUNKS).await.unwrap();
+        for (request, response) in FOLLOWING {
+            let head = read_test_head(&mut stream).await;
+            assert!(
+                head.starts_with(&format!("{request} HTTP/1.1\r\n")),
+                "{head}"
+            );
+            stream.write_all(response).await.unwrap();
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut client = TcpStream::connect(inbound_addr(&instance, "mixed-in"))
+            .await
+            .unwrap();
+        let request = format!(
+            "POST http://{addr}/upload HTTP/1.1\r\nHost: {addr}\r\n\
+             Transfer-Encoding: chunked\r\nTrailer: X-Checksum\r\nExpect: 100-continue\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        assert_wire(&mut client, CONTINUE).await;
+        let next = format!("HEAD http://{addr}/head HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        client
+            .write_all(&[CHUNKS, next.as_bytes()].concat())
+            .await
+            .unwrap();
+        assert_wire(&mut client, CHUNKED_HEAD).await;
+        assert_wire(&mut client, CHUNKS).await;
+        assert_wire(&mut client, FOLLOWING[0].1).await;
+        for (path, response) in ["empty", "cached", "end"].into_iter().zip(&FOLLOWING[1..]) {
+            let request = format!("GET http://{addr}/{path} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            assert_wire(&mut client, response.1).await;
+        }
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        server.await.unwrap();
+    })
+    .await
+    .expect("all HTTP messages arrive on one connection");
+    instance.shutdown();
+}
+
+#[tokio::test]
+async fn mixed_plain_http_redials_after_idle_origin_eof() {
+    let _g = test_guard().await;
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let instance = start_box(base_cfg(
+        json!([{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}]),
+        json!([{"type":"direct","tag":"out"}]),
+        json!({"final":"out"}),
+    ))
+    .await;
+    const FIRST: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst";
+    const SECOND: &[u8] =
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\nsecond";
+    let (begin_close, client_ready) = tokio::sync::oneshot::channel();
+    let (retired, origin_ready) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.unwrap();
+        assert!(
+            read_test_head(&mut stream)
+                .await
+                .starts_with("GET /first HTTP/1.1\r\n")
+        );
+        stream.write_all(FIRST).await.unwrap();
+        client_ready.await.unwrap();
+        stream.shutdown().await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        retired.send(()).unwrap();
+
+        let (mut stream, _) = origin.accept().await.unwrap();
+        assert!(
+            read_test_head(&mut stream)
+                .await
+                .starts_with("GET /second HTTP/1.1\r\n")
+        );
+        stream.write_all(SECOND).await.unwrap();
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut client = TcpStream::connect(inbound_addr(&instance, "mixed-in"))
+            .await
+            .unwrap();
+        let first = format!("GET http://{addr}/first HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        client.write_all(first.as_bytes()).await.unwrap();
+        assert_wire(&mut client, FIRST).await;
+
+        let second = format!("GET http://{addr}/second HTTP/1.1\r\nHost: {addr}\r\n");
+        client.write_all(second.as_bytes()).await.unwrap();
+        begin_close.send(()).unwrap();
+        origin_ready.await.unwrap();
+        client.write_all(b"\r\n").await.unwrap();
+        assert_wire(&mut client, SECOND).await;
+        server.await.unwrap();
+    })
+    .await
+    .expect("second request reaches a new upstream without losing its header");
+    instance.shutdown();
+}
+
+#[tokio::test]
+async fn mixed_plain_http_accepts_connect_after_forwarding() {
+    let _g = test_guard().await;
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let echo = spawn_echo().await;
+    let instance = start_box(base_cfg(
+        json!([{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}]),
+        json!([{"type":"direct","tag":"out"}]),
+        json!({"final":"out"}),
+    ))
+    .await;
+    const FIRST: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst";
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.unwrap();
+        assert!(
+            read_test_head(&mut stream)
+                .await
+                .starts_with("GET /first HTTP/1.1\r\n")
+        );
+        stream.write_all(FIRST).await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut client = TcpStream::connect(inbound_addr(&instance, "mixed-in"))
+            .await
+            .unwrap();
+        let first = format!("GET http://{addr}/first HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        client.write_all(first.as_bytes()).await.unwrap();
+        assert_wire(&mut client, FIRST).await;
+
+        let connect = format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\ntunnel");
+        client.write_all(connect.as_bytes()).await.unwrap();
+        assert_wire(&mut client, b"HTTP/1.1 200 Connection established\r\n\r\n").await;
+        assert_wire(&mut client, b"tunnel").await;
+        client.write_all(b"continued").await.unwrap();
+        assert_wire(&mut client, b"continued").await;
+        server.await.unwrap();
+    })
+    .await
+    .expect("CONNECT and buffered tunnel payload use the existing client socket");
+    instance.shutdown();
+}
+
+async fn read_test_head(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.unwrap());
+        assert!(head.len() < 4096);
+    }
+    String::from_utf8(head).unwrap()
+}
+
+async fn assert_wire(stream: &mut TcpStream, expected: &[u8]) {
+    let mut wire = vec![0; expected.len()];
+    stream.read_exact(&mut wire).await.unwrap();
+    assert_eq!(wire, expected);
+}
+
+#[tokio::test]
+async fn mixed_http_ipv6_literals_match_ip_routes() {
+    let _g = test_guard().await;
+    let origin = spawn_http_origin(b"").await;
+    let echo = spawn_echo().await;
+    let cfg = base_cfg(
+        json!([{"type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0}]),
+        json!([{"type":"direct","tag":"out"}, {"type":"block","tag":"block"}]),
+        json!({"final":"block","rules":[
+            {"ip_cidr":"2001:db8::7/128","port":80,"outbound":"out",
+             "override_address":"127.0.0.1","override_port":origin.port()},
+            {"ip_cidr":"2001:db8::7/128","port":443,"outbound":"out",
+             "override_address":"127.0.0.1","override_port":echo.port()}
+        ]}),
+    );
+    let instance = start_box(cfg).await;
+    let addr = inbound_addr(&instance, "mixed-in");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"GET http://[2001:db8::7]/ipv6 HTTP/1.1\r\n\
+                         Host: [2001:db8::7]\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        assert!(
+            read_response(&mut client)
+                .await
+                .contains("hello from origin path=/ipv6")
+        );
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"CONNECT [2001:db8::7]:443 HTTP/1.1\r\n\
+                         Host: [2001:db8::7]:443\r\n\r\ntunnel",
+            )
+            .await
+            .unwrap();
+        assert!(
+            read_test_head(&mut client)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert_wire(&mut client, b"tunnel").await;
+    })
+    .await
+    .expect("IPv6 routes to local fixtures");
     instance.shutdown();
 }
 
