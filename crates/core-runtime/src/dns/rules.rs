@@ -288,8 +288,14 @@ impl Rule {
                     .ok_or_else(|| anyhow::anyhow!("{at}: unknown query_type {raw:?}"))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let domain = string_list(map, "domain", at)?;
-        let domain_suffix = string_list(map, "domain_suffix", at)?;
+        let domain = string_list(map, "domain", at)?
+            .iter()
+            .map(|s| super::codec::normalize_name(s))
+            .collect();
+        let domain_suffix = string_list(map, "domain_suffix", at)?
+            .iter()
+            .map(|s| super::codec::normalize_name(s))
+            .collect();
         let domain_keyword = string_list(map, "domain_keyword", at)?;
         let domain_regex = string_list(map, "domain_regex", at)?
             .into_iter()
@@ -545,9 +551,6 @@ impl Rule {
                 return false;
             }
         }
-        if !self.domain.is_empty() && !self.domain.iter().any(|d| d == &query.name) {
-            return false;
-        }
         if !self.source_mac.is_empty() || !self.source_hostname.is_empty() {
             // the neighbour tables, when they are running at all
             let found = meta.source.and_then(|source| {
@@ -582,28 +585,20 @@ impl Rule {
         if !self.rule_sets.is_empty() && !self.matches_rule_sets(meta, query, ips) {
             return false;
         }
-        if !self.domain_suffix.is_empty()
-            && !self
+        (self.domain.is_empty()
+            && self.domain_suffix.is_empty()
+            && self.domain_keyword.is_empty()
+            && self.domain_regex.is_empty())
+            || self.domain.contains(&query.name)
+            || self
                 .domain_suffix
                 .iter()
-                .any(|suffix| domain_suffix_match(&query.name, suffix))
-        {
-            return false;
-        }
-        if !self.domain_keyword.is_empty()
-            && !self
+                .any(|suffix| crate::route::rule::domain_suffix_match(&query.name, suffix))
+            || self
                 .domain_keyword
                 .iter()
                 .any(|k| query.name.contains(k.as_str()))
-        {
-            return false;
-        }
-        if !self.domain_regex.is_empty()
-            && !self.domain_regex.iter().any(|re| re.is_match(&query.name))
-        {
-            return false;
-        }
-        true
+            || self.domain_regex.iter().any(|re| re.is_match(&query.name))
     }
 }
 
@@ -686,11 +681,6 @@ pub fn base64_decode(raw: &str) -> anyhow::Result<Vec<u8>> {
     base64::engine::general_purpose::STANDARD_NO_PAD
         .decode(cleaned)
         .map_err(|e| anyhow::anyhow!("illegal base64 data: {e}"))
-}
-
-fn domain_suffix_match(name: &str, suffix: &str) -> bool {
-    let suffix = super::codec::normalize_name(suffix);
-    name == suffix || name.ends_with(&format!(".{suffix}"))
 }
 
 fn parse_rule_prefix(raw: &str) -> anyhow::Result<super::transport::IpPrefix> {
@@ -1146,6 +1136,29 @@ mod tests {
             id: 1,
             name: name.to_string(),
             qtype,
+        }
+    }
+
+    #[test]
+    fn mixed_domain_conditions_are_alternatives() {
+        for invert in [false, true] {
+            let rule = Rule::build(&json!({"action":"reject","query_type":"A","invert":invert,
+                "domain":"ONE.test.", "domain_suffix":["two.test",".NET"],"domain_keyword":"needle","domain_regex":"^rx-"}),"rule").unwrap();
+            let matches = |name, ty| rule.matches(&QueryMeta::default(), &info(name, ty)) != invert;
+            for name in [
+                "one.test",
+                "two.test",
+                "x.two.test",
+                "x.net",
+                "xneedle.org",
+                "rx-test.org",
+            ] {
+                assert!(matches(name, RecordType::A));
+                assert!(!matches(name, RecordType::AAAA));
+            }
+            for name in ["x.one.test", "net", "nottwo.test", "other.org"] {
+                assert!(!matches(name, RecordType::A));
+            }
         }
     }
 

@@ -65,13 +65,16 @@ impl Socks5 {
         let relay = match bound {
             Target::Ip(addr) if addr.ip().is_unspecified() => SocketAddr::new(peer_ip, addr.port()),
             Target::Ip(addr) => addr,
-            Target::Domain(host, port) => {
-                dial::resolve_with(&host, port, self.dial.domain_strategy)
-                    .await?
-                    .into_iter()
-                    .min_by_key(|addr| addr.is_ipv4() != peer_ip.is_ipv4())
-                    .ok_or_else(|| io::Error::other("SOCKS5 UDP relay name has no address"))?
-            }
+            Target::Domain(host, port) => dial::resolve_for(
+                &host,
+                port,
+                self.dial.domain_strategy,
+                self.dial.domain_resolver.as_deref(),
+            )
+            .await?
+            .into_iter()
+            .min_by_key(|addr| addr.is_ipv4() != peer_ip.is_ipv4())
+            .ok_or_else(|| io::Error::other("SOCKS5 UDP relay name has no address"))?,
         };
         if relay.port() == 0 {
             return Err(io::Error::other("SOCKS5 UDP relay port is zero"));

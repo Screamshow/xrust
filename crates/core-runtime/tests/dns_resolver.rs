@@ -45,10 +45,11 @@ async fn remote_ruleset_is_shared_with_dns_after_fetch() {
             .await
             .unwrap();
     });
-    let root = json!({"outbounds":[{"type":"direct","tag":"direct"}],
+    let root = json!({"outbounds":[{"type":"direct","tag":"direct","domain_resolver":"download"}],
         "route":{"final":"direct","rule_set":[{"type":"remote","tag":"remote","format":"source",
-            "url":format!("http://{addr}/rules.json"),"download_detour":"direct"}]},
+            "url":format!("http://srs.test:{}/rules.json", addr.port()),"download_detour":"direct"}]},
         "dns":{"servers":[{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/15"},
+            {"type":"hosts","tag":"download","path":[],"predefined":{"srs.test":["127.0.0.1"]}},
             {"type":"hosts","tag":"real","path":[],"predefined":{"remote.example":["203.0.113.7"],"updated.example":["203.0.113.8"]}}],
             "rules":[{"rule_set":"remote","action":"route","server":"fake"}],"final":"real"}});
     let instance = core_runtime::start(&root).await.unwrap();

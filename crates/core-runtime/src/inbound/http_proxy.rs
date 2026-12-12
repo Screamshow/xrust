@@ -128,20 +128,50 @@ impl Origin {
         upload.write_all(&request.rewrite()).await?;
         upload.flush().await?;
 
+        if request.head.websocket() {
+            let response = forward_response(
+                &mut self.input,
+                output,
+                request.method,
+                Some(&self.tracker),
+                true,
+            )
+            .await?;
+            if let Response::Http(keep) = response {
+                return Ok(keep && request.keep_alive);
+            }
+            // Both readers can already hold bytes from the upgraded protocol.
+            let mut client = tokio::io::join(
+                input,
+                Counted::<_> {
+                    inner: output,
+                    tracker: Some(&self.tracker),
+                },
+            );
+            let mut origin = tokio::io::join(&mut self.input, upload);
+            tokio::io::copy_bidirectional(&mut client, &mut origin).await?;
+            return Ok(false);
+        }
+
         // The origin can send 100 Continue or a final rejection while the
         // client is still waiting to upload. Poll both directions.
         let send = async {
             copy_body(input, &mut upload, request.body).await?;
             upload.flush().await
         };
-        let receive =
-            forward_response(&mut self.input, output, request.method, Some(&self.tracker));
+        let receive = forward_response(
+            &mut self.input,
+            output,
+            request.method,
+            Some(&self.tracker),
+            false,
+        );
         tokio::pin!(receive);
         tokio::select! {
             biased;
             result = send => {
                 result?;
-                Ok(receive.await? && request.keep_alive)
+                Ok(matches!(receive.await?,Response::Http(true)) && request.keep_alive)
             }
             result = &mut receive => {
                 result?;
@@ -152,17 +182,18 @@ impl Origin {
 }
 
 pub(super) async fn serve(
-    mut stream: TcpStream,
+    stream: TcpStream,
     first: u8,
     peer: SocketAddr,
     tag: &str,
     users: &[(String, String)],
     router: &Arc<Router>,
 ) -> io::Result<()> {
-    let mut bytes = first_head(&mut stream, first).await?;
+    let mut bytes = vec![first];
     let local = stream.local_addr()?;
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
+    read_head(&mut reader, &mut bytes, REQUEST_HEAD_MAX).await?;
     let mut origin: Option<Origin> = None;
     loop {
         let method = bytes
@@ -223,8 +254,8 @@ pub(super) async fn serve(
                 }
             }
             logging::info(format_args!(
-                "mixed[{tag}] {peer} HTTP {} {}{}",
-                request.method, request.target, request.path
+                "mixed[{tag}] {peer} HTTP {} {}",
+                request.method, request.target
             ));
         }
         let conn = origin.as_mut().expect("connected above");
@@ -238,6 +269,7 @@ pub(super) async fn serve(
             return Ok(());
         }
         drop(request);
+        bytes.clear();
         let next = read_head(&mut reader, &mut bytes, REQUEST_HEAD_MAX);
         tokio::pin!(next);
         let next = tokio::select! {
@@ -328,6 +360,14 @@ impl<'a> Head<'a> {
             .flat_map(|value| value.split(|&b| b == b',').map(<[u8]>::trim_ascii))
     }
 
+    fn websocket(&self) -> bool {
+        self.tokens("connection")
+            .any(|v| v.eq_ignore_ascii_case(b"upgrade"))
+            && self
+                .values("upgrade")
+                .any(|v| v.eq_ignore_ascii_case(b"websocket"))
+    }
+
     fn keep_alive(&self, version: &str) -> bool {
         let mut keep = version == "HTTP/1.1";
         for token in self.tokens("connection") {
@@ -395,6 +435,19 @@ impl<'a> Request<'a> {
         if version == "HTTP/1.0" && body == Body::Chunked {
             return Err(invalid("chunked request requires HTTP/1.1"));
         }
+        if (head
+            .tokens("upgrade")
+            .any(|v| v.eq_ignore_ascii_case(b"websocket"))
+            || uri
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("ws://")))
+            && !(head.websocket()
+                && method == "GET"
+                && version == "HTTP/1.1"
+                && matches!(body, Body::Empty | Body::Length(0)))
+        {
+            return Err(invalid("unsupported HTTP upgrade"));
+        }
         let keep_alive = head.keep_alive(version);
         Ok(Self {
             head,
@@ -441,7 +494,9 @@ impl<'a> Request<'a> {
         if let Body::Length(n) = self.body {
             out.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes());
         }
-        out.extend_from_slice(if self.keep_alive {
+        out.extend_from_slice(if self.head.websocket() {
+            b"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        } else if self.keep_alive {
             b"Connection: keep-alive\r\n\r\n"
         } else {
             b"Connection: close\r\n\r\n"
@@ -539,25 +594,11 @@ fn proxy_user(head: &Head<'_>, users: &[(String, String)]) -> Result<Option<Stri
         .ok_or(())
 }
 
-/// Read exactly through the first header. An eager CONNECT client may have
-/// already sent tunnel bytes that must stay on the original socket.
-async fn first_head(stream: &mut TcpStream, first: u8) -> io::Result<Vec<u8>> {
-    let mut head = vec![first];
-    while !head.ends_with(b"\r\n\r\n") {
-        if head.len() == REQUEST_HEAD_MAX {
-            return Err(invalid("HTTP request header too large"));
-        }
-        head.push(stream.read_u8().await?);
-    }
-    Ok(head)
-}
-
 async fn read_head(
     reader: &mut (impl AsyncBufRead + Unpin),
     bytes: &mut Vec<u8>,
     limit: usize,
 ) -> io::Result<bool> {
-    bytes.clear();
     loop {
         let n = read_line(reader, bytes, limit - bytes.len()).await?;
         match n {
@@ -597,20 +638,31 @@ fn response_line(line: &[u8]) -> io::Result<(&str, u16)> {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Response {
+    Http(bool),
+    WebSocket,
+}
+
 async fn forward_response(
     reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
     method: &str,
     tracker: Option<&ConnHandle>,
-) -> io::Result<bool> {
+    websocket: bool,
+) -> io::Result<Response> {
     let mut bytes = Vec::new();
     loop {
         let parsed = async {
+            bytes.clear();
             if !read_head(reader, &mut bytes, RESPONSE_HEAD_MAX).await? {
                 return Err(eof("EOF before HTTP response"));
             }
             let head = Head::parse(&bytes)?;
             let (version, status) = response_line(head.start)?;
+            if status == 101 && !(websocket && version == "HTTP/1.1" && head.websocket()) {
+                return Err(invalid("unexpected HTTP upgrade"));
+            }
             let body = if method == "HEAD" || status < 200 || matches!(status, 204 | 304) {
                 Body::Empty
             } else {
@@ -632,7 +684,8 @@ async fn forward_response(
         };
         writer.write_all(&bytes).await?;
         if status == 101 {
-            return Ok(false);
+            writer.flush().await?;
+            return Ok(Response::WebSocket);
         }
         if status < 200 {
             writer.flush().await?;
@@ -640,7 +693,7 @@ async fn forward_response(
         }
         copy_body(reader, &mut writer, body).await?;
         writer.flush().await?;
-        return Ok(keep_alive && body != Body::Close);
+        return Ok(Response::Http(keep_alive && body != Body::Close));
     }
 }
 
@@ -762,6 +815,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn optional_h2c_upgrade_allows_plain_http() {
+        let req=Request::parse(b"GET http://example.test/ HTTP/1.1\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: x\r\n\r\n").unwrap();
+        assert_eq!(
+            req.rewrite(),
+            b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: keep-alive\r\n\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn buffered_upgrade_preserves_first_frames() {
+        let mut client = BufReader::new(b"ET ws://host.test/chat HTTP/1.1\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\nclient".as_slice());
+        let mut bytes = vec![b'G'];
+        read_head(&mut client, &mut bytes, REQUEST_HEAD_MAX)
+            .await
+            .unwrap();
+        let req = Request::parse(&bytes).unwrap();
+        assert!(
+            req.rewrite()
+                .ends_with(b"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+        );
+        assert_eq!(client.buffer(), b"client");
+        let mut server=BufReader::new(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nserver".as_slice());
+        assert_eq!(
+            forward_response(&mut server, &mut Vec::new(), "GET", None, true)
+                .await
+                .unwrap(),
+            Response::WebSocket
+        );
+        assert_eq!(server.buffer(), b"server");
+    }
+
     #[tokio::test]
     async fn chunked_message_ends_after_its_trailers() {
         let chunks = b"3;note=part\r\nabc\r\n2\r\nde\r\n0\r\nX-Checksum: five\r\n\r\n";
@@ -802,10 +887,10 @@ mod tests {
             .enumerate()
         {
             let mut out = Vec::new();
-            let keep = forward_response(&mut src, &mut out, method, None)
+            let keep = forward_response(&mut src, &mut out, method, None, false)
                 .await
                 .unwrap();
-            assert_eq!(keep, index < 3);
+            assert_eq!(keep, Response::Http(index < 3));
             assert_eq!(out, response);
         }
     }

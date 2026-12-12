@@ -218,21 +218,6 @@ impl Urltest {
         }
     }
 
-    pub(crate) fn apply_probe_results(
-        &self,
-        router: &Router,
-        results: &std::collections::HashMap<usize, Option<u16>>,
-    ) {
-        let Some(members) = self.shared.resolved.get() else {
-            return;
-        };
-        let values: Vec<_> = members
-            .iter()
-            .map(|member| results.get(member).copied().flatten().map(u64::from))
-            .collect();
-        apply_results(&self.shared, router, values);
-    }
-
     pub(crate) fn spawn(&self, router: Arc<Router>) -> tokio::task::JoinHandle<()> {
         let shared = Arc::clone(&self.shared);
         let mut wake = shared.wake_probe.subscribe();
@@ -530,30 +515,11 @@ async fn probe_once(shared: &Shared, router: &Router, member: usize, attempt: u8
         if stream.write_all(request.as_bytes()).await.is_err() || stream.flush().await.is_err() {
             return ProbeAttempt::Retry;
         }
-        // One read per chunk, not one per byte: the head crosses a boxed
-        // stream plus a TLS record layer, and a byte-at-a-time loop pays
-        // that round trip ~200 times for every probe in the round.
-        let mut head = Vec::with_capacity(256);
-        let mut buf = [0u8; 1024];
-        loop {
-            match stream.read(&mut buf).await {
-                Ok(0) | Err(_) => return ProbeAttempt::Retry,
-                Ok(n) => head.extend_from_slice(&buf[..n]),
-            }
-            if let Some(end) = head.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                let end = end + 4;
-                if end > 16 * 1024 {
-                    return ProbeAttempt::Fail;
-                }
-                // A read may include the start of the body. The response head
-                // is complete even when CRLF CRLF is not at the end of it.
-                head.truncate(end);
-                break;
-            }
-            if head.len() >= 16 * 1024 {
-                return ProbeAttempt::Fail;
-            }
-        }
+        let code = match read_probe_status(&mut stream).await {
+            Ok(code) => code,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => return ProbeAttempt::Fail,
+            Err(_) => return ProbeAttempt::Retry,
+        };
         let head_at = start.elapsed();
         logging::debug(format_args!(
             "urltest probe[{member}]/a{attempt}: dial {}ms tls {}ms req {}ms total {}ms",
@@ -562,15 +528,7 @@ async fn probe_once(shared: &Shared, router: &Router, member: usize, attempt: u8
             head_at.saturating_sub(tls_at).as_millis(),
             head_at.as_millis()
         ));
-        let head = String::from_utf8_lossy(&head);
-        let Some(status) = head
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-        else {
-            return ProbeAttempt::Fail;
-        };
-        if !status.starts_with('2') {
+        if !(200..300).contains(&code) {
             return ProbeAttempt::Fail;
         }
         // Use the same post-handshake request metric as the manual Clash
@@ -579,6 +537,42 @@ async fn probe_once(shared: &Shared, router: &Router, member: usize, attempt: u8
         ProbeAttempt::Done(head_at.saturating_sub(tls_at).as_millis() as u64)
     };
     probe.await
+}
+
+// Wait for the complete header, but never for the body or for EOF. A read
+// may include part of the body, even when the head exactly fits the limit.
+pub(crate) async fn read_probe_status(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<u16> {
+    let mut head = Vec::with_capacity(256);
+    let mut buf = [0u8; 1024];
+    while head.len() < 16 * 1024 {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let offset = head.len().saturating_sub(3);
+        head.extend_from_slice(&buf[..n]);
+        if let Some(end) = head[offset..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = offset + end + 4;
+            if end > 16 * 1024 {
+                break;
+            }
+            return http_status(&String::from_utf8_lossy(&head[..end]))
+                .ok_or_else(|| io::ErrorKind::InvalidData.into());
+        }
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
+fn http_status(head: &str) -> Option<u16> {
+    let mut fields = head.lines().next()?.split_ascii_whitespace();
+    if !matches!(fields.next()?, "HTTP/1.0" | "HTTP/1.1") {
+        return None;
+    }
+    let code = fields.next()?;
+    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    code.parse().ok()
 }
 
 /// badoption.Duration: Go `time.ParseDuration` strings (`1m30s`, `1.5h`,

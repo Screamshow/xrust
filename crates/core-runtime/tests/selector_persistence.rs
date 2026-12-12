@@ -14,6 +14,58 @@ fn selected(instance: &core_runtime::BoxInstance, tag: &str) -> String {
 }
 
 #[tokio::test]
+async fn manual_link_choices_and_delays_follow_the_server() {
+    let path = std::env::temp_dir().join(format!("xrust-manual-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let config = |ports: &[u16]| {
+        let mut outbounds = vec![];
+        let mut tags = vec![];
+        for (index, port) in ports.iter().enumerate() {
+            let tag = format!("main-{}-out", index + 1);
+            outbounds
+                .push(json!({"type":"http","tag":tag,"server":"127.0.0.1","server_port":port}));
+            tags.push(tag);
+        }
+        outbounds.push(
+            json!({"type":"selector","tag":"main-out","outbounds":tags,"default":tags.last()}),
+        );
+        json!({"outbounds":outbounds,"route":{"final":"main-out"},
+             "experimental":{"cache_file":{"enabled":true,"path":path}}})
+    };
+    let mut instance = core_runtime::start(&config(&[11, 22, 33])).await.unwrap();
+    instance
+        .router()
+        .select_member("main-out", "main-2-out")
+        .unwrap();
+    instance
+        .router()
+        .record_delay(instance.router().index_of("main-2-out").unwrap(), 42);
+    instance.reload_in_place(&config(&[22, 33])).await.unwrap();
+    assert_eq!(selected(&instance, "main-out"), "main-1-out");
+    let delay = |tag| {
+        instance
+            .router()
+            .delay_history(instance.router().index_of(tag).unwrap())
+            .map(|v| v.1)
+    };
+    assert_eq!(delay("main-1-out"), Some(42));
+    assert_eq!(delay("main-2-out"), None);
+    instance.shutdown_wait().await;
+    instance = core_runtime::start(&config(&[11, 22, 33])).await.unwrap();
+    assert_eq!(selected(&instance, "main-out"), "main-2-out");
+    instance
+        .reload_in_place(&config(&[11, 33, 44]))
+        .await
+        .unwrap();
+    assert_eq!(selected(&instance, "main-out"), "main-3-out");
+    instance.shutdown_wait().await;
+    instance = core_runtime::start(&config(&[11, 22, 33])).await.unwrap();
+    assert_eq!(selected(&instance, "main-out"), "main-3-out");
+    instance.shutdown_wait().await;
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
 async fn manual_choices_survive_restart_and_reload_with_safe_fallbacks() {
     let path = std::env::temp_dir().join(format!("xrust-selectors-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);

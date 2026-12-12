@@ -576,7 +576,7 @@ impl DnsService {
                     let ttl = eval_opts.rewrite_ttl;
                     let raw = self
                         .exchange_target(
-                            meta,
+                            Some(meta),
                             query,
                             allow_fakeip,
                             skip_cache_read,
@@ -612,7 +612,14 @@ impl DnsService {
         };
         let fakeip = target.is_fakeip();
         let raw = self
-            .exchange_target(meta, query, allow_fakeip, skip_cache_read, target, opts)
+            .exchange_target(
+                Some(meta),
+                query,
+                allow_fakeip,
+                skip_cache_read,
+                target,
+                opts,
+            )
             .await?;
         self.record_reverse(&raw, fakeip);
         Ok(raw)
@@ -620,7 +627,7 @@ impl DnsService {
 
     async fn exchange_target(
         self: &Arc<Self>,
-        meta: &QueryMeta,
+        meta: Option<&QueryMeta>,
         query: &[u8],
         allow_fakeip: bool,
         skip_cache_read: bool,
@@ -675,12 +682,6 @@ impl DnsService {
             _ => {}
         }
 
-        // the group sits under the cache: only the answer it returns is cached
-        if let Some(group) = &target.group {
-            let raw = self.exchange_group(group, query, 0).await?;
-            return codec::set_id(&raw, info.id);
-        }
-
         if target.is_fakeip() {
             let store = target
                 .store
@@ -702,16 +703,16 @@ impl DnsService {
             // write, not read: a hit bumps the entry's place in the eviction
             // order (see dns::cache)
             let hit = self.cache.write().expect("dns cache").get(&key, now);
-            match hit {
-                Some(CacheHit::Fresh(raw, remaining)) => {
+            match (hit, meta) {
+                (Some(CacheHit::Fresh(raw, remaining)), _) => {
                     return self.cached_answer(&raw, remaining, info.id);
                 }
-                Some(CacheHit::Stale(raw)) => {
+                (Some(CacheHit::Stale(raw)), Some(meta)) => {
                     self.spawn_refresh(meta.clone(), query.to_vec(), allow_fakeip, key.clone());
                     // reference `loadResponse`: a stale answer goes out with TTL 1
                     return self.cached_answer(&raw, 1, info.id);
                 }
-                None => {}
+                _ => {}
             }
         }
 
@@ -770,7 +771,12 @@ impl DnsService {
         rewrite_ttl: Option<u32>,
         key: Option<&CacheKey>,
     ) -> std::io::Result<Arc<[u8]>> {
-        let response = self.exchange_remote(target, query, 0).await?;
+        // Only the winning response is cached under the group tag.
+        let response = if let Some(group) = &target.group {
+            self.exchange_group(group, query, 0).await?
+        } else {
+            self.exchange_remote(target, query, 0).await?
+        };
         let rewritten: Arc<[u8]> = match rewrite_ttl {
             Some(ttl) => codec::rewrite_ttl(&response, ttl)?.into(),
             None => response.into(),
@@ -1258,8 +1264,37 @@ impl DnsService {
                 "DNS server not found: {server_tag}"
             )));
         }
-        let addrs = self.lookup_via(cfg, host, 0).await?;
-        Ok(order_addresses(addrs, strategy.unwrap_or(self.strategy)))
+        let strategy = strategy.unwrap_or(self.strategy);
+        // Bootstrap retains its depth guard. Explicit lookups share fresh
+        // answers and flights, but must never refresh through the rule walk.
+        let addrs = if matches!(
+            cfg.kind,
+            Kind::Hosts | Kind::Local | Kind::Dhcp | Kind::Resolved
+        ) {
+            self.lookup_via(cfg, host, 0).await?
+        } else {
+            let mut tasks = tokio::task::JoinSet::new();
+            for &qtype in strategy.query_types() {
+                let service = Arc::clone(self);
+                let resolver = Arc::clone(cfg);
+                let query = codec::build_query(rand_id(), host, qtype)?;
+                tasks.spawn(crate::route::inherit_generation(async move {
+                    let raw = service
+                        .exchange_target(
+                            None,
+                            &query,
+                            false,
+                            false,
+                            resolver,
+                            WalkOptions::default(),
+                        )
+                        .await?;
+                    codec::answer_ips(&raw)
+                }));
+            }
+            collect_families(tasks).await?
+        };
+        Ok(order_addresses(addrs, strategy))
     }
 
     /// Resolve a hostname to addresses through the dns section
@@ -1810,6 +1845,17 @@ mod tests {
         }}))
         .unwrap();
         (service.unwrap(), count, worker)
+    }
+
+    #[tokio::test]
+    async fn explicit_resolver_reuses_fresh_answers() {
+        let (dns, count, worker) = bootstrap_fixture(None, "prefer_ipv4").await;
+        let lookup = || dns.resolve_via("boot", "example.test");
+        let (first, second) = tokio::join!(lookup(), lookup());
+        assert_eq!(first.unwrap().len(), 2);
+        assert_eq!(second.unwrap(), lookup().await.unwrap());
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        worker.abort();
     }
 
     #[tokio::test]

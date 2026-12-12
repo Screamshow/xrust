@@ -1422,7 +1422,7 @@ async fn handle_proxy_route(
                 return Ok(true);
             }
             let timeout_text = query_get("timeout");
-            let Ok(timeout) = timeout_text.parse::<i16>() else {
+            let Ok(timeout) = timeout_text.parse::<u16>() else {
                 respond_json(stream, 400, "Bad Request", &bad_request(), cors).await?;
                 return Ok(true);
             };
@@ -1553,8 +1553,8 @@ fn udp_capable(outbound: &Outbound) -> bool {
     !matches!(outbound, Outbound::Http(_))
 }
 
-/// Reference `urltest.URLTest`: HEAD through the outbound, any HTTP response
-/// counts. For HTTPS, measure the request after the complete TLS handshake;
+/// Priority consumes the same GET/2xx health criterion as URLTest.
+/// For HTTPS, measure the request after the complete TLS handshake;
 /// connection establishment still counts against the overall timeout.
 ///
 /// `group` (`/group/{name}/delay`) answers like the reference `getGroupDelay`:
@@ -1567,12 +1567,12 @@ async fn delay_test(
     probe_router: Arc<Router>,
     index: usize,
     url: &str,
-    timeout: i16,
+    timeout: u16,
     group: bool,
     cors: &[String],
 ) -> std::io::Result<()> {
-    let deadline = Duration::from_millis(timeout.max(0) as u64);
-    crate::logging::debug(format_args!("delay[{index}]: start probing {url}"));
+    let deadline = Duration::from_millis(u64::from(timeout));
+    crate::logging::debug(format_args!("delay[{index}]: start probing"));
     let inner = probe_router.inner();
     fn visit(
         inner: &crate::route::RouterInner,
@@ -1664,15 +1664,13 @@ async fn delay_test(
         if !Arc::ptr_eq(&inner, &router.inner()) {
             return Outcome::Timeout;
         }
-        let mut native_previews = std::collections::HashSet::new();
         for &node in &order {
             // a group answers with its selected member, and so does the
             // member's reason for having no answer
             let source = match &inner.outbounds[node] {
-                Outbound::Urltest(group) => {
-                    group.apply_probe_results(&probe_router, &results);
-                    inner.index_of(group.now())
-                }
+                // Manual probes may use an unrelated URL. Only the group's
+                // own health checks are allowed to change traffic selection.
+                Outbound::Urltest(group) => inner.index_of(group.now()),
                 Outbound::Selector(group) => inner.index_of(group.now()),
                 _ => Some(node),
             };
@@ -1683,13 +1681,12 @@ async fn delay_test(
                 fails.insert(node, fail);
             }
             results.insert(node, ms);
-            // Group history follows the latest traffic selection. Do not
-            // attribute a native preview to that node, even through an alias.
-            if matches!(inner.outbounds[node], Outbound::XrayBalancer(_))
-                || source.is_some_and(|from| native_previews.contains(&from))
-            {
-                native_previews.insert(node);
-            } else if let Some(ms) = ms {
+            // Group history follows the selected leaf. Never write through
+            // a group (which may have switched) or a native balancer preview.
+            if source != Some(node) || matches!(inner.outbounds[node], Outbound::XrayBalancer(_)) {
+                continue;
+            }
+            if let Some(ms) = ms {
                 inner.record_delay(node, ms.into());
             } else {
                 inner.clear_delay(node);
@@ -1765,7 +1762,7 @@ impl ProbeFail {
             Self::Write(e) => format!("could not send the request: {e}"),
             Self::Closed => "the peer closed before answering".into(),
             Self::Read(e) => format!("the connection broke while reading: {e}"),
-            Self::Status(line) => format!("not an HTTP status line: {line:?}"),
+            Self::Status(message) => message.clone(),
             Self::TooSlow => "the answer took longer than a delay can report".into(),
         }
     }
@@ -1806,35 +1803,29 @@ async fn probe_delay(router: &Router, index: usize, url: &str) -> Result<u16, Pr
     if tls {
         start = Instant::now();
     }
-    let request = format!("HEAD {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(request.as_bytes())
         .await
         .map_err(|e| ProbeFail::Write(e.to_string()))?;
-    crate::logging::debug(format_args!("delay[{index}]: HEAD sent to {authority}"));
-    // One read per chunk, not one per byte: the status line crosses a
-    // boxed stream plus a TLS record layer, and the byte-at-a-time loop
-    // paid that round trip once per character on every UI ping click.
-    let mut status = Vec::with_capacity(128);
-    let mut buf = [0u8; 128];
-    loop {
-        if status.ends_with(b"\r\n") || status.len() >= 64 {
-            break;
-        }
-        match stream.read(&mut buf).await {
-            Ok(0) => return Err(ProbeFail::Closed),
-            Err(e) => return Err(ProbeFail::Read(e.to_string())),
-            Ok(n) => status.extend_from_slice(&buf[..n]),
-        }
-    }
-    let text = String::from_utf8_lossy(&status);
+    stream
+        .flush()
+        .await
+        .map_err(|e| ProbeFail::Write(e.to_string()))?;
+    let code = crate::outbound::urltest::read_probe_status(&mut stream)
+        .await
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::UnexpectedEof => ProbeFail::Closed,
+            std::io::ErrorKind::InvalidData => ProbeFail::Status("invalid HTTP response".into()),
+            _ => ProbeFail::Read(error.to_string()),
+        })?;
     crate::logging::debug(format_args!(
-        "delay[{index}]: dial {}ms status line {text:?}",
+        "delay[{index}]: dial {}ms status {code}",
         dial_ms.as_millis()
     ));
-    text.split_whitespace()
-        .nth(1)
-        .ok_or_else(|| ProbeFail::Status(text.trim_end().to_string()))?;
+    if !(200..300).contains(&code) {
+        return Err(ProbeFail::Status(format!("HTTP {code}")));
+    }
     delay_ms(start.elapsed())
 }
 

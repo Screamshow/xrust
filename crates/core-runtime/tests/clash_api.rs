@@ -832,7 +832,7 @@ async fn manual_delay_uses_the_requested_plain_http_endpoint() {
         assert!(
             String::from_utf8(head)
                 .unwrap()
-                .starts_with("HEAD /requested HTTP/1.1")
+                .starts_with("GET /requested HTTP/1.1")
         );
         // The API's existing contract treats a rounded zero-ms delay as failure.
         tokio::time::sleep(Duration::from_millis(20)).await;

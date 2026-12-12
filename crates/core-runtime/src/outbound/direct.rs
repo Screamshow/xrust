@@ -39,7 +39,13 @@ impl Direct {
         let addr = match target {
             Target::Ip(addr) => *addr,
             Target::Domain(host, port) => {
-                let addrs = crate::outbound::dial::resolve(host, *port).await?;
+                let addrs = crate::outbound::dial::resolve_for(
+                    host,
+                    *port,
+                    dial.domain_strategy,
+                    dial.domain_resolver.as_deref(),
+                )
+                .await?;
                 match addrs.into_iter().next() {
                     Some(addr) => addr,
                     None => return Err(io::Error::other(format!("no address for {host}"))),

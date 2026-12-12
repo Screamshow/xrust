@@ -75,11 +75,14 @@ async fn proxy(delay: u64, hits: Arc<AtomicUsize>) -> (u16, tokio::task::JoinHan
                     hits.fetch_add(1, Ordering::SeqCst);
                 }
                 tokio::time::sleep(Duration::from_millis(delay)).await;
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
+                let response = if request.starts_with("GET /incomplete HTTP/1.1") {
+                    "HTTP/1.1 204 No Content\r\n"
+                } else if request.starts_with("GET / HTTP/1.1") {
+                    "HTTP/1.1 204 No Content\r\n\r\n"
+                } else {
+                    "HTTP/1.1 503 Unavailable\r\n\r\n"
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
             });
         }
     });
@@ -124,7 +127,7 @@ async fn group_probes_all_leaves_deduplicates_and_preserves_selector() {
     assert!(result["child"].as_u64().unwrap() > fast_ms, "{result}");
     assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
     assert_eq!(fast_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(api(addr, "/proxies/group").await.1["now"], "fast");
+    assert_eq!(api(addr, "/proxies/group").await.1["now"], "child");
     assert_eq!(api(addr, "/proxies/child").await.1["now"], "slow");
     for tag in ["slow", "fast"] {
         assert!(
@@ -169,7 +172,7 @@ async fn group_keeps_success_when_another_leaf_times_out() {
         "{result}"
     );
     assert!(result["fast"].as_u64().unwrap() > 0);
-    assert_eq!(api(addr, "/proxies/group").await.1["now"], "fast");
+    assert_eq!(api(addr, "/proxies/group").await.1["now"], "slow");
     // `/group` serves groups only.
     assert_eq!(
         api(
@@ -294,6 +297,25 @@ async fn an_instant_answer_is_a_delay_and_not_an_error() {
         "an answered probe reports a delay: {result}"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+    for timeout in [32767, 32768, 60000] {
+        let (status, _) = api(
+            addr,
+            &format!("/proxies/instant/delay?timeout={timeout}&url=http://example.test/failed"),
+        )
+        .await;
+        assert_eq!(status, 503);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        api(
+            addr,
+            "/proxies/instant/delay?timeout=1000&url=http://example.test/incomplete"
+        )
+        .await
+        .0,
+        503
+    );
+    assert_eq!(api(addr, "/proxies/instant").await.1["history"], json!([]));
     instance.shutdown_wait().await;
     task.abort();
 }

@@ -420,6 +420,7 @@ impl Outbound {
         let obj = obj
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("{at}: must be an object"))?;
+        core_config::validate::check_proxy_detour(ty, obj, at).map_err(anyhow::Error::msg)?;
         match ty {
             "direct" => Ok(Outbound::Direct(Direct::build(obj, at)?)),
             "block" => Ok(Outbound::Block(Block)),
@@ -902,6 +903,8 @@ pub struct RouterInner {
     /// Clash `DelayHistory` slots, one per outbound: reference keeps a
     /// single record per proxy, replaced by every successful probe.
     pub(crate) delay_history: Vec<std::sync::Mutex<Option<(String, u32)>>>,
+    // Forkop manual tags contain a list position, not a server identity.
+    manual_keys: HashMap<String, [u8; 32]>,
     setup_timeouts: Vec<std::time::Duration>,
     // BoxInstance owns DNS. Hold a weak link here to avoid a router/DNS cycle.
     // A bound policy can deliberately have no DNS section.
@@ -1293,6 +1296,30 @@ fn neighbor_domain_configured(root: &Value) -> bool {
 }
 
 impl RouterInner {
+    fn manual_tags(&self) -> HashMap<&[u8; 32], Option<&str>> {
+        let mut tags = HashMap::new();
+        for (tag, key) in &self.manual_keys {
+            tags.entry(key)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(tag.as_str()));
+        }
+        tags
+    }
+
+    fn cached_member<'a>(&'a self, saved: &'a [u8]) -> Option<&'a str> {
+        if let Some(key) = saved.strip_prefix(&[0xff]) {
+            let mut matching = self
+                .manual_keys
+                .iter()
+                .filter(|(_, digest)| digest.as_slice() == key);
+            let (tag, _) = matching.next()?;
+            return matching.next().is_none().then_some(tag);
+        }
+        let tag = std::str::from_utf8(saved).ok()?;
+        // A legacy positional choice cannot prove which server was selected.
+        (!self.manual_keys.contains_key(tag)).then_some(tag)
+    }
+
     /// The registry both routers share, remote sets included.
     pub fn rule_sets(&self) -> &rule_set::RuleSetRegistry {
         self.rule_sets
@@ -1403,6 +1430,33 @@ impl RouterInner {
             let mut outbound = Outbound::build(obj, &format!("outbounds[{i}]"))?;
             outbound.apply_dial_defaults(defaults.default_mark, bind_iface.as_deref());
             outbounds.push(outbound);
+        }
+        let mut manual_keys = HashMap::new();
+        for obj in outbounds_list {
+            let Some(tag) = obj.get("tag").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((section, position)) =
+                tag.strip_suffix("-out").and_then(|s| s.rsplit_once('-'))
+            else {
+                continue;
+            };
+            if position.parse::<usize>().is_err()
+                || !matches!(
+                    tags.get(&format!("{section}-out"))
+                        .or_else(|| tags.get(section))
+                        .map(|&i| &outbounds[i]),
+                    Some(Outbound::Selector(_))
+                )
+            {
+                continue;
+            }
+            let mut identity = obj.clone();
+            identity.as_object_mut().unwrap().remove("tag");
+            manual_keys.insert(
+                tag.to_string(),
+                crate::json_digest(&(section, identity)).into(),
+            );
         }
         let endpoints_list = root
             .get("endpoints")
@@ -1677,6 +1731,7 @@ impl RouterInner {
             find_process,
             probe_tasks: std::sync::Mutex::new(Vec::new()),
             delay_history,
+            manual_keys,
             setup_timeouts,
             dns_service: Default::default(),
             neighbor_lease_files,
@@ -2094,7 +2149,7 @@ impl Router {
                 if let Outbound::Selector(group) = &inner.outbounds[*index]
                     && let Some(selected) =
                         store.get(crate::cache_file::BUCKET_SELECTED, tag.as_bytes())
-                    && let Ok(selected) = std::str::from_utf8(&selected)
+                    && let Some(selected) = inner.cached_member(&selected)
                 {
                     group.select(selected);
                 }
@@ -2117,7 +2172,7 @@ impl Router {
         // At most one record per active selector. No history of removed groups
         // or members survives startup or a successfully applied hot reload.
         store.retain_selected(|tag, member| {
-            let (Ok(tag), Ok(member)) = (std::str::from_utf8(tag), std::str::from_utf8(member)) else {
+            let (Ok(tag), Some(member)) = (std::str::from_utf8(tag), inner.cached_member(member)) else {
                 return false;
             };
             inner.tags.get(tag).is_some_and(|index| {
@@ -2142,19 +2197,20 @@ impl Router {
             // Concurrent API requests may have switched again before this
             // writer acquired the store. Persist the current member under
             // that lock rather than overwriting a newer choice with our input.
-            let member = group.now();
+            // A non-UTF8 marker cannot be confused with a plain legacy tag.
+            let current = group.now();
+            let member = match inner.manual_keys.get(current) {
+                Some(key) => [&[0xff][..], &key[..]].concat(),
+                None => current.as_bytes().to_vec(),
+            };
             if store
                 .get(crate::cache_file::BUCKET_SELECTED, tag.as_bytes())
                 .as_deref()
-                == Some(member.as_bytes())
+                == Some(member.as_slice())
             {
                 return;
             }
-            store.put(
-                crate::cache_file::BUCKET_SELECTED,
-                tag.as_bytes(),
-                member.as_bytes().to_vec(),
-            );
+            store.put(crate::cache_file::BUCKET_SELECTED, tag.as_bytes(), member);
             if let Err(error) = store.flush() {
                 crate::logging::warn(format_args!("save selector selection: {error}"));
             }
@@ -2436,10 +2492,29 @@ impl Router {
             }
         }
 
-        // 1. Preserve delay history by tag across reloads
+        // 1. Migrate manual links by a unique identity within their section.
+        // Delay history belongs to leaves, never to the group's old selection.
+        let old_tags = old_inner.manual_tags();
+        let new_tags = new_inner.manual_tags();
+        let migrate = |tag: &str| {
+            if let Some(key) = old_inner.manual_keys.get(tag) {
+                old_tags.get(key).copied().flatten()?;
+                new_tags.get(key).copied().flatten()
+            } else if new_inner.manual_keys.contains_key(tag) {
+                None
+            } else {
+                new_inner
+                    .tags
+                    .get_key_value(tag)
+                    .map(|(key, _)| key.as_str())
+            }
+        };
         for (tag, &old_idx) in &old_inner.tags {
-            if let Some(hist) = old_inner.delay_history(old_idx)
-                && let Some(&new_idx) = new_inner.tags.get(tag)
+            if let Some(hist) = old_inner.delay_history[old_idx]
+                .lock()
+                .expect("delay history")
+                .clone()
+                && let Some(&new_idx) = migrate(tag).and_then(|name| new_inner.tags.get(name))
                 && let Some(slot) = new_inner.delay_history.get(new_idx)
             {
                 *slot.lock().expect("delay history") = Some(hist);
@@ -2451,13 +2526,15 @@ impl Router {
             if let Some(Outbound::Selector(old_sel)) = old_inner.outbounds.get(old_idx)
                 && let Some(&new_idx) = new_inner.tags.get(tag)
                 && let Some(Outbound::Selector(new_sel)) = new_inner.outbounds.get(new_idx)
+                && let Some(member) = migrate(old_sel.now())
             {
-                let _ = new_sel.select(old_sel.now());
+                let _ = new_sel.select(member);
             } else if let Some(Outbound::Urltest(old_url)) = old_inner.outbounds.get(old_idx)
                 && let Some(&new_idx) = new_inner.tags.get(tag)
                 && let Some(Outbound::Urltest(new_url)) = new_inner.outbounds.get(new_idx)
+                && let Some(member) = migrate(old_url.now())
             {
-                let _ = new_url.select(old_url.now());
+                let _ = new_url.select(member);
             }
         }
 

@@ -178,6 +178,13 @@ impl BoxInstance {
         )
         .context("dns section")?;
 
+        // Downloads must resolve through the candidate configuration without
+        // publishing it to the live instance before validation succeeds.
+        if let Some(service) = &new_dns {
+            service.set_router(Arc::clone(&prepared));
+        }
+        new_inner.bind_dns_service(new_dns.as_ref());
+
         // Validate downloads before stopping a listener that has to be replaced.
         let ready = async {
             let remotes = new_inner
@@ -204,7 +211,6 @@ impl BoxInstance {
             service.attach_cache(self.cache_file.clone());
             service.set_router(Arc::clone(&self.router));
         }
-        new_inner.bind_dns_service(new_dns.as_ref());
 
         // 4. Atomically apply the new router inner (delay history, selectors, and urltest preserved)
         if let Err(error) = self.router.apply_prepared_inner(new_inner).await {
@@ -420,13 +426,6 @@ async fn start_inner(
     let router = Router::prepare_startup(root)?;
     runtime.router = Some((Arc::clone(&router), tokio::runtime::Handle::current()));
     router.attach_selection_cache(cache_file.clone());
-    // remote rule sets fetch before the instance is up: a failed first fetch
-    // aborts the start, exactly like `RemoteRuleSet.StartContext`
-    let remote_sets = router
-        .rule_sets()
-        .prepare_remote(&router, cache_file.as_ref())
-        .await?;
-    router.start_endpoints().await?;
     let dns_service = dns::DnsService::build_with_rule_sets(root, Some(&router.rule_sets()), None)
         .context("dns section")?;
     if let Some(service) = &dns_service {
@@ -434,6 +433,13 @@ async fn start_inner(
         service.set_router(Arc::clone(&router));
     }
     router.inner().bind_dns_service(dns_service.as_ref());
+    // remote rule sets fetch before the instance is up: a failed first fetch
+    // aborts the start, exactly like `RemoteRuleSet.StartContext`
+    let remote_sets = router
+        .rule_sets()
+        .prepare_remote(&router, cache_file.as_ref())
+        .await?;
+    router.start_endpoints().await?;
     let ntp = ntp::NtpService::build(root)?;
     let mut inbounds = Vec::new();
     let mut listeners = Vec::new();

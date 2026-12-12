@@ -6570,6 +6570,19 @@ fn validate_group_out_decode(i: usize, ty: &str, obj: &Map<String, Value>) -> Re
     Ok(())
 }
 
+pub fn check_proxy_detour(ty: &str, obj: &Map<String, Value>, at: &str) -> Result<(), String> {
+    if matches!(ty, "vless" | "trojan" | "hysteria2")
+        && obj
+            .get("detour")
+            .and_then(Value::as_str)
+            .is_some_and(|tag| !tag.is_empty())
+    {
+        return Err(format!("{at}: {ty} outbound detour is not supported"));
+    }
+
+    Ok(())
+}
+
 fn validate_outbound(
     i: usize,
     ty: &str,
@@ -6577,6 +6590,8 @@ fn validate_outbound(
     obj: &Map<String, Value>,
 ) -> Result<(), String> {
     let at = format!("initialize outbound[{i}] {ty}[{tag}]");
+
+    check_proxy_detour(ty, obj, &at)?;
 
     match ty {
         "hysteria2" => validate_hy2_out_decode(i, obj)?,
@@ -9624,6 +9639,19 @@ mod tests {
             err,
             "dns.client_subnet: netip.ParsePrefix(\"1.2.3.0/33\"): prefix length out of range"
         );
+    }
+
+    #[test]
+    fn unsupported_proxy_detours_are_rejected() {
+        for protocol in ["vless", "trojan", "hysteria2"] {
+            let root = json!({"outbounds":[{"type":protocol,"tag":"proxy","server":"192.0.2.1",
+                "server_port":443,"detour":"via"},{"type":"direct","tag":"via"}]});
+            assert!(
+                validate(&root)
+                    .unwrap_err()
+                    .contains("outbound detour is not supported")
+            );
+        }
     }
 
     #[test]

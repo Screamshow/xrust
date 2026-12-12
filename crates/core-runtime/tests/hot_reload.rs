@@ -12,10 +12,13 @@ async fn failed_remote_download_keeps_previous_router() {
         use tokio::io::AsyncWriteExt;
         stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
     });
-    let next = serde_json::json!({"outbounds":[{"type":"direct","tag":"new"}],"route":{"final":"new","rule_set":[{"type":"remote","tag":"remote","format":"source","url":format!("http://{addr}/rules.json"),"download_detour":"new"}]}});
+    let next = serde_json::json!({"dns":{"servers":[{"type":"hosts","tag":"download","path":[],"predefined":{"new-srs.test":["127.0.0.1"]}}]},"outbounds":[{"type":"direct","tag":"new","domain_resolver":"download"}],"route":{"final":"new","rule_set":[{"type":"remote","tag":"remote","format":"source","url":format!("http://new-srs.test:{}/rules.json",addr.port()),"download_detour":"new"}]}});
     assert!(instance.reload_in_place(&next).await.is_err());
     assert_eq!(instance.router().default_tag(), "old");
-    server.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap();
     instance.shutdown_wait().await;
 }
 

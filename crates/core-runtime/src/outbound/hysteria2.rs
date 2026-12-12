@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::inbound::{AnyStream, Target, network_includes_tcp, network_includes_udp};
 use crate::logging;
-use crate::outbound::dial::{DEFAULT_FALLBACK_DELAY, dial_fast_fallback, resolve};
+use crate::outbound::dial::{DEFAULT_FALLBACK_DELAY, dial_quic_fallback, resolve};
 use crate::outbound::packet::{CloseUdpFlowOnDrop, UdpBridgePolicy};
 use crate::outbound::proxy::{server_endpoint, server_host};
 use crate::outbound::quic::{
@@ -321,7 +321,7 @@ impl Hysteria2 {
             [] => Err(io::Error::other(format!("no address for {}", self.server))),
             [addr] => self.dial_address(*addr).await,
             _ => {
-                dial_fast_fallback(addresses, DEFAULT_FALLBACK_DELAY, |addr| {
+                dial_quic_fallback(addresses, DEFAULT_FALLBACK_DELAY, |addr| {
                     self.dial_address(addr)
                 })
                 .await
@@ -1135,20 +1135,29 @@ mod tests {
 
     #[tokio::test]
     async fn dial_falls_back_to_the_second_dns_address() {
+        check_fallback("::1").await;
+    }
+
+    #[tokio::test]
+    async fn dial_falls_back_within_ipv4_probe_budget() {
+        check_fallback("127.0.0.2").await;
+    }
+
+    async fn check_fallback(first: &str) {
         use serde_json::json;
         use tokio::net::UdpSocket;
 
         let mut config = test_client_config("127.0.0.1", false).await;
         let port = config["server_port"].as_u64().unwrap() as u16;
-        // The preferred IPv6 address receives UDP but never answers QUIC.
-        let preferred = UdpSocket::bind(("::1", port)).await.unwrap();
+        // The preferred address receives UDP but never answers QUIC.
+        let preferred = UdpSocket::bind((first, port)).await.unwrap();
         config["server"] = json!("hy2-fixture.test");
         config["tls"]["certificate"] = json!(CERT_PEM);
         config["tls"]["insecure"] = json!(false);
         let root = json!({
             "dns": {"strategy": "prefer_ipv6", "servers": [{
                 "type": "hosts", "tag": "fixture", "path": [],
-                "predefined": {"hy2-fixture.test": ["::1", "127.0.0.1"]}
+                "predefined": {"hy2-fixture.test": [first, "127.0.0.1"]}
             }]},
             "outbounds": [config],
             "route": {"final": "hy2-out"}
@@ -1156,7 +1165,7 @@ mod tests {
         let instance = crate::start(&root).await.unwrap();
         let router = instance.router();
         let echo = Target::Ip(udp_echo().await);
-        tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::time::timeout(Duration::from_secs(2), async {
             let socket = router
                 .connect_udp_index(router.default_index(), &echo)
                 .await
@@ -1391,7 +1400,9 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/golden/certs/localhost.crt"
         ));
-        for config in [detour, trust] {
+        assert!(crate::start(&detour).await.is_err());
+        {
+            let config = trust;
             let mut instance = crate::start(&config).await.unwrap();
             let router = instance.router();
             let before = pool(&router);

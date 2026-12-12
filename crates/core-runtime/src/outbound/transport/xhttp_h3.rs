@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 
 use super::{xhttp::Failure, xhttp_gzip, xmux};
 use crate::inbound::AnyStream;
-use crate::outbound::dial::{DialOptions, connect_udp, resolve_with};
+use crate::outbound::dial::{DialOptions, connect_udp, resolve_for};
 use crate::outbound::quic::{
     CongestionKind, QuicTunnelOptions, quic_go_client_shape, xhttp_brutal_controller,
 };
@@ -139,7 +139,13 @@ impl Pool {
         port: u16,
         dial: &DialOptions,
     ) -> io::Result<Arc<Client>> {
-        let addresses = resolve_with(server, port, dial.domain_strategy).await?;
+        let addresses = resolve_for(
+            server,
+            port,
+            dial.domain_strategy,
+            dial.domain_resolver.as_deref(),
+        )
+        .await?;
         let mut last = None;
         for address in addresses {
             match Client::connect(

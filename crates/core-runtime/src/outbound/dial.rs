@@ -84,6 +84,7 @@ pub struct DialOptions {
     /// `domain_strategy` (deprecated in the reference, still honoured): the
     /// strategy for resolving this outbound's server address, which also says
     /// which address family is tried first.
+    pub domain_resolver: Option<String>,
     pub domain_strategy: Option<crate::dns::Strategy>,
     /// `fallback_delay`: how long the first address gets before the other
     /// family starts (RFC 6555).
@@ -188,7 +189,17 @@ impl DialOptions {
                 .and_then(serde_json::Value::as_str)
                 .filter(|path| !path.is_empty())
                 .map(str::to_string),
-            domain_strategy: match obj.get("domain_strategy") {
+            domain_resolver: obj
+                .get("domain_resolver")
+                .and_then(|v| v.as_str().or_else(|| v.get("server")?.as_str()))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            domain_strategy: match obj
+                .get("domain_resolver")
+                .and_then(|v| v.get("strategy"))
+                .filter(|s| *s != "as_is" && *s != "")
+                .or_else(|| obj.get("domain_strategy"))
+            {
                 None | Some(serde_json::Value::Null) => None,
                 Some(value) => {
                     let raw = value
@@ -271,6 +282,7 @@ impl DialOptions {
             && self.netns.is_none()
             && self.protect_path.is_none()
             && self.domain_strategy.is_none()
+            && self.domain_resolver.is_none()
             && self.fallback_delay.is_none()
             && self.connect_timeout.is_none()
     }
@@ -574,7 +586,13 @@ pub(crate) fn apply_transport_mark(
 pub async fn connect_tcp(host: &str, port: u16, options: &DialOptions) -> io::Result<TcpStream> {
     // resolution always goes through the dns service when one is installed,
     // options or not: that is the whole point of `route.default_domain_resolver`
-    let addrs = resolve_with(host, port, options.domain_strategy).await?;
+    let addrs = resolve_for(
+        host,
+        port,
+        options.domain_strategy,
+        options.domain_resolver.as_deref(),
+    )
+    .await?;
     connect_tcp_addresses(host, addrs, options).await
 }
 
@@ -671,27 +689,35 @@ pub async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     resolve_with(host, port, None).await
 }
 
-/// The same with the strategy the outbound asked for. The reference lets a
-/// `domain_resolver` whose own `strategy` is not `as_is` win over a
-/// `domain_strategy`; that field is not carried here yet, so a `domain_strategy`
-/// on the object always wins.
 pub async fn resolve_with(
     host: &str,
     port: u16,
     strategy: Option<crate::dns::Strategy>,
 ) -> io::Result<Vec<SocketAddr>> {
+    resolve_for(host, port, strategy, None).await
+}
+
+pub(super) async fn resolve_for(
+    host: &str,
+    port: u16,
+    strategy: Option<crate::dns::Strategy>,
+    explicit: Option<&str>,
+) -> io::Result<Vec<SocketAddr>> {
     if let Some(ip) = crate::dns::transport::is_ip_literal(host) {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
     if let Some((service, resolver)) = crate::dns::current_policy() {
-        let addrs = match resolver {
-            Some(tag) => service.resolve_via_with(&tag, host, strategy).await?,
+        let addrs = match explicit.or(resolver.as_deref()) {
+            Some(tag) => service.resolve_via_with(tag, host, strategy).await?,
             None => service.resolve_with(host, strategy).await?,
         };
         return Ok(addrs
             .into_iter()
             .map(|ip| SocketAddr::new(ip, port))
             .collect());
+    }
+    if explicit.is_some() {
+        return Err(io::Error::other("explicit DNS resolver unavailable"));
     }
     let addrs: Vec<IpAddr> = tokio::net::lookup_host((host, port))
         .await?
@@ -777,6 +803,78 @@ where
         result = &mut fallback => match result {
             Ok(stream) => Ok(stream),
             Err(_) => primary.await,
+        }
+    }
+}
+
+// QUIC handshakes can outlive a probe deadline even within one family.
+// Keep two slots at most and reuse whichever fails first. Both futures
+// are scoped to the caller, so success or cancellation drops the loser.
+pub(super) async fn dial_quic_fallback<F, Fut, T>(
+    addrs: Vec<SocketAddr>,
+    delay: Duration,
+    dial: F,
+) -> io::Result<T>
+where
+    F: Fn(SocketAddr) -> Fut + Send,
+    Fut: Future<Output = io::Result<T>> + Send,
+{
+    if addrs.len() < 2 {
+        return dial_serial(addrs, dial).await;
+    }
+    // Refill from the failed family first. Once it runs out, the free
+    // slot may try another address of the family still in flight.
+    let prefer_v6 = addrs[0].is_ipv6();
+    let (mut primary, mut alternate): (
+        std::collections::VecDeque<_>,
+        std::collections::VecDeque<_>,
+    ) = addrs.into_iter().partition(|a| a.is_ipv6() == prefer_v6);
+    let first = dial(primary.pop_front().unwrap());
+    tokio::pin!(first);
+    tokio::select! {
+        result = &mut first => match result {
+            Ok(value) => return Ok(value),
+            Err(_) => {
+                let next = primary.pop_front().or_else(|| alternate.pop_front()).unwrap();
+                if primary.is_empty() && alternate.is_empty() {
+                    return dial(next).await;
+                }
+                first.set(dial(next));
+            }
+        },
+        _ = tokio::time::sleep(delay) => {}
+    }
+    let second = dial(
+        alternate
+            .pop_front()
+            .or_else(|| primary.pop_front())
+            .unwrap(),
+    );
+    tokio::pin!(second);
+    loop {
+        let (result, replace_first) = tokio::select! {
+            result=&mut first=>(result,true),
+            result=&mut second=>(result,false),
+        };
+        if let Ok(value) = result {
+            return Ok(value);
+        }
+        let next = if replace_first {
+            primary.pop_front().or_else(|| alternate.pop_front())
+        } else {
+            alternate.pop_front().or_else(|| primary.pop_front())
+        };
+        let Some(next) = next else {
+            return if replace_first {
+                second.await
+            } else {
+                first.await
+            };
+        };
+        if replace_first {
+            first.set(dial(next));
+        } else {
+            second.set(dial(next));
         }
     }
 }
@@ -1043,6 +1141,28 @@ mod tests {
                     _ => Ok(target.port()),
                 }
             }) as std::pin::Pin<Box<dyn Future<Output = io::Result<u16>> + Send>>
+        }
+    }
+
+    #[tokio::test]
+    async fn quic_fallback_refills_either_failed_slot() {
+        for addresses in [
+            vec![addr(false, 1), addr(false, 3), addr(true, 2)],
+            vec![addr(false, 2), addr(false, 3), addr(true, 1)],
+            vec![addr(false, 1), addr(false, 1), addr(true, 2), addr(true, 3)],
+        ] {
+            let winner = tokio::time::timeout(
+                Duration::from_secs(1),
+                dial_quic_fallback(
+                    addresses,
+                    Duration::from_millis(15),
+                    fake_dialer(Arc::new(Mutex::new(Vec::new()))),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(winner, 3);
         }
     }
 
