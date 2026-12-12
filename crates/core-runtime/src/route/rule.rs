@@ -63,6 +63,7 @@ pub enum TargetOverride {
 
 #[derive(Debug, Clone)]
 pub struct ResolveAction {
+    pub match_only: bool,
     pub server: Option<String>,
     pub strategy: Option<crate::dns::Strategy>,
     pub timeout: Option<Duration>,
@@ -1152,6 +1153,7 @@ const ROUTE_ACTION_KEYS: &[&str] = &[
     "disable_optimistic_cache",
     "rewrite_ttl",
     "client_subnet",
+    "match_only",
     "network_strategy",
     "fallback_delay",
     "udp_timeout",
@@ -1288,6 +1290,7 @@ fn build_action(map: &serde_json::Map<String, Value>, at: &str) -> anyhow::Resul
                 }
             }
             Ok(Action::Resolve(ResolveAction {
+                match_only: map.get("match_only").and_then(Value::as_bool).unwrap_or(false),
                 server,
                 strategy,
                 timeout,

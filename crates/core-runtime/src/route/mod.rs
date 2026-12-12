@@ -2671,6 +2671,7 @@ fn reject_error(method: RejectMethod, no_drop: bool, flood: &rule::RejectFlood) 
 
 async fn action_resolve(ctx: &mut ConnContext, action: &ResolveAction) -> io::Result<()> {
     let host = match &ctx.destination {
+        Target::Ip(_) if action.match_only => return Ok(()),
         Target::Domain(host, _) => host.clone(),
         Target::Ip(_) => match &ctx.domain {
             Some(d) => d.clone(),
@@ -2706,6 +2707,11 @@ async fn action_resolve(ctx: &mut ConnContext, action: &ResolveAction) -> io::Re
             .collect::<Vec<_>>()
             .join(" ")
     ));
+    // Xray's routing lookup enriches IP predicates without changing the dial target.
+    if action.match_only {
+        ctx.destination_addresses = addrs;
+        return Ok(());
+    }
     if ctx.ip_version.is_none() && !addrs.is_empty() {
         ctx.ip_version = Some(if addrs[0].is_ipv6() { 6 } else { 4 });
     }

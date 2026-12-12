@@ -204,6 +204,7 @@ const RULE_ACTIONS: &[&str] = &[
 
 /// Route-rule action fields rejected inside nested (logical sub) rules.
 const NESTED_ACTION_KEYS: &[&str] = &[
+    "match_only",
     "action",
     "outbound",
     "override_address",
@@ -4456,6 +4457,7 @@ fn validate_clash_api(clash: &Value) -> Result<(), String> {
 /// known at all"; these are the ones whose value had to be a valid enum or a
 /// nested object to get an answer.
 const ROUTE_RULE_FIELDS: &[&str] = &[
+    "match_only",
     "action",
     "auth_user",
     "clash_mode",
@@ -4717,6 +4719,11 @@ fn check_route_rule_action(
     let action = rule.get("action").and_then(Value::as_str).unwrap_or("");
     if !action.is_empty() && !RULE_ACTIONS.contains(&action) {
         return Err(format!("{at}: unknown rule action: {action}"));
+    }
+    if let Some(value) = rule.get("match_only")
+        && (action != "resolve" || !value.is_boolean())
+    {
+        return Err(format!("{at}: match_only requires a boolean on a resolve action"));
     }
     if (action.is_empty() || action == "route") && !nested {
         let outbound = rule.get("outbound").and_then(Value::as_str).unwrap_or("");

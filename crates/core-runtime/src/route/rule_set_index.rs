@@ -89,6 +89,17 @@ use crate::route::ConnContext;
 use crate::route::rule::{domain_hosts, domain_suffix_match};
 use crate::route::rule_set::{ports, take_list};
 
+fn matches_destination(ctx: &ConnContext, v4: &PrefixSet<u32>, v6: &PrefixSet<u128>) -> bool {
+    let matches = |ip| match ip {
+        IpAddr::V4(ip) => v4.contains(ip.into()),
+        IpAddr::V6(ip) => v6.contains(ip.into()),
+    };
+    match &ctx.destination {
+        Target::Ip(addr) => matches(addr.ip()),
+        Target::Domain(..) => ctx.destination_addresses.iter().copied().any(matches),
+    }
+}
+
 /// Masking, without pulling `num_traits` in for two shifts.
 trait Network: Ord + Copy {
     fn mask(self, len: u32) -> Self;
@@ -478,14 +489,8 @@ impl PlainRule {
                             .any(|entry| host.contains(entry.as_ref()))
                         || self.regexes.iter().any(|re| re.is_match(&host))
                 });
-            if !dest_matched
-                && self.has_dest_ip
-                && let Target::Ip(addr) = &ctx.destination
-            {
-                dest_matched = match addr.ip() {
-                    IpAddr::V4(v4) => self.dest_v4.contains(v4.into()),
-                    IpAddr::V6(v6) => self.dest_v6.contains(v6.into()),
-                };
+            if !dest_matched && self.has_dest_ip {
+                dest_matched = matches_destination(ctx, &self.dest_v4, &self.dest_v6);
             }
             if !dest_matched {
                 return self.inverted;
@@ -757,16 +762,8 @@ impl RuleSetIndex {
                 return true;
             }
         }
-        // `ip_cidr` was only consulted for an IP destination; a domain
-        // destination never matched it, and still does not.
-        if let Target::Ip(addr) = &ctx.destination {
-            let hit = match addr.ip() {
-                IpAddr::V4(v4) => self.dest_v4.contains(v4.into()),
-                IpAddr::V6(v6) => self.dest_v6.contains(v6.into()),
-            };
-            if hit {
-                return true;
-            }
+        if matches_destination(ctx, &self.dest_v4, &self.dest_v6) {
+            return true;
         }
         // The other pools only ever take rules with no destination criteria of
         // their own -- `poolable` decides that -- so each of them stands alone
