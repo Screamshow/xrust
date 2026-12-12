@@ -9,6 +9,13 @@ Xrust is an independent [tachyon-core](https://github.com/Dushnilin/tachyon-core
 fork for Forkop, not an official Tachyon build or an affiliated project.
 Upstream authorship and the GPL-3.0-only license are preserved.
 
+Dushnilin created Tachyon Core, the basis for Xrust. MaksSt corrected the
+domain and IPv6 address types in Trojan.
+[Original fix](https://github.com/Screamshow/xrust/commit/549024bd8acf2b8dcee39505bb1081af7299e788)
+
+The Xrust 0.0.68 release history contains the original commit metadata.
+[Release source](https://github.com/Screamshow/xrust/tree/rust-x-v0.0.68)
+
 Xrust version: **0.0.2**, with selected upstream changes and a reduced protocol
 profile documented in [docs/RUST-X.md](docs/RUST-X.md). Unless stated otherwise,
 the inherited documentation below describes upstream capabilities and measurements.
