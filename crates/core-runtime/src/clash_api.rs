@@ -644,6 +644,28 @@ async fn handle_request(
             let body = rules_view(router);
             respond_json(stream, 200, "OK", &body, &cors).await?;
         }
+        Route::CheckProxy => {
+            // Forkop may bind the API to the LAN address. Only the router
+            // itself may request its egress IP, even without an API secret.
+            let peer = stream.peer_addr()?.ip();
+            if (!peer.is_loopback() && peer != stream.local_addr()?.ip()) || origin.is_some() {
+                respond_json(stream, 403, "Forbidden", &json!({}), &cors).await?;
+            } else {
+                let tag = query
+                    .iter()
+                    .find(|(k, _)| k == "tag")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                let probe = check_proxy_ip(router, tag, "https://ifconfig.me/ip");
+                match tokio::time::timeout(Duration::from_secs(8), probe).await {
+                    Ok(Some(ip)) => {
+                        respond_text(stream, 200, "OK", &ip.to_string(), &cors, "text/plain")
+                            .await?;
+                    }
+                    _ => respond_json(stream, 502, "Bad Gateway", &json!({}), &cors).await?,
+                }
+            }
+        }
         Route::AppliedConfig => {
             respond_json(stream, 200, "OK", &router.applied_config(), &cors).await?;
         }
@@ -687,6 +709,7 @@ enum Route {
     Rules,
     Configs,
     AppliedConfig,
+    CheckProxy,
     RevalidateConnections,
     Providers,
     /// `/ui`: the permanent redirect to `/ui/`
@@ -704,6 +727,7 @@ fn classify_with_ui(path: &str, external_ui: bool) -> (Route, &'static [&'static
     match path {
         "/" => (Route::Root, GET_ONLY),
         "/version" => (Route::Version, GET_ONLY),
+        "/rust-x/check-proxy" => (Route::CheckProxy, &["POST"]),
         "/rust-x/applied-config" => (Route::AppliedConfig, GET_ONLY),
         "/rust-x/revalidate-connections" => (Route::RevalidateConnections, &["POST"]),
         "/proxies" | "/proxies/" => (Route::Proxies, GET_ONLY),
@@ -1735,6 +1759,45 @@ async fn delay_test(
     }
 }
 
+/// Snapshot the active group member once. Never redial the group or the
+/// default route if that member fails, even during a concurrent reload.
+async fn check_proxy_ip(router: &Router, tag: &str, url: &str) -> Option<std::net::IpAddr> {
+    if tag.is_empty() {
+        return None;
+    }
+    let generation = router.generation();
+    let inner = generation.inner();
+    let mut index = inner.index_of(tag)?;
+    for _ in 0..inner.outbounds.len() {
+        index = match inner.outbounds.get(index)? {
+            Outbound::Selector(group) => inner.index_of(group.now())?,
+            Outbound::Urltest(group) => inner.index_of(group.now())?,
+            Outbound::Direct(_) | Outbound::Block(_) | Outbound::XrayBalancer(_) => return None,
+            _ => {
+                let client = crate::http_client::HttpClient {
+                    detour: Some(inner.tag_of(index).to_owned()),
+                    ..Default::default()
+                };
+                let url = crate::http_client::Url::parse(url).ok()?;
+                // Single request only. Do not follow redirects or accept an HTML body.
+                let response = generation
+                    .scope(client.request(router, &url, &[], false, 128))
+                    .await
+                    .ok()?;
+                if response.status != 200 {
+                    return None;
+                }
+                return std::str::from_utf8(&response.body)
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok();
+            }
+        };
+    }
+    None
+}
+
 /// Why a delay probe came back without a number.
 ///
 /// The reference answers the probe with its own error, and one message for
@@ -2221,6 +2284,126 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn check_proxy_ip_uses_live_member_without_direct_fallback() {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = direct.local_addr().unwrap();
+        let url = format!("http://{address}/ip");
+        let router = Router::prepare_startup(&json!({
+            "outbounds": [
+                {"type":"direct", "tag":"plain"},
+                {"type":"http", "tag":"peer", "server":"127.0.0.1", "server_port":proxy.local_addr().unwrap().port()},
+                {"type":"urltest", "tag":"auto", "outbounds":["plain", "peer"]},
+                {"type":"selector", "tag":"chosen", "outbounds":["plain", "auto"]}
+            ]
+        })).unwrap();
+        for tag in ["", "missing", "plain", "chosen"] {
+            assert!(check_proxy_ip(&router, tag, &url).await.is_none());
+        }
+        let inner = router.inner();
+        inner.select_member("chosen", "auto").unwrap();
+        let Outbound::Urltest(auto) = &inner.outbounds[inner.index_of("auto").unwrap()] else {
+            panic!("auto group missing")
+        };
+        assert!(auto.select("plain"));
+        assert!(check_proxy_ip(&router, "chosen", &url).await.is_none());
+        assert!(auto.select("peer"));
+        let peer = tokio::spawn(async move {
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n192.0.2.7",
+                "HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbad",
+            ] {
+                let (mut client, _) = proxy.accept().await.unwrap();
+                let connect = read_head(&mut client).await.unwrap().unwrap();
+                assert!(connect.starts_with(format!("CONNECT {address} ").as_bytes()));
+                client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                let head = read_head(&mut client).await.unwrap().unwrap();
+                assert!(head.starts_with(b"GET /ip HTTP/1.1"));
+                client.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let probe = || {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                check_proxy_ip(&router, "chosen", &url),
+            )
+        };
+        assert_eq!(probe().await.unwrap(), Some("192.0.2.7".parse().unwrap()));
+        assert!(probe().await.unwrap().is_none());
+        assert!(probe().await.unwrap().is_none());
+        peer.await.unwrap();
+        // The proxy port is closed now.
+        assert!(probe().await.unwrap().is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), direct.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn check_proxy_ip_api_uses_fixed_https_origin_and_rejects_plaintext() {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router = Router::prepare_startup(&json!({
+            "outbounds": [
+                {"type":"block", "tag":"reject"},
+                {"type":"http", "tag":"peer +", "server":"127.0.0.1", "server_port":proxy.local_addr().unwrap().port()}
+            ]
+        })).unwrap();
+        let (addr, server) = api(None).bind_and_spawn(router).await.unwrap();
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "POST /rust-x/check-proxy?tag=peer+%2B&url=http://other.invalid HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let (mut client, _) = tokio::time::timeout(Duration::from_secs(2), proxy.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let connect = read_head(&mut client).await.unwrap().unwrap();
+        assert!(connect.starts_with(b"CONNECT ifconfig.me:443 "));
+        client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 0x16);
+        client
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n192.0.2.7")
+            .await
+            .unwrap();
+        let head = read_head(&mut socket).await.unwrap().unwrap();
+        assert!(head.starts_with(b"HTTP/1.1 502 "));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn check_proxy_ip_api_requires_auth_and_rejects_browser_requests() {
+        let router = Router::prepare_startup(&json!({
+            "outbounds": [{"type":"direct","tag":"plain"}]
+        }))
+        .unwrap();
+        let (addr, server) = api(Some("test")).bind_and_spawn(router).await.unwrap();
+        for (headers, status) in [
+            ("", "401"),
+            (
+                "Authorization: Bearer test\r\nOrigin: http://localhost\r\n",
+                "403",
+            ),
+            ("Authorization: Bearer test\r\n", "502"),
+        ] {
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "POST /rust-x/check-proxy?tag=plain HTTP/1.1\r\nHost: {addr}\r\n{headers}\r\n"
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let head = read_head(&mut socket).await.unwrap().unwrap();
+            assert!(
+                head.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
+                "{head:?}"
+            );
+        }
+        server.abort();
+    }
 
     fn api(secret: Option<&str>) -> ClashApi {
         ClashApi {

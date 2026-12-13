@@ -252,7 +252,13 @@ impl HttpClient {
         for _ in 0..=MAX_REDIRECTS {
             let response = tokio::time::timeout_at(
                 deadline,
-                generation.scope(self.request(router, &current, extra_headers, forward_headers)),
+                generation.scope(self.request(
+                    router,
+                    &current,
+                    extra_headers,
+                    forward_headers,
+                    MAX_BODY,
+                )),
             )
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP request timed out"))??;
@@ -273,12 +279,13 @@ impl HttpClient {
         )))
     }
 
-    async fn request(
+    pub(crate) async fn request(
         &self,
         router: &crate::route::Router,
         url: &Url,
         extra_headers: &[(String, String)],
         forward_headers: bool,
+        body_limit: usize,
     ) -> io::Result<Response> {
         let host = url.host.clone();
         let target = Target::Domain(host, url.port);
@@ -321,7 +328,7 @@ impl HttpClient {
         tokio::time::timeout(IO_TIMEOUT, async {
             stream.write_all(head.as_bytes()).await?;
             stream.flush().await?;
-            read_response(&mut stream).await
+            read_response_limited(&mut stream, body_limit).await
         })
         .await
         .map_err(|_| io::Error::other(format!("fetching {} timed out", url.path)))?
@@ -341,10 +348,6 @@ impl HttpClient {
         }?;
         conn.into_plain()
     }
-}
-
-async fn read_response(stream: &mut AnyStream) -> io::Result<Response> {
-    read_response_limited(stream, MAX_BODY).await
 }
 
 async fn read_response_head_bytes(
