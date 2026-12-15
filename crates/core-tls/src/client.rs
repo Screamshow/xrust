@@ -141,6 +141,11 @@ impl<'a> Handshake<'a> {
 
     /// Control the ClientHello extension independently of certificate verification.
     pub fn new_with_sni(config: Config<'a>, send_sni: bool) -> io::Result<Self> {
+        // Xray's uTLS omits the host_name extension for IP literals. Decide
+        // before sealing REALITY, which authenticates the entire ClientHello.
+        let send_sni = send_sni
+            && !(config.reality.is_some()
+                && config.server_name.parse::<std::net::IpAddr>().is_ok());
         let key_share = config
             .template
             .extensions
@@ -807,6 +812,47 @@ mod tests {
     use super::*;
     use crate::fingerprints;
     use crate::verify::AcceptsAnything;
+
+    #[tokio::test]
+    async fn reality_omits_ip_sni_and_keeps_dns_names() {
+        let public_key = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([11; 32]));
+        for template in [fingerprints::firefox(), fingerprints::chrome()] {
+            for (name, expected) in [
+                ("192.0.2.1", ""),
+                ("2001:db8::1", ""),
+                ("edge.example", "edge.example"),
+            ] {
+                let verifier = crate::verify::RealityVerifier::default();
+                let mut handshake = Handshake::new(Config {
+                    template: &template,
+                    server_name: name,
+                    alpn: &[],
+                    verifier: &verifier,
+                    reality: Some(RealitySeal {
+                        public_key: public_key.as_bytes(),
+                        short_id: &[1, 2],
+                    }),
+                    fragment: false,
+                    cipher_suites: Vec::new(),
+                })
+                .unwrap();
+                let (mut peer, mut client) = tokio::io::duplex(8192);
+                handshake.start(&mut client).await.unwrap();
+                let mut record = vec![0; handshake.transcript.len() + 5];
+                peer.read_exact(&mut record).await.unwrap();
+                let parsed = hello::parse_record(&record).unwrap();
+                assert_eq!(parsed.sni, expected);
+                assert_eq!(
+                    parsed
+                        .template
+                        .extensions
+                        .iter()
+                        .any(|e| matches!(e, Ext::Sni)),
+                    !expected.is_empty()
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn server_hello_reassembles_records_for_tls13_and_tls12() {
