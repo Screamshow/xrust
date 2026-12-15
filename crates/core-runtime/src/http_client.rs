@@ -279,7 +279,7 @@ impl HttpClient {
         )))
     }
 
-    pub(crate) async fn request(
+    async fn request(
         &self,
         router: &crate::route::Router,
         url: &Url,
@@ -293,6 +293,26 @@ impl HttpClient {
             .await
             .map_err(|_| io::Error::other(format!("connect to {} timed out", url.authority())))??;
 
+        self.request_on(
+            router,
+            url,
+            conn,
+            extra_headers,
+            forward_headers,
+            body_limit,
+        )
+        .await
+    }
+
+    pub(crate) async fn request_on(
+        &self,
+        router: &crate::route::Router,
+        url: &Url,
+        conn: AnyStream,
+        extra_headers: &[(String, String)],
+        forward_headers: bool,
+        body_limit: usize,
+    ) -> io::Result<Response> {
         let stream: AnyStream = if url.secure {
             match &self.tls {
                 // an explicit `tls` block on the client is used as written

@@ -10,6 +10,8 @@ use crate::inbound::Target;
 #[derive(Default, Clone)]
 pub struct Direct {
     pub dial: crate::outbound::dial::DialOptions,
+    // Capture before route.default_interface / auto-detection is applied.
+    pub(crate) explicit_interface: bool,
 }
 
 impl Direct {
@@ -20,7 +22,10 @@ impl Direct {
         at: &str,
     ) -> anyhow::Result<Self> {
         crate::outbound::dial::DialOptions::parse(obj)
-            .map(|dial| Self { dial })
+            .map(|dial| Self {
+                explicit_interface: dial.bind_interface.is_some(),
+                dial,
+            })
             .map_err(|err| anyhow::anyhow!("{at}: {err}"))
     }
 

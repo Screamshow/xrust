@@ -1772,16 +1772,38 @@ async fn check_proxy_ip(router: &Router, tag: &str, url: &str) -> Option<std::ne
         index = match inner.outbounds.get(index)? {
             Outbound::Selector(group) => inner.index_of(group.now())?,
             Outbound::Urltest(group) => inner.index_of(group.now())?,
-            Outbound::Direct(_) | Outbound::Block(_) | Outbound::XrayBalancer(_) => return None,
-            _ => {
-                let client = crate::http_client::HttpClient {
-                    detour: Some(inner.tag_of(index).to_owned()),
-                    ..Default::default()
-                };
+            Outbound::Block(_) | Outbound::XrayBalancer(_) => return None,
+            leaf => {
+                let client = crate::http_client::HttpClient::default();
                 let url = crate::http_client::Url::parse(url).ok()?;
+                let target = crate::route::Target::Domain(url.host.clone(), url.port);
+                let conn: crate::inbound::AnyStream = match leaf {
+                    Outbound::Direct(direct) => {
+                        // Only Linux enforces SO_BINDTODEVICE. An inherited WAN
+                        // default must never turn plain Direct into a proxy.
+                        let iface = direct.dial.bind_interface.as_deref()?;
+                        if !cfg!(target_os = "linux")
+                            || !direct.explicit_interface
+                            || iface.is_empty()
+                            || iface.len() >= 16
+                            || iface.contains('\0')
+                        {
+                            return None;
+                        }
+                        let mut bound = direct.clone();
+                        bound.dial.bind_loopback = true;
+                        Box::new(generation.scope(bound.connect(&target)).await.ok()?)
+                    }
+                    _ => generation
+                        .scope(router.connect_index(index, &target))
+                        .await
+                        .ok()?
+                        .into_plain()
+                        .ok()?,
+                };
                 // Single request only. Do not follow redirects or accept an HTML body.
                 let response = generation
-                    .scope(client.request(router, &url, &[], false, 128))
+                    .scope(client.request_on(router, &url, conn, &[], false, 128))
                     .await
                     .ok()?;
                 if response.status != 200 {
@@ -2284,6 +2306,55 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn check_proxy_ip_requires_the_selected_interface() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ip", listener.local_addr().unwrap());
+        let router = Router::prepare_startup(&json!({
+            "route": {"default_interface": "lo"},
+            "outbounds": [
+                {"type":"direct", "tag":"wan"},
+                {"type":"direct", "tag":"up", "bind_interface":"lo"},
+                {"type":"direct", "tag":"down", "bind_interface":"xr-missing-917"},
+                {"type":"selector", "tag":"chosen", "outbounds":["up","wan","down"]}
+            ]
+        }))
+        .unwrap();
+        let probe = || {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                check_proxy_ip(&router, "chosen", &url),
+            )
+        };
+        let serve = async {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut client).await.unwrap().unwrap();
+            assert!(head.starts_with(b"GET /ip HTTP/1.1"));
+            client
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n192.0.2.7")
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(probe(), serve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), Some("192.0.2.7".parse().unwrap()));
+        // The same server remains reachable via the default route. Even a
+        // connection without an HTTP request would be queued on the listener.
+        for tag in ["wan", "down"] {
+            router.inner().select_member("chosen", tag).unwrap();
+            assert!(probe().await.unwrap().is_none());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn check_proxy_ip_uses_live_member_without_direct_fallback() {

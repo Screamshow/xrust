@@ -60,6 +60,7 @@ const TCP_MPTCP_ENABLED: libc::c_int = 42;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DialOptions {
     pub bind_interface: Option<String>,
+    pub(crate) bind_loopback: bool,
     pub routing_mark: Option<u32>,
     pub inet4_bind_address: Option<IpAddr>,
     pub inet6_bind_address: Option<IpAddr>,
@@ -169,6 +170,7 @@ impl DialOptions {
             .and_then(|_| crate::netns::DialScope::current());
         Ok(Self {
             bind_interface,
+            bind_loopback: false,
             routing_mark,
             inet4_bind_address: address("inet4_bind_address")?,
             inet6_bind_address: address("inet6_bind_address")?,
@@ -313,7 +315,7 @@ impl DialOptions {
             // The reference (common/dialer/default.go) never sets bind_interface or routing_mark
             // on loopback destinations: loopback traffic is local and binding to a physical interface
             // (e.g. wan/pppoe-wan) makes 127.0.0.0/8 return ENETUNREACH (e.g. local AdGuardHome).
-            if !is_loopback {
+            if !is_loopback || self.bind_loopback {
                 if let Some(mark) = self.routing_mark.filter(|mark| *mark != 0) {
                     set_int(fd, libc::SOL_SOCKET, libc::SO_MARK, mark as libc::c_int)?;
                 }
