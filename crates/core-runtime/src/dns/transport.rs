@@ -84,7 +84,7 @@ pub struct ServerConfig {
     pub tailscale_endpoint: Option<String>,
     #[cfg(not(feature = "forkop-client-lite"))]
     pub tailscale_search_domain: bool,
-    doh_h2: Mutex<Option<DohH2Conn>>,
+    doh_h2: Mutex<Option<Arc<DohH2Conn>>>,
 }
 
 /// The `hosts` server's sources: the files it reads and the inline entries,
@@ -1614,8 +1614,9 @@ async fn exchange_doh(
     // its shared http2.Transport (dns/transport/https_transport.go): a full
     // TLS + h2 handshake per query burned the router's CPU and filled
     // TIME_WAIT against one DoH server until nothing resolved at all.
-    if let Some((id, send)) = doh_h2_checkout(cfg, addr) {
-        match doh_h2_exchange_guarded(cfg, id, send, query).await {
+    if let Some(conn) = doh_h2_checkout(cfg, addr) {
+        let send = conn.send.clone();
+        match doh_h2_exchange_guarded(cfg, conn, send, query).await {
             Ok(body) => return Ok(body),
             Err(e) => {
                 crate::logging::debug(format_args!(
@@ -1643,27 +1644,25 @@ async fn exchange_doh(
             let task = tokio::spawn(async move {
                 let _ = conn.await;
             });
-            let conn = DohH2Conn {
+            let conn = Arc::new(DohH2Conn {
                 id: DOH_H2_NEXT.fetch_add(1, Ordering::Relaxed),
                 addr,
                 send: send.clone(),
                 task,
-            };
-            let id = conn.id;
+            });
             let send = send
                 .ready()
                 .await
                 .map_err(|e| io::Error::other(format!("dns: DoH h2 ready: {e}")))?;
-            // A concurrent first query may have won. The loser owns its driver
-            // until its own request completes, then Drop aborts it.
-            let mut unused = Some(conn);
+            // A concurrent first query may have won. Each request keeps its
+            // own driver alive even if the pool no longer references it.
             {
                 let mut pool = cfg.doh_h2.lock().unwrap_or_else(|e| e.into_inner());
                 if pool.as_ref().is_none_or(|conn| conn.addr != addr) {
-                    *pool = unused.take();
+                    *pool = Some(Arc::clone(&conn));
                 }
             }
-            doh_h2_exchange_guarded(cfg, id, send, query).await
+            doh_h2_exchange_guarded(cfg, conn, send, query).await
         }
         _ => exchange_doh_h1(cfg, tls, query).await,
     }
@@ -1686,14 +1685,9 @@ impl Drop for DohH2Conn {
 
 static DOH_H2_NEXT: AtomicU64 = AtomicU64::new(1);
 
-fn doh_h2_checkout(
-    cfg: &ServerConfig,
-    addr: SocketAddr,
-) -> Option<(u64, h2::client::SendRequest<bytes::Bytes>)> {
+fn doh_h2_checkout(cfg: &ServerConfig, addr: SocketAddr) -> Option<Arc<DohH2Conn>> {
     let pool = cfg.doh_h2.lock().ok()?;
-    pool.as_ref()
-        .filter(|conn| conn.addr == addr)
-        .map(|conn| (conn.id, conn.send.clone()))
+    pool.as_ref().filter(|conn| conn.addr == addr).cloned()
 }
 
 fn doh_h2_discard(cfg: &ServerConfig, id: u64) {
@@ -1708,27 +1702,27 @@ fn doh_h2_discard(cfg: &ServerConfig, id: u64) {
 /// installed by another query. Successful requests leave the pool reusable.
 struct DohH2ExchangeGuard<'a> {
     cfg: &'a ServerConfig,
-    id: u64,
+    conn: Arc<DohH2Conn>,
     completed: bool,
 }
 
 impl Drop for DohH2ExchangeGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            doh_h2_discard(self.cfg, self.id);
+            doh_h2_discard(self.cfg, self.conn.id);
         }
     }
 }
 
 async fn doh_h2_exchange_guarded(
     cfg: &ServerConfig,
-    id: u64,
+    conn: Arc<DohH2Conn>,
     send: h2::client::SendRequest<bytes::Bytes>,
     query: &[u8],
 ) -> io::Result<Vec<u8>> {
     let mut guard = DohH2ExchangeGuard {
         cfg,
-        id,
+        conn,
         completed: false,
     };
     let result = doh_h2_exchange(cfg, send, query).await;
@@ -2152,14 +2146,14 @@ mod tests {
             }
         });
         let (send, conn) = h2::client::handshake(client).await.unwrap();
-        *cfg.doh_h2.lock().unwrap() = Some(DohH2Conn {
+        *cfg.doh_h2.lock().unwrap() = Some(Arc::new(DohH2Conn {
             id: DOH_H2_NEXT.fetch_add(1, Ordering::Relaxed),
             addr: "127.0.0.1:443".parse().unwrap(),
             send,
             task: tokio::spawn(async move {
                 let _ = conn.await;
             }),
-        });
+        }));
         server
     }
 
@@ -2211,6 +2205,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn doh_h2_cancellation_evicts_pool_but_preserves_in_flight_response() {
+        tokio::time::timeout(Duration::from_secs(5), check_concurrent_doh_eviction())
+            .await
+            .expect("concurrent DoH exchange stalled");
+    }
+
+    async fn check_concurrent_doh_eviction() {
+        let cfg = ServerConfig::build(
+            &serde_json::json!({"type":"https", "server":"127.0.0.1"}),
+            "dns.servers[0]",
+        )
+        .unwrap();
+        let addr = "127.0.0.1:443".parse().unwrap();
+        let (client, server) = tokio::io::duplex(65536);
+        let (mut peer, (send, driver)) =
+            tokio::try_join!(h2::server::handshake(server), h2::client::handshake(client)).unwrap();
+        let conn = Arc::new(DohH2Conn {
+            id: DOH_H2_NEXT.fetch_add(1, Ordering::Relaxed),
+            addr,
+            send,
+            task: tokio::spawn(async move {
+                let _ = driver.await;
+            }),
+        });
+        let weak = Arc::downgrade(&conn);
+        *cfg.doh_h2.lock().unwrap() = Some(conn);
+        let start = || {
+            let conn = doh_h2_checkout(&cfg, addr).unwrap();
+            let send = conn.send.clone();
+            Box::pin(doh_h2_exchange_guarded(&cfg, conn, send, b"query"))
+        };
+        let mut first = start();
+        let _held = tokio::select! {
+            req = peer.accept() => req.unwrap().unwrap(),
+            result = &mut first => panic!("unexpected first result: {result:?}"),
+        };
+        let mut second = start();
+        let (_request, mut respond) = tokio::select! {
+            req = peer.accept() => req.unwrap().unwrap(),
+            result = &mut second => panic!("unexpected second result: {result:?}"),
+        };
+        drop(first);
+        assert!(doh_h2_checkout(&cfg, addr).is_none());
+        let mut body = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        body.send_data(bytes::Bytes::from_static(b"answer"), true)
+            .unwrap();
+        tokio::select! {
+            result = &mut second => assert_eq!(result.unwrap(), b"answer"),
+            _ = peer.accept() => panic!("connection closed before second response"),
+        }
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
     async fn doh_h2_cancelled_query_preserves_replacement_connection() {
         let cfg = ServerConfig::build(
             &serde_json::json!({"type":"https", "server":"127.0.0.1"}),
@@ -2218,10 +2268,9 @@ mod tests {
         )
         .unwrap();
         let old_server = stalled_doh_pool(&cfg).await;
-        let old_id = cfg.doh_h2.lock().unwrap().as_ref().unwrap().id;
         let guard = DohH2ExchangeGuard {
             cfg: &cfg,
-            id: old_id,
+            conn: doh_h2_checkout(&cfg, "127.0.0.1:443".parse().unwrap()).unwrap(),
             completed: false,
         };
         let new_server = stalled_doh_pool(&cfg).await;
