@@ -198,11 +198,8 @@ pub(crate) struct H2Stream {
     /// Total bytes across `pending`; kept so the readers do not walk the
     /// deque for a length.
     pub(crate) pending_len: usize,
-    /// Encoded bytes waiting on flow-control capacity.
-    out: Bytes,
-    /// the most a write stages at once, and so the largest DATA frame it makes
+    /// Upper bound for a single write to the H2 send stream.
     write_chunk: usize,
-    report: usize,
     eof: bool,
     read_error: Option<io::Error>,
     request_gzip: bool,
@@ -246,9 +243,7 @@ impl H2Stream {
             recv: None,
             pending: VecDeque::new(),
             pending_len: 0,
-            out: Bytes::new(),
             write_chunk: WRITE_CHUNK,
-            report: 0,
             eof: true,
             read_error: None,
             request_gzip: false,
@@ -274,9 +269,7 @@ impl H2Stream {
             recv: Some(response.into_body()),
             pending: VecDeque::new(),
             pending_len: 0,
-            out: Bytes::new(),
             write_chunk: WRITE_CHUNK,
-            report: 0,
             eof: false,
             read_error: None,
             request_gzip: false,
@@ -308,19 +301,13 @@ impl H2Stream {
             recv: None,
             pending: VecDeque::new(),
             pending_len: 0,
-            out: Bytes::new(),
             write_chunk: WRITE_CHUNK,
-            report: 0,
             eof: false,
             read_error: None,
             request_gzip: false,
             gzip: None,
             conn_task,
         }
-    }
-
-    pub(crate) fn has_out(&self) -> bool {
-        !self.out.is_empty()
     }
 
     /// Copy up to `max` pending bytes into `out` and return how many went.
@@ -375,67 +362,46 @@ impl H2Stream {
         self.release(start - n);
     }
 
-    /// Queue `frame` bytes for transmission; `report` is returned to the
-    /// AsyncWrite caller once the whole frame has been accepted.
-    ///
-    /// The `Vec -> Bytes` here is the borrowed-to-owned boundary of
-    /// `AsyncWrite`, not a join: `poll_write` receives `&[u8]` and the h2
-    /// layer needs an owned `Bytes` for `SendStream`. Taking `Bytes` in
-    /// this signature would save nothing (the caller would build the same
-    /// `Bytes` at the same cost); removing the copy altogether needs an
-    /// owned `send_bytes` path through the relay layer, which is a relay
-    /// rewrite for about one percent of CPU. Keep this comment honest
-    /// instead of "optimizing" the call site.
-    pub(crate) fn stage(&mut self, frame: Vec<u8>, report: usize) {
-        debug_assert!(!self.has_out());
-        self.out = Bytes::from(frame);
-        self.report = report;
-    }
-
-    pub(crate) fn stage_bytes(&mut self, frame: Bytes, report: usize) {
-        debug_assert!(!self.has_out());
-        self.out = frame;
-        self.report = report;
-    }
-
-    pub(crate) fn take_report(&mut self) -> usize {
-        std::mem::replace(&mut self.report, 0)
-    }
-
-    /// Flush staged bytes as flow control allows; clears `out` when done.
-    pub(crate) fn poll_flush_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        loop {
-            if self.out.is_empty() {
-                return Poll::Ready(Ok(()));
-            }
-            let Some(send) = self.send.as_mut() else {
-                return Poll::Ready(Err(io::Error::other("h2: stream send side closed")));
-            };
-            let remaining = self.out.len();
-            send.reserve_capacity(remaining);
-            // poll_capacity notifies about capacity *changes*, not every
-            // write. Spend already assigned credit before waiting for more.
-            let cap = if send.capacity() > 0 {
-                send.capacity()
-            } else {
-                match send.poll_capacity(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Some(Ok(cap))) => cap,
-                    Poll::Ready(Some(Err(e))) => {
-                        return Poll::Ready(Err(io::Error::other(format!("h2: capacity: {e}"))));
-                    }
-                    Poll::Ready(None) => {
-                        return Poll::Ready(Err(io::Error::other("h2: stream closed for writing")));
-                    }
-                }
-            };
-            if cap == 0 {
-                continue;
-            }
-            let chunk = self.out.split_to(cap.min(remaining));
-            send.send_data(chunk, false)
-                .map_err(|e| io::Error::other(format!("h2: send_data: {e}")))?;
+    /// Register the current task before returning Pending. Never retain a
+    /// caller's bytes while waiting: the next write may use a different buffer.
+    pub(crate) fn poll_send_capacity(
+        &mut self,
+        cx: &mut Context<'_>,
+        want: usize,
+    ) -> Poll<io::Result<usize>> {
+        let Some(send) = self.send.as_mut() else {
+            return Poll::Ready(Err(io::Error::other("h2: stream send side closed")));
+        };
+        send.reserve_capacity(want);
+        // poll_capacity notifies about changes, not already assigned credit.
+        let available = send.capacity();
+        if available > 0 {
+            return Poll::Ready(Ok(available));
         }
+        match ready!(send.poll_capacity(cx)) {
+            Some(Ok(cap)) => Poll::Ready(Ok(cap)),
+            Some(Err(e)) => Poll::Ready(Err(io::Error::other(format!("h2: capacity: {e}")))),
+            None => Poll::Ready(Err(io::Error::other("h2: stream closed for writing"))),
+        }
+    }
+
+    pub(crate) fn poll_send_credit_covered(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let Some(send) = self.send.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        send.poll_send_credit_covered(cx)
+            .map_err(|e| io::Error::other(format!("h2: send credit: {e}")))
+    }
+
+    pub(crate) fn send_chunk(&mut self, chunk: Bytes) -> io::Result<()> {
+        self.send
+            .as_mut()
+            .ok_or_else(|| io::Error::other("h2: stream send side closed"))?
+            .send_data(chunk, false)
+            .map_err(|e| io::Error::other(format!("h2: send_data: {e}")))
     }
 
     /// Wait for the next received chunk into `pending`.
@@ -620,9 +586,8 @@ impl H2Stream {
         }
     }
 
-    /// Half-close: flush staged bytes, then END_STREAM on the send side.
-    pub(crate) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.poll_flush_out(cx))?;
+    /// Queue END_STREAM after all DATA already accepted by h2.
+    pub(crate) fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Some(mut send) = self.send.take()
             && let Err(e) = send.send_data(Bytes::new(), true)
         {
@@ -649,7 +614,7 @@ impl Drop for H2Stream {
 }
 
 /// Serve `buf`-style state machines over [`H2Stream`]: reads drain `pending`,
-/// writes go through stage + flush. Used directly by the http (h2) transport.
+/// writes hand only the accepted prefix to the H2 driver.
 pub(crate) struct H2Io {
     pub(crate) h2: H2Stream,
 }
@@ -670,22 +635,27 @@ impl AsyncWrite for H2Io {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if !self.h2.has_out() {
-            if buf.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            let take = buf.len().min(self.h2.write_chunk);
-            self.h2.stage_bytes(copy_upload(&buf[..take]), take);
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-        ready!(self.h2.poll_flush_out(cx))?;
-        Poll::Ready(Ok(self.h2.take_report()))
+        let want = buf.len().min(self.h2.write_chunk);
+        let capacity = ready!(self.h2.poll_send_capacity(cx, want))?;
+        let take = capacity.min(want);
+        self.h2.send_chunk(copy_upload(&buf[..take]))?;
+        // A short write commits only its prefix. Leave queued DATA covered,
+        // but don't claim future connection credit for a suffix the caller
+        // might never submit again.
+        if take < want
+            && let Some(send) = self.h2.send.as_mut()
+        {
+            send.reserve_capacity(0);
+        }
+        Poll::Ready(Ok(take))
     }
 
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>> {
-        self.h2.poll_flush_out(cx)
+    fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // The connection task owns all accepted DATA, even without another write.
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(
@@ -759,6 +729,108 @@ mod backpressure_tests {
     };
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
+
+    async fn cancel_at_window_boundary(available: usize) {
+        use tokio::io::AsyncWriteExt;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (client, server) = tokio::io::duplex(4096);
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let mut conn = h2::server::Builder::new()
+                    .initial_window_size(4)
+                    .handshake::<_, Bytes>(server)
+                    .await
+                    .unwrap();
+                let (request, mut respond) = conn.accept().await.unwrap().unwrap();
+                let _send = respond
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                let collect = async move {
+                    let mut recv = request.into_body();
+                    wait.await.unwrap();
+                    let mut bytes = Vec::new();
+                    while let Some(part) = recv.data().await {
+                        let part = part.unwrap();
+                        bytes.extend_from_slice(&part);
+                        recv.flow_control().release_capacity(part.len()).unwrap();
+                    }
+                    bytes
+                };
+                tokio::select! {
+                    bytes = collect => bytes,
+                    _ = conn.accept() => panic!("unexpected connection end"),
+                }
+            });
+            let (mut client, conn) = h2::client::handshake(client).await.unwrap();
+            let driver = tokio::spawn(conn);
+            let (response, send) = client.send_request(http::Request::new(()), false).unwrap();
+            // Response headers follow the peer's SETTINGS. No WINDOW_UPDATE
+            // can arrive before resume because the peer defers consumption.
+            let _response = response.await.unwrap();
+            let mut writer = H2Io {
+                h2: H2Stream::upload_only(send),
+            };
+            let mut expected = b"abcd"[..4 - available].to_vec();
+            writer.write_all(&expected).await.unwrap();
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let mut writer = Pin::new(&mut writer);
+            if available > 0 {
+                let n = writer.as_mut().poll_write(&mut cx, b"partial");
+                assert!(matches!(n, Poll::Ready(Ok(n)) if n == available), "{n:?}");
+                expected.extend_from_slice(&b"partial"[..available]);
+            }
+            assert!(
+                writer
+                    .as_mut()
+                    .poll_write(&mut cx, b"cancelled")
+                    .is_pending()
+            );
+            resume.send(()).unwrap();
+            assert_eq!(writer.write(b"!").await.unwrap(), 1);
+            expected.push(b'!');
+            writer.flush().await.unwrap();
+            writer.shutdown().await.unwrap();
+            assert_eq!(peer.await.unwrap(), expected);
+            driver.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn h2_cancel_pending_zero_window() {
+        cancel_at_window_boundary(0).await;
+    }
+
+    #[tokio::test]
+    async fn h2_cancel_pending_partial_window() {
+        cancel_at_window_boundary(2).await;
+    }
+
+    #[tokio::test]
+    async fn short_write_releases_unused_connection_credit() {
+        // Keep the driver parked to control all 65535 bytes of connection
+        // credit without races with peer WINDOW_UPDATE or stream closure.
+        let (client, _peer) = tokio::io::duplex(1024);
+        let (mut client, mut driver) = h2::client::handshake(client).await.unwrap();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let (_first, send) = client.send_request(http::Request::new(()), false).unwrap();
+        assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+        let (_second, mut other) = client.send_request(http::Request::new(()), false).unwrap();
+        assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+        other.reserve_capacity(65534);
+        assert_eq!(other.capacity(), 65534);
+        let mut writer = H2Io {
+            h2: H2Stream::upload_only(send),
+        };
+        let short = Pin::new(&mut writer).poll_write(&mut cx, b"partial");
+        assert!(matches!(short, Poll::Ready(Ok(1))), "{short:?}");
+        // The caller accepts the short count and never retries the suffix.
+        // Returning a byte to the connection must let the other stream use it.
+        other.reserve_capacity(65533);
+        other.reserve_capacity(65534);
+        assert_eq!(other.capacity(), 65534);
+    }
 
     #[tokio::test]
     async fn assigned_capacity_does_not_require_another_window_update() {

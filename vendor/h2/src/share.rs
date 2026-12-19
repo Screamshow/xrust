@@ -316,6 +316,13 @@ impl<B: Buf> SendStream<B> {
             .map_err(Into::into)
     }
 
+    /// Wait for enough assigned credit to cover all buffered DATA without
+    /// reserving extra capacity. This does not wait for socket I/O or peer ACK.
+    /// Call before END_STREAM. Shares the send waker with `poll_capacity`.
+    pub fn poll_send_credit_covered(&mut self, cx: &mut Context) -> Poll<Result<(), crate::Error>> {
+        self.inner.poll_send_credit_covered(cx).map_err(Into::into)
+    }
+
     /// Sends a single data frame to the remote peer.
     ///
     /// This function may be called repeatedly as long as `end_of_stream` is set

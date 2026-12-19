@@ -150,7 +150,6 @@ fn connect_h1(
 struct Stage {
     buf: Vec<u8>,
     pos: usize,
-    report: usize,
 }
 
 enum RespState {
@@ -166,7 +165,7 @@ pub(crate) struct Http1Stream {
     host: String,
     /// Request head already staged — every later write is raw payload.
     head_done: bool,
-    /// Head + first payload pending flush (HTTP/1.1 one-shot request write).
+    /// Only the unsent header can survive a cancelled first write.
     stage: Option<Stage>,
     resp: RespState,
 }
@@ -261,6 +260,22 @@ impl AsyncRead for Http1Stream {
     }
 }
 
+impl Http1Stream {
+    fn drain_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(stage) = &mut self.stage {
+            while stage.pos < stage.buf.len() {
+                let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &stage.buf[stage.pos..]))?;
+                if n == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                stage.pos += n;
+            }
+            self.stage = None;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
 impl AsyncWrite for Http1Stream {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -268,72 +283,86 @@ impl AsyncWrite for Http1Stream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        loop {
-            if let Some(stage) = &mut this.stage {
-                if stage.pos < stage.buf.len() {
-                    let n =
-                        ready!(Pin::new(&mut this.inner).poll_write(cx, &stage.buf[stage.pos..]))?;
-                    if n == 0 {
-                        return Poll::Ready(Err(io::Error::other("v2ray-http: write stalled")));
-                    }
-                    stage.pos += n;
-                    continue;
-                }
-                let report = this.stage.take().map_or(0, |s| s.report);
-                return Poll::Ready(Ok(report));
-            }
-            if buf.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            if this.head_done {
-                return Pin::new(&mut this.inner).poll_write(cx, buf);
-            }
-            let mut v = Vec::with_capacity(128 + buf.len());
-            write_head(&mut v, &this.method, &this.path, &this.headers, &this.host);
-            v.extend_from_slice(buf);
-            this.head_done = true;
-            this.stage = Some(Stage {
-                buf: v,
-                pos: 0,
-                report: buf.len(),
-            });
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
+        if !this.head_done {
+            // Keep the normal single write. If the socket accepts only header
+            // bytes, retain no payload and resume with the next caller's slice.
+            let take = buf.len().min(super::h1io::MAX_STAGED_PAYLOAD);
+            let mut v = Vec::with_capacity(128 + take);
+            write_head(&mut v, &this.method, &this.path, &this.headers, &this.host);
+            let head_len = v.len();
+            v.extend_from_slice(&buf[..take]);
+            let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &v))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            this.head_done = true;
+            if n > head_len {
+                return Poll::Ready(Ok(n - head_len));
+            }
+            v.truncate(head_len);
+            this.stage = Some(Stage { buf: v, pos: n });
+        }
+        ready!(this.drain_head(cx))?;
+        Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        if let Some(stage) = &mut this.stage {
-            while stage.pos < stage.buf.len() {
-                let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &stage.buf[stage.pos..]))?;
-                if n == 0 {
-                    return Poll::Ready(Err(io::Error::other("v2ray-http: write stalled")));
-                }
-                stage.pos += n;
-            }
-            this.stage = None;
-        }
-        Pin::new(&mut this.inner).poll_flush(cx)
+        ready!(self.drain_head(cx))?;
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        if let Some(stage) = &mut this.stage {
-            while stage.pos < stage.buf.len() {
-                let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &stage.buf[stage.pos..]))?;
-                if n == 0 {
-                    return Poll::Ready(Err(io::Error::other("v2ray-http: write stalled")));
-                }
-                stage.pos += n;
-            }
-            this.stage = None;
-        }
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+        ready!(self.drain_head(cx))?;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn http1_cancel_pending_replaces_buffer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (io, mut peer) = tokio::io::duplex(8);
+        let mut stream = connect_h1(Box::new(io), "example.com", 80, &[], "/", "PUT", &[]).unwrap();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut expected = Vec::new();
+        write_head(
+            &mut expected,
+            "PUT",
+            "/",
+            &[],
+            &authority("example.com", 80),
+        );
+        if let Poll::Ready(result) = Pin::new(&mut stream).poll_write(&mut cx, b"initial") {
+            assert_eq!(result.unwrap(), 7);
+            expected.extend_from_slice(b"initial");
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_write(&mut cx, b"discard")
+                    .is_pending()
+            );
+        }
+        expected.push(b'x');
+        let mut received = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let ((), read) = tokio::join!(
+                async {
+                    assert_eq!(stream.write(b"x").await.unwrap(), 1);
+                    stream.shutdown().await.unwrap();
+                },
+                peer.read_to_end(&mut received)
+            );
+            read.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(received, expected);
+    }
 
     #[test]
     fn head_includes_host_once() {

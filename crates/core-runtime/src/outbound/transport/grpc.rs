@@ -125,6 +125,7 @@ pub(super) async fn connect(
         skip: 0,
         multi_frame_left: multi_mode.then_some(0),
         expect_response_trailers: true,
+        needs_credit_check: false,
         response_error: None,
     }))
 }
@@ -148,6 +149,7 @@ pub(super) fn open_pooled(
         skip: 0,
         multi_frame_left: multi_mode.then_some(0),
         expect_response_trailers: true,
+        needs_credit_check: false,
         response_error: None,
     }))
 }
@@ -164,6 +166,8 @@ pub(crate) struct GrpcStream {
     /// Remaining MultiHunk body bytes after the current field, or None for gun.
     multi_frame_left: Option<usize>,
     expect_response_trailers: bool,
+    /// The last accepted Hunk exceeded the observed send window.
+    needs_credit_check: bool,
     response_error: Option<ResponseError>,
 }
 
@@ -180,6 +184,7 @@ pub(crate) fn server(recv: h2::RecvStream, send: h2::SendStream<Bytes>) -> AnySt
         skip: 0,
         multi_frame_left: None,
         expect_response_trailers: false,
+        needs_credit_check: false,
         response_error: None,
     })
 }
@@ -312,42 +317,48 @@ impl AsyncWrite for GrpcStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if !self.io.h2.has_out() {
-            if buf.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            // one owned frame per write — the borrowed AsyncWrite boundary
-            // (the gRPC framing needs its own bytes, so unlike plain h2
-            // there is not even a variant of this that copies less)
-            // Leave room for the gRPC prefix, protobuf tag and length varint.
-            let take = buf.len().min(super::h2io::WRITE_CHUNK - 16);
-            if super::h2io::upload_pool_enabled() {
-                let mut frame = super::h2io::upload_buffer(super::h2io::WRITE_CHUNK);
-                Self::encode_frame_into(&buf[..take], &mut frame);
-                self.io.h2.stage_bytes(
-                    super::h2io::own_upload_buffer(frame, super::h2io::WRITE_CHUNK),
-                    take,
-                );
-            } else {
-                let frame = Self::encode_frame(&buf[..take]);
-                self.io.h2.stage(frame, take);
-            }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-        ready!(self.io.h2.poll_flush_out(cx))?;
-        Poll::Ready(Ok(self.io.h2.take_report()))
+        // A cancelled Pending write must leave no Hunk or payload behind.
+        // Reserve the exact frame length, including the prefix, tag and varint.
+        let take = buf.len().min(super::h2io::WRITE_CHUNK - 16);
+        let frame_len = 6 + write_varint(take as u64, &mut [0; 10]) + take;
+        let capacity = ready!(self.io.h2.poll_send_capacity(cx, frame_len))?;
+        // Even a positive window can be smaller than a Hunk. Hand the entire
+        // bounded frame to h2 so its driver sends the tail without another
+        // write or flush. h2 subtracts buffered DATA from subsequent capacity.
+        let frame = if super::h2io::upload_pool_enabled() {
+            let mut frame = super::h2io::upload_buffer(super::h2io::WRITE_CHUNK);
+            Self::encode_frame_into(&buf[..take], &mut frame);
+            super::h2io::own_upload_buffer(frame, super::h2io::WRITE_CHUNK)
+        } else {
+            Bytes::from(Self::encode_frame(&buf[..take]))
+        };
+        self.io.h2.send_chunk(frame)?;
+        // Positive capacity already accounts for all earlier buffered DATA.
+        self.needs_credit_check = capacity < frame_len;
+        Poll::Ready(Ok(take))
     }
 
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        self.io.h2.poll_flush_out(cx)
+        // The driver owns the entire Hunk, but its tail may still be
+        // waiting for credit. No surplus window is required to flush.
+        if self.needs_credit_check {
+            ready!(self.io.h2.poll_send_credit_covered(cx))?;
+            self.needs_credit_check = false;
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
+        ready!(self.as_mut().poll_flush(cx))?;
         self.io.h2.poll_shutdown(cx)
     }
 }
@@ -541,6 +552,166 @@ fn parse_hunk_head(raw: &[u8]) -> io::Result<Option<(usize, usize, usize)>> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn grpc_cancel_pending_replaces_buffer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let mut connection = h2::server::Builder::new()
+                    .initial_window_size(8)
+                    .handshake::<_, Bytes>(server_io)
+                    .await
+                    .unwrap();
+                let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+                let mut recv = request.into_body();
+                let mut send = respond
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                send.send_data(Bytes::from(GrpcStream::encode_frame(b"!")), false)
+                    .unwrap();
+                let worker = async move {
+                    wait.await.unwrap();
+                    let mut upload = Vec::new();
+                    while let Some(part) = recv.data().await {
+                        let part = part.unwrap();
+                        upload.extend_from_slice(&part);
+                        recv.flow_control().release_capacity(part.len()).unwrap();
+                        // The third Hunk spans two windows. Acknowledge
+                        // its last byte before the client flushes or closes.
+                        if !part.is_empty() && upload.len() == 8 + 8 + 9 {
+                            send.send_data(Bytes::from(GrpcStream::encode_frame(b"+")), false)
+                                .unwrap();
+                        }
+                    }
+                    upload
+                };
+                tokio::select! {
+                    upload = worker => upload,
+                    _ = connection.accept() => panic!("unexpected connection end"),
+                }
+            });
+            let mut stream = connect(Box::new(client_io), "bench", "example.com", false)
+                .await
+                .unwrap();
+            // Response DATA follows SETTINGS. A single one-byte Hunk now
+            // consumes the entire eight-byte window until we resume the peer.
+            stream.read_exact(&mut [0]).await.unwrap();
+            stream.write_all(b"a").await.unwrap();
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(
+                std::pin::Pin::new(&mut stream)
+                    .poll_write(&mut cx, b"cancelled")
+                    .is_pending()
+            );
+            resume.send(()).unwrap();
+            assert_eq!(stream.write(b"b").await.unwrap(), 1);
+            stream.write_all(b"ok").await.unwrap();
+            let mut ack = [0];
+            stream.read_exact(&mut ack).await.unwrap();
+            assert_eq!(&ack, b"+");
+            stream.flush().await.unwrap();
+            stream.shutdown().await.unwrap();
+            assert_eq!(
+                server.await.unwrap(),
+                [
+                    GrpcStream::encode_frame(b"a"),
+                    GrpcStream::encode_frame(b"b"),
+                    GrpcStream::encode_frame(b"ok"),
+                ]
+                .concat()
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn grpc_flush_and_shutdown_wait_for_exact_credit_or_reset() {
+        for shutdown in [false, true] {
+            for reset in [false, true] {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    grpc_credit_case(shutdown, reset),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    async fn grpc_credit_case(shutdown: bool, reset: bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        let (done, wait_done) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::Builder::new()
+                .initial_window_size(8)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            let mut recv = request.into_body();
+            let mut send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            send.send_data(Bytes::from(GrpcStream::encode_frame(b"!")), false)
+                .unwrap();
+            let worker = async move {
+                let mut upload = recv.data().await.unwrap().unwrap().to_vec();
+                assert_eq!(upload.len(), 8);
+                wait.await.unwrap();
+                if reset {
+                    send.send_reset(h2::Reason::CANCEL);
+                    wait_done.await.unwrap();
+                } else {
+                    // The only WINDOW_UPDATE covers exactly the unsent tail.
+                    recv.flow_control().release_capacity(8).unwrap();
+                    while let Some(part) = recv.data().await {
+                        upload.extend_from_slice(&part.unwrap());
+                    }
+                    assert_eq!(upload, GrpcStream::encode_frame(b"123456789"));
+                }
+            };
+            tokio::select! {
+                () = worker => (),
+                _ = connection.accept() => panic!("unexpected connection end"),
+            }
+        });
+        let mut stream = connect(Box::new(client_io), "bench", "example.com", false)
+            .await
+            .unwrap();
+        stream.read_exact(&mut [0]).await.unwrap();
+        stream.write_all(b"123456789").await.unwrap();
+        let mut resume = Some(resume);
+        let result = std::future::poll_fn(|cx| {
+            let mut pinned = std::pin::Pin::new(&mut stream);
+            let poll = if shutdown {
+                pinned.as_mut().poll_shutdown(cx)
+            } else {
+                pinned.as_mut().poll_flush(cx)
+            };
+            if let Some(resume) = resume.take() {
+                assert!(poll.is_pending());
+                resume.send(()).unwrap();
+            }
+            poll
+        })
+        .await;
+        if reset {
+            assert!(result.is_err());
+            done.send(()).unwrap();
+        } else {
+            result.unwrap();
+            stream.shutdown().await.unwrap();
+            stream.shutdown().await.unwrap();
+            stream.flush().await.unwrap();
+        }
+        server.await.unwrap();
+    }
+
     async fn contract_response(
         parts: Vec<Bytes>,
         status: Option<&'static str>,

@@ -952,6 +952,32 @@ async fn early_data_upgrade_waits_for_the_first_write() {
     }
 }
 
+#[tokio::test]
+async fn lazy_ws_replacing_a_pending_write_never_inherits_early_data() {
+    use tokio::io::AsyncWriteExt;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for max in [2048, 2] {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let mut ws = LazyWs::new(Box::new(client), lazy_request(max));
+            let first = b"cancelled";
+            let accepted = match Pin::new(&mut ws)
+                .poll_write(&mut Context::from_waker(std::task::Waker::noop()), first)
+            {
+                Poll::Pending => 0,
+                Poll::Ready(result) => result.unwrap(),
+            };
+            // Only the bytes already acknowledged may appear in the upgrade.
+            let (_, early) = answer_upgrade(&mut server).await;
+            assert_eq!(ws.write(b"!").await.unwrap(), 1);
+            assert_eq!(early, &first[..accepted]);
+            ws.flush().await.unwrap();
+            assert_eq!(read_frame(&mut server).await, b"!");
+        }
+    })
+    .await
+    .expect("stalled WebSocket upgrade");
+}
+
 /// A read before the first write waits for it, then sees the server's bytes.
 #[tokio::test]
 async fn a_read_waits_for_the_upgrade() {
@@ -988,12 +1014,78 @@ async fn closing_before_the_first_write_sends_no_request() {
     assert!(got.is_empty());
 }
 
-/// A refused upgrade fails the write that carried it, and later reads.
 #[tokio::test]
-async fn a_refused_upgrade_fails_the_first_write() {
+async fn lazy_ws_early_data_wakes_both_halves_and_drains_before_close() {
+    #[derive(Default)]
+    struct Counter(AtomicUsize);
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let (mut rd, mut wr) = tokio::io::split(LazyWs::new(Box::new(client), lazy_request(8)));
+        let r = Arc::new(Counter::default());
+        let w = Arc::new(Counter::default());
+        let reader = Waker::from(r.clone());
+        let writer = Waker::from(w.clone());
+        let mut data = [0];
+        let mut buf = ReadBuf::new(&mut data);
+        let mut cx = Context::from_waker(&reader);
+        assert!(Pin::new(&mut rd).poll_read(&mut cx, &mut buf).is_pending());
+        wr.write_all(b"head").await.unwrap();
+        assert!(r.0.swap(0, Ordering::SeqCst) > 0);
+        assert!(Pin::new(&mut rd).poll_read(&mut cx, &mut buf).is_pending());
+        assert!(
+            Pin::new(&mut wr)
+                .poll_shutdown(&mut Context::from_waker(&writer))
+                .is_pending()
+        );
+        let (_, early) = answer_upgrade(&mut server).await;
+        assert_eq!(early, b"head");
+        assert!(r.0.load(Ordering::SeqCst) > 0);
+        assert!(w.0.load(Ordering::SeqCst) > 0);
+        wr.shutdown().await.unwrap();
+        let mut frames = Vec::new();
+        server.read_to_end(&mut frames).await.unwrap();
+        let mut wire = frames.as_slice();
+        assert_eq!(take_masked_test_frame(&mut wire), (OP_CLOSE, vec![]));
+        assert!(wire.is_empty());
+    })
+    .await
+    .expect("stalled split WebSocket upgrade");
+}
+
+#[tokio::test]
+async fn a_refused_early_upgrade_fails_the_next_operation() {
+    for action in ["flush", "read", "write", "shutdown"] {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let mut ws = LazyWs::new(Box::new(client), lazy_request(8));
+        assert_eq!(ws.write(b"head").await.unwrap(), 4);
+        server
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let error = match action {
+            "flush" => ws.flush().await.unwrap_err(),
+            "read" => ws.read(&mut [0]).await.unwrap_err(),
+            "write" => ws.write(b"tail").await.unwrap_err(),
+            _ => ws.shutdown().await.unwrap_err(),
+        };
+        assert!(error.to_string().contains("404"), "{action}: {error}");
+        assert!(ws.read(&mut [0]).await.is_err());
+        assert!(ws.write(b"!").await.is_err());
+    }
+}
+
+/// An over-budget payload stays with the caller until upgrade succeeds.
+#[tokio::test]
+async fn a_refused_upgrade_fails_the_first_over_budget_write() {
     use tokio::io::AsyncWriteExt;
     let (client, mut server) = tokio::io::duplex(1 << 16);
-    let mut ws = LazyWs::new(Box::new(client), lazy_request(2048));
+    let mut ws = LazyWs::new(Box::new(client), lazy_request(3));
     let serve = async move {
         let mut buf = [0u8; 1024];
         let _ = server.read(&mut buf).await;

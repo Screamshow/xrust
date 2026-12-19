@@ -1162,10 +1162,7 @@ pub(crate) async fn connect(
         let gzip = xhttp_gzip::request_h1(&mut request);
         let (io, resp) = h1io::Stream::start(stream, &request, &authority, true).await?;
         let failure = Failure::default();
-        this.up = Up::Stream(Box::new(StreamUp {
-            io,
-            failure: failure.clone(),
-        }));
+        this.up = Up::Stream(Box::new(StreamUp::new(io, failure.clone())));
         this.spawn_upload_download(resp, failure, gzip);
         return Ok(Box::new(XhttpConn {
             split: Box::new(this),
@@ -1251,10 +1248,7 @@ impl XhttpConfig {
             xhttp_gzip::request_h1(&mut request);
             let (io, resp) = h1io::Stream::start(io, &request, authority, true).await?;
             let failure = Failure::default();
-            this.up = Up::Stream(Box::new(StreamUp {
-                io,
-                failure: failure.clone(),
-            }));
+            this.up = Up::Stream(Box::new(StreamUp::new(io, failure.clone())));
             this.spawn_upload_ack(resp, failure);
         } else {
             this.spawn_packets_up(PostWriter {
@@ -1337,6 +1331,48 @@ impl Failure {
 struct StreamUp {
     io: h1io::Stream,
     failure: Failure,
+    output: Waker,
+    needs_flush: bool,
+}
+
+// H1 upload and download can be polled by separate tasks. Both may help
+// finish one accepted chunk, so neither may replace the other's socket wake.
+struct H1Output {
+    waiters: Failure,
+}
+
+impl std::task::Wake for H1Output {
+    fn wake(self: std::sync::Arc<Self>) {
+        let (reader, writer) = {
+            let mut state = self.waiters.0.lock().unwrap_or_else(|e| e.into_inner());
+            (state.reader.take(), state.writer.take())
+        };
+        for waker in [reader, writer].into_iter().flatten() {
+            waker.wake();
+        }
+    }
+}
+
+impl StreamUp {
+    fn new(io: h1io::Stream, failure: Failure) -> Self {
+        let output = Waker::from(std::sync::Arc::new(H1Output {
+            waiters: failure.clone(),
+        }));
+        Self {
+            io,
+            failure,
+            output,
+            needs_flush: false,
+        }
+    }
+
+    fn flush(&mut self) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.io).poll_flush(&mut Context::from_waker(&self.output));
+        if result.is_ready() {
+            self.needs_flush = false;
+        }
+        result
+    }
 }
 
 /// One streamed upload POST over HTTP/2: the request body goes up on an H2
@@ -1490,8 +1526,9 @@ impl PostWriter {
             while !data.is_empty() {
                 let rem = data.len();
                 send.reserve_capacity(rem);
-                let cap = if send.capacity() > 0 {
-                    send.capacity()
+                let available = send.capacity();
+                let cap = if available > 0 {
+                    available
                 } else {
                     std::future::poll_fn(|cx| send.poll_capacity(cx))
                         .await
@@ -2084,6 +2121,13 @@ impl AsyncRead for XhttpConn {
             }
             return Poll::Ready(Err(error));
         }
+        if let Up::Stream(state) = &mut split.up
+            && state.needs_flush
+            && state.failure.watch(cx, FailureWaiter::Reader).is_none()
+            && let Poll::Ready(Err(error)) = state.flush()
+        {
+            state.failure.set(error);
+        }
         // Fill the buffer from the chunks already queued; whatever ends the
         // download after some data waits for the next read.
         let mut filled = false;
@@ -2194,7 +2238,14 @@ impl AsyncWrite for XhttpConn {
             return Poll::Ready(Err(error));
         }
         match &mut split.up {
-            Up::Stream(state) => Pin::new(&mut state.io).poll_write(cx, buf),
+            Up::Stream(state) => {
+                let result = Pin::new(&mut state.io)
+                    .poll_write(&mut Context::from_waker(&state.output), buf);
+                if matches!(result, Poll::Ready(Ok(n)) if n != 0) {
+                    state.needs_flush = true;
+                }
+                result
+            }
             Up::H2Stream(state) => Pin::new(&mut state.io).poll_write(cx, buf),
             #[cfg(not(feature = "forkop-client-lite"))]
             Up::H3 { io, .. } => Pin::new(io).poll_write(cx, buf),
@@ -2221,7 +2272,7 @@ impl AsyncWrite for XhttpConn {
             return Poll::Ready(Err(error));
         }
         match &mut split.up {
-            Up::Stream(state) => Pin::new(&mut state.io).poll_flush(cx),
+            Up::Stream(state) => state.flush(),
             Up::H2Stream(state) => Pin::new(&mut state.io).poll_flush(cx),
             #[cfg(not(feature = "forkop-client-lite"))]
             Up::H3 { io, .. } => Pin::new(io).poll_flush(cx),
@@ -2288,7 +2339,10 @@ impl AsyncWrite for XhttpConn {
         }
         match &mut split.up {
             Up::Stream(state) => {
-                ready!(Pin::new(&mut state.io).poll_shutdown(cx))?;
+                ready!(
+                    Pin::new(&mut state.io).poll_shutdown(&mut Context::from_waker(&state.output))
+                )?;
+                state.needs_flush = false;
             }
             Up::H2Stream(state) => {
                 ready!(Pin::new(&mut state.io).poll_shutdown(cx))?;
@@ -3070,16 +3124,89 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct WakeCount(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for WakeCount {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn http1_stream_read_drives_partial_upload_and_wakes_both_halves() {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let (io, mut peer) = tokio::io::duplex(128);
+            let request = http::Request::post("/").body(()).unwrap();
+            let (io, _response) = h1io::Stream::start(Box::new(io), &request, "host", true)
+                .await
+                .unwrap();
+            read_request_head(&mut peer).await;
+            let mut split = SplitConn::new(&cfg(json!({"mode":"stream-up"})));
+            let (tx, dl) = mpsc::channel(1);
+            split.dl = dl;
+            split.up = Up::Stream(Box::new(StreamUp::new(io, Failure::default())));
+            let mut conn = XhttpConn {
+                split: Box::new(split),
+            };
+            let read = std::sync::Arc::new(WakeCount::default());
+            let write = std::sync::Arc::new(WakeCount::default());
+            let reader = Waker::from(read.clone());
+            let writer = Waker::from(write.clone());
+            let mut rcx = Context::from_waker(&reader);
+            let mut wcx = Context::from_waker(&writer);
+            let mut byte = [0];
+            let mut out = ReadBuf::new(&mut byte);
+            assert!(
+                Pin::new(&mut conn)
+                    .poll_read(&mut rcx, &mut out)
+                    .is_pending()
+            );
+            let payload = [42; 512];
+            assert!(matches!(
+                Pin::new(&mut conn).poll_write(&mut wcx, &payload),
+                Poll::Ready(Ok(512))
+            ));
+            assert!(
+                Pin::new(&mut conn)
+                    .poll_write(&mut wcx, b"discard")
+                    .is_pending()
+            );
+            assert!(
+                Pin::new(&mut conn)
+                    .poll_read(&mut rcx, &mut out)
+                    .is_pending()
+            );
+            for count in [&read, &write] {
+                assert_eq!(count.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+            }
+            let expected = h1io::chunk(&payload);
+            let mut received = vec![0; expected.len()];
+            peer.read_exact(&mut received[..128]).await.unwrap();
+            for count in [&read, &write] {
+                assert_eq!(count.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+            }
+            // Even a ready download must make bounded upload progress.
+            conn.split.pending = Bytes::from_static(b"y");
+            assert_eq!(conn.read_u8().await.unwrap(), b'y');
+            peer.read_exact(&mut received[128..256]).await.unwrap();
+            // Only reads remain. The peer withholds its reply until the
+            // entire chunk arrives, without an explicit flush or shutdown.
+            let (_, reply) = tokio::join!(
+                async {
+                    peer.read_exact(&mut received[256..]).await.unwrap();
+                    assert_eq!(received, expected);
+                    tx.send(Ok(Bytes::from_static(b"z"))).await.unwrap();
+                },
+                conn.read_u8()
+            );
+            assert_eq!(reply.unwrap(), b'z');
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn terminal_upload_failure_wakes_both_halves() {
-        #[derive(Default)]
-        struct WakeCount(std::sync::atomic::AtomicUsize);
-        impl std::task::Wake for WakeCount {
-            fn wake(self: std::sync::Arc<Self>) {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-
         let failure = Failure::default();
         let read = std::sync::Arc::new(WakeCount::default());
         let write = std::sync::Arc::new(WakeCount::default());

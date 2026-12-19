@@ -1007,7 +1007,7 @@ enum Lazy {
     /// TCP and TLS are up; the upgrade request waits for the first write
     Waiting(AnyStream, WsRequest),
     /// the upgrade is on its way, carrying this many bytes of the first write
-    Upgrading(Upgrade),
+    Upgrading(Upgrade, Arc<WsOutputWake>),
     Open(AnyStream),
     Failed,
 }
@@ -1021,9 +1021,6 @@ enum Lazy {
 /// server still fails the dial rather than the first write.
 struct LazyWs {
     state: Lazy,
-    /// the upgrade finished from a flush or a read: the write that started it
-    /// is owed this many bytes
-    owed: Option<usize>,
     /// a read that arrived before the upgrade
     reader: Option<std::task::Waker>,
 }
@@ -1032,24 +1029,26 @@ impl LazyWs {
     fn new(stream: AnyStream, request: WsRequest) -> Self {
         Self {
             state: Lazy::Waiting(stream, request),
-            owed: None,
             reader: None,
         }
     }
 
     /// Drive the upgrade in flight; ready once the connection is open.
-    fn poll_upgrade(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Lazy::Upgrading(upgrade) = &mut self.state else {
+    fn poll_upgrade(&mut self, cx: &mut Context<'_>, reading: bool) -> Poll<io::Result<()>> {
+        let Lazy::Upgrading(upgrade, wake) = &mut self.state else {
             return Poll::Ready(Ok(()));
         };
-        let result = ready!(upgrade.as_mut().poll(cx));
-        if let Some(reader) = self.reader.take() {
-            reader.wake();
+        if reading {
+            wake.set_reader(cx.waker());
+        } else {
+            wake.set_writer(Some(cx.waker()));
         }
+        let waker = Waker::from(Arc::clone(wake));
+        let result = ready!(upgrade.as_mut().poll(&mut Context::from_waker(&waker)));
+        wake.wake_by_ref();
         match result {
-            Ok((stream, carried)) => {
+            Ok((stream, _)) => {
                 self.state = Lazy::Open(stream);
-                self.owed = Some(carried);
                 Poll::Ready(Ok(()))
             }
             Err(error) => {
@@ -1071,7 +1070,7 @@ impl AsyncRead for LazyWs {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_upgrade(cx))?;
+        ready!(this.poll_upgrade(cx, true))?;
         match &mut this.state {
             Lazy::Open(stream) => Pin::new(stream).poll_read(cx, buf),
             Lazy::Failed => Poll::Ready(Err(Self::failed())),
@@ -1106,7 +1105,8 @@ impl AsyncWrite for LazyWs {
             } else {
                 Vec::new()
             };
-            this.state = Lazy::Upgrading(Box::pin(async move {
+            let carried = early.len();
+            let upgrade: Upgrade = Box::pin(async move {
                 let early_data = EarlyData {
                     max: request.max_early_data,
                     header_name: request.early_data_header_name.as_deref(),
@@ -1120,13 +1120,27 @@ impl AsyncWrite for LazyWs {
                     early_data,
                 )
                 .await
-            }));
+            });
+            this.state = Lazy::Upgrading(upgrade, Arc::default());
+            // A reader parked before the first write can now drive the upgrade.
+            if let Some(reader) = this.reader.take() {
+                reader.wake();
+            }
+            if carried != 0 {
+                // The upgrade owns the complete first payload. Start it now,
+                // then surface a delayed refusal on the next I/O operation.
+                match this.poll_upgrade(cx, false) {
+                    Poll::Ready(result) => result?,
+                    Poll::Pending => {
+                        if let Lazy::Upgrading(_, wake) = &this.state {
+                            wake.set_writer(None);
+                        }
+                    }
+                }
+                return Poll::Ready(Ok(carried));
+            }
         }
-        ready!(this.poll_upgrade(cx))?;
-        if let Some(carried) = this.owed.take().filter(|&n| n > 0) {
-            // the write that started the upgrade rode in it
-            return Poll::Ready(Ok(carried));
-        }
+        ready!(this.poll_upgrade(cx, false))?;
         match &mut this.state {
             Lazy::Open(stream) => Pin::new(stream).poll_write(cx, buf),
             _ => Poll::Ready(Err(Self::failed())),
@@ -1135,7 +1149,7 @@ impl AsyncWrite for LazyWs {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_upgrade(cx))?;
+        ready!(this.poll_upgrade(cx, false))?;
         match &mut this.state {
             Lazy::Open(stream) => Pin::new(stream).poll_flush(cx),
             Lazy::Waiting(..) => Poll::Ready(Ok(())),
@@ -1145,7 +1159,7 @@ impl AsyncWrite for LazyWs {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_upgrade(cx))?;
+        ready!(this.poll_upgrade(cx, false))?;
         match &mut this.state {
             Lazy::Open(stream) => Pin::new(stream).poll_shutdown(cx),
             // closed before any write: no upgrade request at all, as with
@@ -1281,6 +1295,10 @@ pub(crate) struct WsStream {
 struct WsOutputWake(Mutex<[Option<Waker>; 2]>);
 
 impl WsOutputWake {
+    fn set_reader(&self, reader: &Waker) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())[0] = Some(reader.clone());
+    }
+
     fn register_reader(&self, reader: &Waker, writer: Option<&Waker>) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = [Some(reader.clone()), writer.cloned()];
     }

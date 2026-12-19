@@ -545,6 +545,10 @@ pub(crate) fn chunk(payload: &[u8]) -> Vec<u8> {
 /// The terminating chunk of a chunked body.
 pub(crate) const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
 
+/// Keep a normal relay read (2 * 65535) in one write while bounding
+/// staging for larger buffers. Allocate only the actual accepted prefix.
+pub(super) const MAX_STAGED_PAYLOAD: usize = 128 * 1024;
+
 /// The write half of a streamed request: the head goes out at `start`, then
 /// every write is one chunk. The read half is pumped by the task this hands
 /// back, so a response can arrive while the body is still going up — which is
@@ -554,8 +558,6 @@ pub(crate) struct Stream {
     /// one staged chunk not yet written to the socket
     out: Vec<u8>,
     pos: usize,
-    /// caller bytes the staged chunk accounts for, reported once it is out
-    report: usize,
     ended: bool,
 }
 
@@ -589,7 +591,6 @@ impl Stream {
                 io: writer,
                 out: Vec::new(),
                 pos: 0,
-                report: 0,
                 ended: false,
             },
             Response(ReadHalf(reader)),
@@ -623,15 +624,19 @@ impl AsyncWrite for Stream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        // a partly written chunk keeps its staging, because poll_write is
-        // always retried with the same buffer
-        if this.pos >= this.out.len() {
-            this.out = chunk(buf);
-            this.pos = 0;
-            this.report = buf.len();
-        }
         ready!(this.flush_out(cx))?;
-        Poll::Ready(Ok(std::mem::take(&mut this.report)))
+        // Never start a second chunk while an accepted one is still queued.
+        let take = buf.len().min(MAX_STAGED_PAYLOAD);
+        this.out = chunk(&buf[..take]);
+        match this.flush_out(cx) {
+            Poll::Pending if this.pos == 0 => {
+                // Nothing escaped, so no bytes from this call may survive.
+                this.out.clear();
+                Poll::Pending
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            _ => Poll::Ready(Ok(take)),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -643,13 +648,11 @@ impl AsyncWrite for Stream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
         if !this.ended {
-            // A canceled write can leave half a chunk on the wire. Complete
-            // the advertised payload before writing the end-of-body marker.
+            // Finish the accepted chunk before writing the end marker.
             ready!(this.flush_out(cx))?;
             this.ended = true;
             this.out = LAST_CHUNK.to_vec();
             this.pos = 0;
-            this.report = 0;
         }
         ready!(this.flush_out(cx))?;
         Pin::new(&mut this.io).poll_shutdown(cx)
@@ -691,6 +694,74 @@ impl AsyncWrite for ReadHalf {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn http1_chunk_preserves_relay_reads_and_bounds_larger_writes() {
+        for size in [2 * 65535, 128 * 1024, 128 * 1024 + 1] {
+            let (io, mut peer) = tokio::io::duplex(132 * 1024);
+            let io: AnyStream = Box::new(io);
+            let (_reader, writer) = tokio::io::split(io);
+            let mut stream = Stream {
+                io: writer,
+                out: Vec::new(),
+                pos: 0,
+                ended: false,
+            };
+            let bytes = vec![42; size];
+            let n = stream.write(&bytes).await.unwrap();
+            assert_eq!(n, size.min(128 * 1024));
+            let mut expected = chunk(&bytes[..n]);
+            if n < size {
+                stream.write_all(&bytes[n..]).await.unwrap();
+                expected.extend_from_slice(&chunk(&bytes[n..]));
+            }
+            stream.shutdown().await.unwrap();
+            expected.extend_from_slice(LAST_CHUNK);
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn http1_cancel_pending_replaces_chunk() {
+        let (io, mut peer) = tokio::io::duplex(8);
+        let io: AnyStream = Box::new(io);
+        let (_reader, writer) = tokio::io::split(io);
+        let mut stream = Stream {
+            io: writer,
+            out: Vec::new(),
+            pos: 0,
+            ended: false,
+        };
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut expected = Vec::new();
+        if let Poll::Ready(result) = Pin::new(&mut stream).poll_write(&mut cx, b"initial") {
+            assert_eq!(result.unwrap(), 7);
+            expected.extend_from_slice(&chunk(b"initial"));
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_write(&mut cx, b"discard")
+                    .is_pending()
+            );
+        }
+        expected.extend_from_slice(&chunk(b"x"));
+        expected.extend_from_slice(LAST_CHUNK);
+        let mut received = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let ((), read) = tokio::join!(
+                async {
+                    assert_eq!(stream.write(b"x").await.unwrap(), 1);
+                    stream.shutdown().await.unwrap();
+                },
+                peer.read_to_end(&mut received)
+            );
+            read.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
     async fn shutdown_finishes_a_partly_written_http1_chunk() {
         let (io, mut peer) = tokio::io::duplex(16);
         let io: AnyStream = Box::new(io);
@@ -699,12 +770,15 @@ mod tests {
             io: writer,
             out: Vec::new(),
             pos: 0,
-            report: 0,
             ended: false,
         };
         let payload = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
         std::future::poll_fn(|cx| {
-            assert!(Pin::new(&mut stream).poll_write(cx, payload).is_pending());
+            assert!(matches!(
+                Pin::new(&mut stream).poll_write(cx, payload),
+                Poll::Ready(Ok(n)) if n == payload.len()
+            ));
+            assert!(stream.pos > 0 && stream.pos < stream.out.len());
             Poll::Ready(())
         })
         .await;

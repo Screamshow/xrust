@@ -50,6 +50,8 @@ pub(super) struct Stream {
 
     /// Task tracking additional send capacity (i.e. window updates).
     send_task: Option<Waker>,
+    /// The current send task waits for the buffered DATA, not another byte.
+    waiting_send_credit: bool,
 
     /// Frames pending for this stream being sent to the socket
     pub pending_send: buffer::Deque,
@@ -177,6 +179,7 @@ impl Stream {
             requested_send_capacity: 0,
             buffered_send_data: 0,
             send_task: None,
+            waiting_send_credit: false,
             pending_send: buffer::Deque::new(),
             is_pending_send_capacity: false,
             next_pending_send_capacity: None,
@@ -307,7 +310,14 @@ impl Stream {
 
         if prev_capacity < self.capacity(max_buffer_size) {
             self.notify_capacity();
+        } else if self.waiting_send_credit && self.send_credit_covered() {
+            // Exact coverage still leaves zero spare capacity.
+            self.notify_send();
         }
+    }
+
+    pub(super) fn send_credit_covered(&self) -> bool {
+        self.buffered_send_data <= self.send_flow.available().as_size() as usize
     }
 
     pub fn send_data(&mut self, len: WindowSize, max_buffer_size: usize) {
@@ -371,13 +381,20 @@ impl Stream {
     }
 
     pub fn notify_send(&mut self) {
+        self.waiting_send_credit = false;
         if let Some(task) = self.send_task.take() {
             task.wake();
         }
     }
 
     pub fn wait_send(&mut self, cx: &Context) {
+        self.waiting_send_credit = false;
         self.send_task = Some(cx.waker().clone());
+    }
+
+    pub(super) fn wait_send_credit(&mut self, cx: &Context) {
+        self.wait_send(cx);
+        self.waiting_send_credit = true;
     }
 
     pub fn notify_recv(&mut self) {

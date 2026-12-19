@@ -1461,6 +1461,20 @@ impl<B> StreamRef<B> {
         me.actions.send.poll_capacity(cx, &mut stream)
     }
 
+    pub(crate) fn poll_send_credit_covered(&mut self, cx: &Context) -> Poll<Result<(), UserError>> {
+        let mut me = self.opaque.inner.lock().unwrap();
+        let mut stream = me.store.resolve(self.opaque.key);
+        // A reset may already have cleared the buffered DATA.
+        if !stream.state.is_send_streaming() {
+            return Poll::Ready(Err(UserError::InactiveStreamId));
+        }
+        if stream.send_credit_covered() {
+            return Poll::Ready(Ok(()));
+        }
+        stream.wait_send_credit(cx);
+        Poll::Pending
+    }
+
     /// Request to be notified for if a `RST_STREAM` is received for this stream.
     pub(crate) fn poll_reset(
         &mut self,
