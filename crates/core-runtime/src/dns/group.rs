@@ -92,6 +92,13 @@ pub struct Group {
     state: Mutex<State>,
 }
 
+struct Exchange {
+    live: AtomicBool,
+    // Keep the original wire response (including DNSSEC diagnostics) across
+    // the group deadline when another parallel resolver stays silent.
+    servfail: Mutex<Option<Vec<u8>>>,
+}
+
 impl Group {
     /// `NewTransport`: an unset `win_ttl` means five minutes, and outside
     /// `fastest` mode it is ignored entirely.
@@ -143,13 +150,21 @@ impl Group {
         // the reference records a failure only while the request budget is
         // alive: a result that arrives after the answer says nothing about the
         // server, it only says the caller is gone
-        let live = Arc::new(AtomicBool::new(true));
+        let exchange = Arc::new(Exchange {
+            live: AtomicBool::new(true),
+            servfail: Mutex::new(None),
+        });
         let result = tokio::time::timeout(
             self.budget,
-            self.exchange_inner(members, query, Arc::clone(&live)),
+            self.exchange_inner(members, query, Arc::clone(&exchange)),
         )
         .await;
-        live.store(false, Ordering::SeqCst);
+        exchange.live.store(false, Ordering::SeqCst);
+        if !matches!(result, Ok(Ok(_)))
+            && let Some(raw) = exchange.servfail.lock().expect("servfail").take()
+        {
+            return Ok(raw);
+        }
         match result {
             Ok(result) => result,
             Err(_) => Err(io::Error::other(format!(
@@ -163,15 +178,16 @@ impl Group {
         self: &Arc<Self>,
         members: Arc<dyn Members>,
         query: &[u8],
-        live: Arc<AtomicBool>,
+        exchange: Arc<Exchange>,
     ) -> io::Result<Vec<u8>> {
         match self.select()? {
             Selection::Fan { tags, election } => {
-                self.fan(members, query, &tags, election, live).await
+                self.fan(members, query, &tags, election, exchange).await
             }
             Selection::Survival { tag } => self.survival(members, query, &tag).await,
             Selection::Single { tag, provisional } => {
-                self.single(members, query, &tag, provisional, live).await
+                self.single(members, query, &tag, provisional, exchange)
+                    .await
             }
         }
     }
@@ -235,7 +251,7 @@ impl Group {
         query: &[u8],
         tag: &str,
         provisional: bool,
-        live: Arc<AtomicBool>,
+        exchange: Arc<Exchange>,
     ) -> io::Result<Vec<u8>> {
         // a provisional pick (an election-window concurrent) serves the query
         // but must not move the sticky target
@@ -254,7 +270,7 @@ impl Group {
         if rescuers.is_empty() {
             return failure(tag, response, error, &self.tag);
         }
-        self.fan(members, query, &rescuers, false, live).await
+        self.fan(members, query, &rescuers, false, exchange).await
     }
 
     /// Survival: no clean member, so exactly one attempt with the full budget —
@@ -291,7 +307,7 @@ impl Group {
         query: &[u8],
         tags: &[String],
         election: bool,
-        live: Arc<AtomicBool>,
+        exchange: Arc<Exchange>,
     ) -> io::Result<Vec<u8>> {
         let (results, mut rx) = tokio::sync::mpsc::channel(tags.len().max(1));
         let (winners, mut winner_rx) = tokio::sync::mpsc::channel(1);
@@ -318,7 +334,20 @@ impl Group {
                 };
                 let code = response_code(response.as_deref());
                 if error.is_some() || !usable_response(code, group.mode) {
-                    if !live.load(Ordering::SeqCst) {
+                    if !exchange.live.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    // A validating resolver can return SERVFAIL for this name
+                    // alone. Keep it eligible and wait for a usable answer.
+                    if group.mode == Mode::Parallel
+                        && code == Some(ResponseCode::ServFail)
+                        && let Some(raw) = response
+                    {
+                        exchange
+                            .servfail
+                            .lock()
+                            .expect("servfail")
+                            .get_or_insert(raw);
                         continue;
                     }
                     if member_failed(error.as_ref(), code) {
@@ -333,7 +362,7 @@ impl Group {
                 }
                 // a late answer is discarded but still heals its server
                 group.note_success(&tag, rtt);
-                if delivered || !live.load(Ordering::SeqCst) {
+                if delivered || !exchange.live.load(Ordering::SeqCst) {
                     continue;
                 }
                 delivered = true;
@@ -861,6 +890,41 @@ mod tests {
             state.iter().all(|m| !m.current),
             "parallel mode has no sticky target"
         );
+    }
+
+    #[tokio::test]
+    async fn parallel_returns_original_servfail_when_all_members_fail_validation() {
+        let raw = response_with_code(ResponseCode::ServFail);
+        let members = Arc::new(Mock {
+            answer: Some(raw.clone()),
+            delay: Duration::ZERO,
+            calls: Mutex::new(HashMap::new()),
+        });
+        let group = group(Mode::Parallel, &["a", "b"], Duration::from_secs(60));
+        for _ in 0..2 {
+            assert_eq!(group.exchange(members.clone(), b"q").await.unwrap(), raw);
+        }
+        assert_eq!(members.calls("a"), 2);
+        assert_eq!(members.calls("b"), 2);
+    }
+
+    #[tokio::test]
+    async fn parallel_servfail_is_only_a_fallback_including_at_deadline() {
+        for (budget, expected) in [
+            (Duration::from_secs(2), answer_body()),
+            (
+                Duration::from_millis(80),
+                response_with_code(ResponseCode::ServFail),
+            ),
+        ] {
+            let members = Arc::new(Flaky {
+                failing: "a".to_string(),
+                inner: Mock::slow(),
+                code: Some(ResponseCode::ServFail),
+            });
+            let group = group_with(Mode::Parallel, &["a", "b"], Duration::from_secs(60), budget);
+            assert_eq!(group.exchange(members, b"q").await.unwrap(), expected);
+        }
     }
 
     #[tokio::test]

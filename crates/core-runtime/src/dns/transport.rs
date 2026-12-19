@@ -1066,6 +1066,15 @@ impl ServerConfig {
             {
                 t.insert("enabled".to_string(), Value::Bool(true));
             }
+            // Older Forkop configs put the HTTP authority in the TLS name.
+            // rustls expects an unbracketed IP even when SNI is disabled.
+            if matches!(kind, Kind::Https)
+                && let Some(Value::String(name)) = entry.get_mut("server_name")
+                && let Some(ip) = name.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                && ip.parse::<std::net::Ipv6Addr>().is_ok()
+            {
+                *name = ip.to_owned();
+            }
             owned = m;
             &owned
         } else {
@@ -2064,9 +2073,14 @@ fn doh_request(
 }
 
 fn doh_authority(cfg: &ServerConfig) -> String {
-    let host = match &cfg.tls {
-        Some(tls) => tls.server_name().to_string(),
-        None => cfg.server.clone(),
+    let name = cfg
+        .tls
+        .as_ref()
+        .map_or(cfg.server.as_str(), TlsOptions::server_name);
+    let host = if name.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{name}]")
+    } else {
+        name.to_owned()
     };
     // the reference appends the port whenever it is not the scheme default
     if cfg.port == 443 {
@@ -2147,6 +2161,28 @@ mod tests {
             }),
         });
         server
+    }
+
+    #[test]
+    fn doh_ipv6_brackets_only_the_http_authority() {
+        for (raw, expected) in [
+            (
+                serde_json::json!({"type":"https","server":"2001:db8::53"}),
+                "[2001:db8::53]",
+            ),
+            (
+                serde_json::json!({"type":"https","server":"2001:db8::53","server_port":8443,
+                "tls":{"server_name":"[2001:db8::53]","disable_sni":true,"verify_server_name":"2001:db8::53"}}),
+                "[2001:db8::53]:8443",
+            ),
+        ] {
+            let cfg = ServerConfig::build(&raw, "dns.servers[0]").unwrap();
+            assert_eq!(cfg.tls.as_ref().unwrap().server_name(), "2001:db8::53");
+            let authority = doh_authority(&cfg);
+            assert_eq!(authority, expected);
+            let request = doh_request(&cfg, &authority, 32).unwrap();
+            assert_eq!(request.uri().authority().unwrap().as_str(), expected);
+        }
     }
 
     #[tokio::test]
