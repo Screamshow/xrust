@@ -345,6 +345,7 @@ impl AsyncWrite for GrpcStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
+        ready!(std::pin::Pin::new(&mut self.io).poll_flush(cx))?;
         // The driver owns the entire Hunk, but its tail may still be
         // waiting for credit. No surplus window is required to flush.
         if self.needs_credit_check {
@@ -552,6 +553,28 @@ fn parse_hunk_head(raw: &[u8]) -> io::Result<Option<(usize, usize, usize)>> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn grpc_cancel_pending_then_flush_returns_connection_credit() {
+        use std::pin::Pin;
+
+        let (client, _peer) = tokio::io::duplex(1024);
+        let (mut client, mut driver) = h2::client::handshake(client).await.unwrap();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut stream = open_pooled(&mut client, "svc", "example.com", false).unwrap();
+        assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+        let (_second, mut other) = client.send_request(http::Request::new(()), false).unwrap();
+        assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+        other.reserve_capacity(65535);
+        assert_eq!(other.capacity(), 65535);
+        let write = Pin::new(&mut stream).poll_write(&mut cx, b"discard");
+        assert!(write.is_pending());
+        let flush = Pin::new(&mut stream).poll_flush(&mut cx);
+        assert!(matches!(flush, Poll::Ready(Ok(()))));
+        other.reserve_capacity(0);
+        other.reserve_capacity(65535);
+        assert_eq!(other.capacity(), 65535);
+    }
+
     #[tokio::test]
     async fn grpc_cancel_pending_replaces_buffer() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

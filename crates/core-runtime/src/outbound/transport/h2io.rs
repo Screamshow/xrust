@@ -654,7 +654,11 @@ impl AsyncWrite for H2Io {
     }
 
     fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // The connection task owns all accepted DATA, even without another write.
+        // A cancelled Pending write can still have an outstanding reservation.
+        // h2 retains the credit needed for DATA it has already accepted.
+        if let Some(send) = self.get_mut().h2.send.as_mut() {
+            send.reserve_capacity(0);
+        }
         Poll::Ready(Ok(()))
     }
 
@@ -830,6 +834,30 @@ mod backpressure_tests {
         other.reserve_capacity(65533);
         other.reserve_capacity(65534);
         assert_eq!(other.capacity(), 65534);
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_then_flush_returns_connection_credit() {
+        let (client, _peer) = tokio::io::duplex(1024);
+        let (mut client, mut driver) = h2::client::handshake(client).await.unwrap();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let (_first, send) = client.send_request(http::Request::new(()), false).unwrap();
+        assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+        let (_second, mut other) = client.send_request(http::Request::new(()), false).unwrap();
+        assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+        other.reserve_capacity(65535);
+        assert_eq!(other.capacity(), 65535);
+        let mut writer = H2Io {
+            h2: H2Stream::upload_only(send),
+        };
+        let write = Pin::new(&mut writer).poll_write(&mut cx, b"discard");
+        assert!(write.is_pending());
+        let flush = Pin::new(&mut writer).poll_flush(&mut cx);
+        assert!(matches!(flush, Poll::Ready(Ok(()))));
+        // The cancelled write must not claim any newly released capacity.
+        other.reserve_capacity(0);
+        other.reserve_capacity(65535);
+        assert_eq!(other.capacity(), 65535);
     }
 
     #[tokio::test]
